@@ -3,7 +3,7 @@
   "label": "Proactivity (Beta)",
   "description": "Beta, off by default. A quiet Chief of Staff for this bot: pre-fetches local context from Bot Chat and Tasks, reads connected apps strictly read-only, and sends one check-in with ready-to-start task cards directly in Bot Chat.",
   "icon": "Sparkles",
-  "version": "0.6.0-beta.1",
+  "version": "0.6.0-beta.2",
   "tab": {
     "path": "/proactive",
     "position": "after:sessions"

@@ -184,15 +184,53 @@ function overviewOn() {
   return data;
 }
 
+// The layout the 0.6.0-beta.1 page had and the owner turned down: a paragraph and four number tiles over every tab,
+// boxes inside boxes, tick circles for settings. None of its class names may come back.
+const OLD_LOOK = ["hq-pro-hero", "hq-pro-stats", "hq-pro-stat", "hq-pro-tabs", "hq-pro-tier-box", "hq-pro-grid-2"];
+const classes = (tree) => all(tree, (n) => n.props && typeof n.props.className === "string").flatMap((n) => n.props.className.split(/\s+/));
+const items = (tree) => all(tree, (n) => n.props && /(^| )hq-pro-item( |$)/.test(n.props.className || ""));
+const labelled = (tree, label) => all(tree, (n) => n.props && n.props["aria-label"] === label)[0];
+
 test("off: says so plainly and offers to turn it on", () => {
   const ui = harness();
   assert.equal(ui.registered.has("hermes-hq-proactive"), true);
-  const page = text(ui.render(overviewOff()));
-  assert.match(page, /BETA/);
-  assert.match(page, /Proactivity is off/);
+  const tree = ui.render(overviewOff());
+  const page = text(tree);
+  assert.match(page, /Beta/);
+  assert.match(page, /Off\. Nothing is read, noted or sent\./);
   assert.match(page, /Turn On Proactivity \(Beta\)/);
   assert.match(page, /Only reads and suggests/);
+  // Off shows no tabs at all.
+  assert.equal(all(tree, (n) => n.props && n.props.role === "tab").length, 0);
   for (const word of JARGON) assert.doesNotMatch(page, word);
+});
+
+test("the switch at the top turns it on and off", async () => {
+  const ui = harness();
+  const sw = labelled(ui.render(overviewOff()), "Proactivity");
+  assert.equal(sw.props.role, "switch");
+  assert.equal(sw.props["aria-checked"], false);
+  sw.props.onClick();
+  await settle();
+  const saved = ui.calls.filter((c) => c.method === "PATCH");
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0].body, { enabled: true });
+});
+
+test("the top is one short row and four tabs that fit, on every tab", () => {
+  const ui = harness();
+  for (const tab of ["today", "loops", "history", "settings"]) {
+    const tree = ui.render(overviewOn(), tab);
+    const used = classes(tree);
+    for (const old of OLD_LOOK) assert.equal(used.includes(old), false, `${tab}: ${old}`);
+    const tabs = all(tree, (n) => n.props && n.props.role === "tablist")[0];
+    assert.deepEqual(all(tabs, (n) => n.props && n.props.role === "tab").map((n) => text(n).trim()),
+      ["Today", "Open Items", "History", "Settings"]);
+    // No tick circles: a setting that is on or off is a switch.
+    assert.equal(all(tree, (n) => n.props && n.props.role === "checkbox").length, 0, tab);
+  }
+  // One line under the name says what happens next (14:00 on the Hermes clock, check-in at 08:00).
+  assert.match(text(ui.render(overviewOn())), /Proactivity\s*Beta\s*Next check-in tomorrow, /);
 });
 
 test("on: every tab renders in plain words", () => {
@@ -205,45 +243,74 @@ test("on: every tab renders in plain words", () => {
   const settingsAdv = text(ui.render(overviewOn(), "settings", [overviewOn().status.settings, true]));
   for (const word of JARGON) assert.doesNotMatch(settingsAdv, word, `settings-advanced: ${word}`);
 
-  // Today: check-ins, recent task cards, where finds go, and plain buttons.
+  // Today: when it speaks next, the limits, what it found and where finds go.
+  assert.match(pages.today, /Next check-in\s*Morning check-in, posted in this bot's chat\.\s*Tomorrow, /);
+  assert.match(pages.today, /Messages in 24 hours\s*Your limit is 3 a day\.\s*1 of 3/);
+  assert.match(pages.today, /Quiet hours/);
   assert.match(pages.today, /The bot looks into what it finds and messages you in its chat/);
+  assert.match(pages.today, /What it found\s*4/);
   assert.match(pages.today, /Said in the bot's chat/);
   assert.match(pages.today, /Next message/);
-  assert.match(pages.today, /Messages in 24 hours\s*1 of 3/);
-  assert.match(pages.today, /Finds waiting\s*2\s*The bot messages you/);
-  assert.match(pages.today, /Morning check-in is posted in this bot's chat at 08:00/);
-  assert.match(pages.today, /Preview Context/);
-  assert.match(pages.today, /Recent Task Cards \(1\)/);
+  assert.match(pages.today, /What the next check-in will see/);
+  assert.match(pages.today, /Task cards\s*1/);
   assert.match(pages.today, /Calendar · Tue 09:00/);
-  assert.match(pages.today, /Last check just now: Checked: read 4 new messages/);
+  assert.match(pages.today, /Last check just now\. Read 4 new messages/);
   assert.match(pages.today, /In Tasks › Ideas/);
   assert.match(pages.today, /Time-sensitive/);
   assert.match(pages.today, /Marking it done only records your answer/);
-  assert.match(pages.today, /Check Now/);
-  assert.match(pages.today, /Today's check-in · \w{3}, \w{3} 4/);
+  assert.match(pages.today, /Find New Items/);
+  assert.match(pages.today, /Recent check-ins\s*Morning check-in/);
   assert.doesNotMatch(pages.today, /2026-03-04/);
-  assert.match(pages.today, /Your limit is \d+ a day/);
-  // Open items: all five filters with counts, who said it, and no Dropped item hiding.
-  assert.match(pages.loops, /Open \(2\)/);
-  assert.match(pages.loops, /Dropped \(1\)/);
+  // A find is listed once: the old page showed each one twice, in the brief and again below.
+  assert.equal(pages.today.split("Send the signed lease back").length - 1, 1);
+  // Open items: the list comes first; three filters with counts; who said it.
+  assert.match(pages.loops, /Open\s*2/);
+  assert.match(pages.loops, /Snoozed\s*0/);
+  assert.match(pages.loops, /Closed\s*2/);
   assert.match(pages.loops, /The bot said it would/);
-  assert.match(pages.loops, /Things to watch \(1\)/);
+  assert.match(pages.loops, /Things to watch\s*1/);
+  assert.doesNotMatch(pages.loops, /Said I would\s*The bot said it would/);
   // History: what it learned in words, and what a check cost.
   assert.match(pages.history, /Suggested less often, because you turned some down/);
   assert.match(pages.history, /Never looked at: 4/);
   assert.match(pages.history, /Nothing yet for: /);
-  assert.doesNotMatch(pages.loops, /Said I would\s*The bot said it would/);
   assert.match(pages.history, /used 140 tokens/);
-  // Settings (Basic + Advanced): clock, check-in schedule, connected tools, and advanced options.
+  // Settings (Basic + Advanced): clock, check-in schedule, connected apps, and advanced options.
   assert.match(pages.settings, /America\/Chicago/);
   assert.match(pages.settings, /Most messages a day/);
-  assert.match(pages.settings, /Morning check-in in the bot's chat/);
-  assert.match(pages.settings, /Midday check-in \(weekdays\)/);
-  assert.match(pages.settings, /Read connected tools during check-ins/);
+  assert.match(pages.settings, /Morning check-in/);
+  assert.match(pages.settings, /Midday check-in/);
+  assert.match(pages.settings, /Read connected apps/);
   assert.match(pages.settings, /Show Advanced Settings/);
+  assert.match(pages.settings, new RegExp("Proactivity \\(Beta\\) " + version.replace(/\./g, "\\.")));
   assert.match(settingsAdv, /When it finds something\s*The bot messages me in its chat\s*Make it a card in Tasks › Ideas\s*Keep it on this page/);
   assert.match(settingsAdv, /Look into it before messaging me/);
-  assert.match(settingsAdv, /Allow read-only CLI lookups during check-ins/);
+  assert.match(settingsAdv, /Read with command-line tools/);
+});
+
+test("Open Items shows the list before any form; Add opens the form", () => {
+  const ui = harness();
+  const closedForm = ui.render(overviewOn(), "loops");
+  assert.equal(all(closedForm, (n) => n.type === "form").length, 0);
+  assert.equal(all(closedForm, (n) => n.type === "button" && text(n).trim() === "Add").length, 2);
+  // The tab's own states: filter, then whether the add form is open.
+  const openForm = ui.render(overviewOn(), "loops", ["open", true]);
+  assert.equal(all(openForm, (n) => n.type === "form").length, 1);
+  assert.ok(button(openForm, "Add Item"));
+  assert.match(text(openForm), /What is open/);
+});
+
+test("an open item fits its four actions on one row of short words", async () => {
+  const ui = harness();
+  const tree = ui.render(overviewOn(), "loops");
+  const first = items(tree).find((c) => /shelving quote/.test(text(c)));
+  assert.deepEqual(all(first, (n) => n.type === "button").map((b) => text(b).trim()), ["Mark Done", "Snooze", "Edit", "Drop"]);
+  button(first, "Snooze").props.onClick();
+  await settle();
+  const patched = ui.calls.filter((c) => c.method === "PATCH");
+  assert.equal(patched.length, 1);
+  assert.deepEqual(patched[0].body, { snooze_hours: 48 });
+  assert.match(ui.toasts.at(-1).message, /Snoozed for 2 days/);
 });
 
 test("History shows topic taste rows with one-tap Allow Again", async () => {
@@ -269,22 +336,54 @@ test("History shows topic taste rows with one-tap Allow Again", async () => {
   assert.match(deleted[0].url, /\/taste\/vendor%7Cquote$/);
 });
 
-test("Run Check-In posts to /checkin and Preview Context fetches /packet/preview", async () => {
+test("Start Over asks first, and only then forgets", async () => {
+  const ui = harness();
+  const asked = ui.render(overviewOn(), "history");
+  assert.doesNotMatch(text(asked), /Forget what it has learned\?/);
+  assert.ok(button(asked, "Start Over"));
+  assert.equal(ui.calls.filter((c) => c.method === "POST").length, 0);
+  // The tab's own first state is whether it is asking.
+  const confirming = ui.render(overviewOn(), "history", [true]);
+  assert.match(text(confirming), /Forget what it has learned\?/);
+  assert.ok(button(confirming, "Cancel"));
+  button(confirming, "Start Over").props.onClick();
+  await settle();
+  const posted = ui.calls.filter((c) => c.method === "POST");
+  assert.equal(posted.length, 1);
+  assert.match(posted[0].url, /\/calibration\/reset$/);
+});
+
+test("a long activity list shows the newest dozen until asked for all", () => {
+  const ui = harness();
+  const data = overviewOn();
+  data.audit = Array.from({ length: 30 }, (_, i) => ({
+    id: i + 1, event_type: "sweep_quiet", summary: `Checked: nothing new (${i + 1}).`, tokens_used: 0,
+    at: "2026-03-04T19:00:00Z", outcome: "completed",
+  }));
+  const some = text(ui.render(data, "history"));
+  assert.match(some, /nothing new \(12\)/);
+  assert.doesNotMatch(some, /nothing new \(13\)/);
+  assert.match(some, /Show All 30/);
+  const everything = text(ui.render(data, "history", [false, true]));
+  assert.match(everything, /nothing new \(30\)/);
+  assert.match(everything, /Show Fewer/);
+});
+
+test("Check In Now posts to /checkin and the preview row fetches /packet/preview", async () => {
   const ui = harness();
   const tree = ui.render(overviewOn(), "today");
-  button(tree, "Run Check-In").props.onClick();
+  button(tree, "Check In Now").props.onClick();
   await settle();
   assert.ok(ui.calls.some((c) => c.method === "POST" && c.url.endsWith("/checkin")));
 
-  button(tree, "Preview Context").props.onClick();
+  button(tree, "What the next check-in will see").props.onClick();
   await settle();
   assert.ok(ui.calls.some((c) => c.method === "GET" && c.url.endsWith("/packet/preview")));
 });
 
 test("a suggestion in Tasks › Ideas can only be dismissed here; one on the page can be answered", () => {
   const ui = harness();
-  const tree = ui.render(overviewOn());
-  const cards = all(tree, (n) => n.props && n.props.className === "hq-pro-item");
+  const cards = items(ui.render(overviewOn()));
   const inIdeas = cards.find((c) => /Send the signed lease back/.test(text(c)));
   const onPage = cards.find((c) => /shelving quote/.test(text(c)));
   assert.deepEqual(all(inIdeas, (n) => n.type === "button").map((b) => text(b).trim()), ["Dismiss"]);
@@ -294,7 +393,7 @@ test("a suggestion in Tasks › Ideas can only be dismissed here; one on the pag
 
 test("something the bot said in its chat can be rated here; one still to be said can only be dismissed", () => {
   const ui = harness();
-  const cards = all(ui.render(overviewOn()), (n) => n.props && n.props.className === "hq-pro-item");
+  const cards = items(ui.render(overviewOn()));
   const said = cards.find((c) => /train times/.test(text(c)));
   const next = cards.find((c) => /venue quotes/.test(text(c)));
   assert.match(text(said), /The bot messaged you about this/);
@@ -302,22 +401,33 @@ test("something the bot said in its chat can be rated here; one still to be said
   assert.match(text(next), /will look into this and message you at the next check/);
   assert.deepEqual(all(next, (n) => n.type === "button").map((b) => text(b).trim()), ["Dismiss"]);
 
-  // Where finds go elsewhere, the tiles say so and count finds, not messages.
+  // Where finds go elsewhere, the page says so and counts finds, not messages.
   const data = overviewOn();
   data.status.inbox = { goes_to: "ideas", state: "ok", to_chat: false, to_ideas: true, note: "What it finds goes to Tasks › Ideas in the app." };
   const page = text(harness().render(data));
-  assert.match(page, /Shown in Tasks › Ideas/);
-  assert.match(page, /Found in 24 hours\s*0 of 6/);
+  assert.match(page, /What it finds goes to Tasks › Ideas in the app/);
+  assert.match(page, /Found in 24 hours\s*Your limit is 6 a day\.\s*0 of 6/);
 });
 
 test("a closed item says who closed it and can be reopened", () => {
   const ui = harness();
-  // The Open Items tab's own first state is its filter.
-  const done = ui.render(overviewOn(), "loops", ["resolved"]);
-  assert.match(text(done), /Closed by a check, which saw in your chats that it was done/);
-  assert.ok(button(done, "Reopen"));
-  const dropped = ui.render(overviewOn(), "loops", ["dropped"]);
-  assert.match(text(dropped), /Closed by you, by dismissing it in Tasks › Ideas/);
+  // The Open Items tab's own first state is its filter. Done and Dropped are one list, each row saying which.
+  const closed = ui.render(overviewOn(), "loops", ["closed"]);
+  assert.match(text(closed), /Done[\s\S]*Closed by a check, which saw in your chats that it was done/);
+  assert.match(text(closed), /Dropped[\s\S]*Closed by you, by dismissing it in Tasks › Ideas/);
+  assert.equal(all(closed, (n) => n.type === "button" && text(n).trim() === "Reopen").length, 2);
+});
+
+test("an item past its date is marked overdue", () => {
+  const ui = harness();
+  const data = overviewOn();
+  data.loops[0].due_at = "2020-01-01T12:00:00Z";
+  assert.match(text(ui.render(data, "loops")), /Overdue · /);
+  const ahead = overviewOn();
+  ahead.loops[1].due_at = "2099-03-06T23:00:00Z";
+  const later = text(ui.render(ahead, "loops"));
+  assert.doesNotMatch(later, /Overdue/);
+  assert.match(later, /Due /);
 });
 
 test("copying a draft marks it done only when the copy worked", async () => {
@@ -334,6 +444,39 @@ test("copying a draft marks it done only when the copy worked", async () => {
   assert.equal(posted.length, 1);
   assert.match(posted[0].url, /offers\/of_2\/respond$/);
   assert.equal(posted[0].body.action, "edited_accept");
+});
+
+test("Save shows only when something changed, and stays in view until saved or discarded", () => {
+  const ui = harness();
+  const data = overviewOn();
+  const untouched = ui.render(data, "settings");
+  assert.equal(button(untouched, "Save"), undefined);
+  assert.doesNotMatch(text(untouched), /Unsaved changes/);
+  // The same list in another order is not a change.
+  const reordered = Object.assign({}, data.status.settings, { cli_read_programs: ["spark", "gh", "gws"] });
+  assert.equal(button(ui.render(data, "settings", [reordered]), "Save"), undefined);
+
+  const changed = ui.render(data, "settings", [Object.assign({}, data.status.settings, { midday_checkin: true })]);
+  assert.match(text(changed), /Unsaved changes/);
+  assert.ok(button(changed, "Save"));
+  assert.ok(button(changed, "Discard"));
+  assert.ok(classes(changed).includes("hq-pro-savebar"));
+});
+
+test("times are picked, not typed, and a switch that is off hides its own rows", () => {
+  const ui = harness();
+  const data = overviewOn();
+  const tree = ui.render(data, "settings");
+  const morning = labelled(tree, "Morning check-in time");
+  assert.equal(morning.type, "input");
+  assert.equal(morning.props.type, "time");
+  assert.equal(morning.props.value, "08:00");
+  assert.equal(labelled(tree, "Quiet hours start").props.type, "time");
+  // Midday is off: its time row is not shown until it is on.
+  assert.equal(labelled(tree, "Midday check-in time"), undefined);
+  const middayOn = ui.render(data, "settings", [Object.assign({}, data.status.settings, { midday_checkin: true })]);
+  assert.equal(labelled(middayOn, "Midday check-in time").props.value, "13:00");
+  assert.equal(labelled(middayOn, "Midday check-in").props["aria-checked"], true);
 });
 
 test("an emptied number is refused instead of being saved as 0", async () => {
@@ -355,16 +498,16 @@ test("an emptied number is refused instead of being saved as 0", async () => {
   assert.equal(saved[0].body.brief_hour, 23);
 });
 
-test("Check Now starts the check and does not wait for it", async () => {
+test("Find New Items starts the check and does not wait for it", async () => {
   const ui = harness();
-  button(ui.render(overviewOn()), "Check Now").props.onClick();
+  button(ui.render(overviewOn()), "Find New Items").props.onClick();
   await settle();
   const posted = ui.calls.filter((c) => c.method === "POST");
   assert.equal(posted.length, 1);
   assert.match(posted[0].url, /\/sweep$/);
 });
 
-test("Daytime live radar renders cleanly and saves numeric interval", async () => {
+test("Daytime radar renders cleanly and saves numeric interval", async () => {
   const ui = harness();
   const data = overviewOn();
   data.status.settings.live_radar_hours = 3;
@@ -372,18 +515,34 @@ test("Daytime live radar renders cleanly and saves numeric interval", async () =
     { id: "ck_rad1", slot: "radar", outcome: "quiet", started_at: "2026-06-10T16:00:00Z", tool_calls: 3, blocked_calls: 0, card_ids: [] },
   ];
   const todayTree = ui.render(data, "today");
-  assert.match(text(todayTree), /Silent daytime live radar runs every 3 hours/);
-  assert.match(text(todayTree), /Live radar/);
-  assert.match(text(todayTree), /Quiet/);
+  assert.match(text(todayTree), /Daytime radar\s*Looks quietly and only messages you if something urgent comes up\.\s*Every 3 hours/);
+  assert.match(text(todayTree), /Recent check-ins\s*Daytime radar/);
+  assert.match(text(todayTree), /Nothing to say/);
   for (const bad of JARGON) assert.doesNotMatch(text(todayTree), bad);
 
   const settingsDraft = Object.assign({}, data.status.settings, { live_radar_hours: "2" });
   const settingsTree = ui.render(data, "settings", [settingsDraft]);
-  assert.match(text(settingsTree), /Daytime live radar \(silent unless urgent\)/);
+  assert.match(text(settingsTree), /Daytime radar\s*Looks quietly through the day\. Silent unless something is urgent\./);
   for (const bad of JARGON) assert.doesNotMatch(text(settingsTree), bad);
   button(settingsTree, "Save").props.onClick();
   await settle();
   const saved = ui.calls.filter((c) => c.method === "PATCH");
   assert.equal(saved.length, 1);
   assert.equal(saved[0].body.live_radar_hours, 2);
+});
+
+test("the next check-in follows the Hermes clock, the days and the midday setting", () => {
+  const ui = harness();
+  const at = (patch, status = {}) => {
+    const data = overviewOn();
+    Object.assign(data.status.settings, patch);
+    Object.assign(data.status, status);
+    return text(ui.render(data));
+  };
+  // Before the morning time: today. After it: tomorrow, or midday today when that is on.
+  assert.match(at({}, { local_time: "06:30" }), /Next check-in today, /);
+  assert.match(at({}, { local_time: "14:00" }), /Next check-in tomorrow, /);
+  assert.match(at({ morning_checkin: false, daily_brief_enabled: false }), /On\. No check-in is scheduled\./);
+  assert.match(at({}, { brief_job: "unavailable" }), /could not be scheduled on this Hermes/);
+  assert.match(at({}, { quiet_hours_active: true }), /Quiet hours now\. Next check-in /);
 });

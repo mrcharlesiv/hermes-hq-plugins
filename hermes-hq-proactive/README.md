@@ -121,6 +121,18 @@ Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
 
 > **How Proactivity differs from `Tasks › Ideas` (`hermes-hq-push`):** `Tasks › Ideas` is the lightweight swipe queue for quick reminders/ideas; Proactivity is your Chief-of-Staff check-in in Bot Chat that synthesizes calendar, docs, chats, and open work into concrete Start/Hide action cards. Proactivity reads `tasks.db` strictly read-only so it never re-pitches items already on your task list or in Ideas.
 
+### 0.6.0-beta.2
+
+The page was rebuilt; nothing about what the plugin does changed.
+
+- The top is one row: the name, one line saying when it speaks next, and the switch. The paragraph and the four number tiles that sat over every tab are gone; what they said is on Today as plain rows.
+- The four tabs are one segmented control that fits a phone. Before, Settings ran off the edge.
+- Today lists each find once (it was shown twice), and has two buttons that say what they do: **Check In Now** has the bot post a check-in in its chat, **Find New Items** only updates the page. What the next check-in will see opens in place.
+- Open Items shows the list first. The add forms open from **Add**. Done and Dropped are one filter, Closed. An item past its date says Overdue.
+- History groups activity by day, shows the newest twelve until you ask for all, and Start Over asks before it forgets.
+- Settings is grouped like a settings screen: switches instead of tick circles, time pickers instead of typed times, and rows that only show when their switch is on. Save appears when something changed and stays in view until you save or discard.
+- No boxes inside boxes: every list is rows on one card.
+
 ## Testing
 
 ```bash
