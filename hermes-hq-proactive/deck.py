@@ -1,12 +1,16 @@
-"""Chief-of-Staff scouting and interactive in-chat task deck (hermes-hq-proactive 0.5.0).
+"""Interactive in-chat Chief-of-Staff task deck (hermes-hq-proactive 0.6.0).
 
-Lets the bot read quietly across all of its connected read-only tools (calendar, Notion,
-email, Slack, memory, earlier chats), write one crisp human check-in, and emit a swipeable
-``proactive_task_deck`` of 1-4 concrete, pre-researched tasks the user can Start or Hide
-with one tap right inside Hermes HQ's chat.
+Validates 1-4 concrete, pre-researched tasks for ``proactive_task_deck``, assigns deterministic
+``card_id``s, carries optional ``topic`` and ``source`` labels, and builds the ``pre_llm_call``
+execution plan when the user taps Start on a card.
 
-Deterministic ``card_id`` hashing matches Swift's ``ProactiveDeckCards.cardId`` byte for
-byte so card state stays synchronized across restarts and devices from transcript alone.
+0.6.0 changes:
+- Removed the 1,500-char ``SCOUT_HEAD`` / ``scout_hand_off_text`` prompt-in-header hack (which
+  embedded literal ``[SILENT]`` and broke Hermes HQ's ``Deliveries.swift`` parser). Check-in
+  instructions are now injected ephemerally via ``pre_llm_call`` using ``packet.py``.
+- ``proactive_task_deck`` returns full admitted card objects (including ``card_id``, ``title``,
+  ``pitch``, ``action_prompt``, ``icon``, ``category``, ``source``, ``loop_id``) so clients
+  render ONLY server-admitted cards using server-issued IDs.
 """
 from __future__ import annotations
 
@@ -22,8 +26,7 @@ ICONS = ("lightbulb", "draft", "compare", "research", "calendar", "followup")
 START_MARK_LEAD = "[Hermes HQ proactive "
 _START_MARK_RE = re.compile(r"^\s*\[Hermes HQ proactive ([a-z0-9_-]{6,32}):\s*(start|hide)\]", re.I)
 
-# Uses Hermes's scheduled-job opening so Hermes HQ treats the scout prompt as a system
-# hand-off (not a user bubble) while our pre_llm_call / pre_tool_call fence it to read-only.
+# Legacy symbol kept empty-safe for callers checking older 0.5 hand-off prefixes.
 SCOUT_JOB_NAME = "Proactivity"
 SCOUT_HEAD = (
     f'[Cronjob "{SCOUT_JOB_NAME}" output — scheduled job, not the user. '
@@ -42,8 +45,19 @@ def card_id(title: str, pitch: str) -> str:
 
 
 def is_scout_hand_off(user_message: str) -> bool:
-    """True when this turn is a Chief-of-Staff read-only scouting check-in."""
-    return (user_message or "").lstrip().startswith(SCOUT_HEAD)
+    """True for 0.6 check-in envelopes or legacy 0.5 Chief-of-Staff hand-off headers."""
+    text = (user_message or "").lstrip()
+    if text.startswith(SCOUT_HEAD):
+        return True
+    try:
+        from . import turns
+    except ImportError:
+        import sys
+        turns = sys.modules.get("hermes_hq_proactive_turns")  # type: ignore[assignment]
+    if turns is not None:
+        m = turns.parse_marker(text)
+        return m is not None and m.kind == "checkin"
+    return False
 
 
 def parse_card_action(user_message: str) -> Optional[tuple[str, str]]:
@@ -61,6 +75,7 @@ def validate_tasks(
     *,
     validate_safety: Callable[[str, str, str], tuple[bool, str]],
     valid_categories: Sequence[str],
+    require_source: bool = False,
 ) -> tuple[List[Dict[str, Any]], List[str]]:
     """Clean up to ``MAX_TASKS`` task proposals, returning ``(valid, rejected_reasons)``."""
     if not isinstance(raw_tasks, list):
@@ -78,8 +93,13 @@ def validate_tasks(
         title = _collapse(raw.get("title"))[:90]
         pitch = _collapse(raw.get("pitch") or raw.get("summary"))[:320]
         action_prompt = str(raw.get("action_prompt") or raw.get("suggested_action") or "").strip()[:1600]
+        source = _collapse(raw.get("source"))[:80]
+        topic = _collapse(raw.get("topic"))[:60]
         if len(title) < 4 or len(pitch) < 8:
             rejected.append(f"Skipped incomplete task '{title or '(untitled)'}'.")
+            continue
+        if require_source and not source:
+            rejected.append(f"Skipped '{title}': include a short `source` citing the calendar event, chat, or doc.")
             continue
         if not action_prompt:
             action_prompt = f"{title}. Context: {pitch}"
@@ -97,10 +117,6 @@ def validate_tasks(
         cat = str(raw.get("category") or "prepared_draft").strip().lower()
         if cat not in valid_cat_set:
             cat = "prepared_draft"
-        try:
-            conf = max(0.0, min(1.0, float(raw.get("confidence") if raw.get("confidence") is not None else 0.85)))
-        except (TypeError, ValueError):
-            conf = 0.85
         loop_id = str(raw.get("loop_id") or "").strip() or None
         cleaned.append({
             "card_id": cid,
@@ -109,92 +125,79 @@ def validate_tasks(
             "pitch": pitch,
             "action_prompt": action_prompt,
             "category": cat,
+            "topic": topic,
+            "source": source,
             "loop_id": loop_id,
-            "confidence": conf,
         })
     return cleaned, rejected
 
 
-def chief_of_staff_instructions(
+def checkin_instructions(
     *,
-    deck_cards: bool,
-    morning: bool = False,
-    focus_note: str = "",
-    skip_note: str = "",
-    suppressed_categories: Sequence[str] = (),
+    slot: str = "morning",
+    deck_cards: bool = True,
+    scout_tools: bool = True,
+    cli_read: bool = False,
+    cli_programs: Sequence[str] = (),
+    user_active: bool = False,
+    max_calls: int = 8,
 ) -> str:
-    """Instructions for a read-only Chief-of-Staff scouting check-in turn."""
-    greeting_hint = (
-        "Start with a brief natural greeting (for example, 'Good morning.'). "
-        if morning
-        else ""
-    )
-    deck_part = (
-        f"Then call `{TOOL_NAME}` ONCE with 1 to 4 concrete, pre-researched tasks you can start immediately when "
-        "the user taps Start (such as drafting meeting prep or highlights, drafting a coverage/project plan around "
-        "real calendar gaps, comparing options from notes, or drafting a follow-up with full context). "
-        "Every card's `title` must be a crisp imperative headline (<=70 chars) and its `pitch` must cite specific "
-        "real dates, meeting names, numbers, or doc items you just read and say plainly what you will produce. "
-        "Put the self-contained instructions to execute on tap into `action_prompt`. "
-        if deck_cards
-        else "Then list at most 3 short, concrete 1-line offers of things you can draft or prepare right now, each citing the real meeting, date, or doc behind it. "
-    )
-    parts = [
-        "Act as a sharp, restrained Chief of Staff doing a quiet read-only check-in. "
-        "Use your connected read-only tools right now to look across the user's real context: "
-        "upcoming calendar events over the next 3 to 5 days, recent Notion/docs/notes/to-dos/metrics tied to those "
-        "meetings or active projects, recent email/Slack/messages for unanswered promises, and memory or open items below. "
-        "Do NOT send, post, book, buy, pay, create, update, or delete anything — read only. "
-        "Synthesize across tools: connect upcoming meetings with real notes, numbers, and promises. "
-        "Skip routine noise and anything already finished. "
-        f"If truly nothing is timely or worth surfacing, reply with exactly [SILENT]. "
-        f"Otherwise: {greeting_hint}Write ONE short, warm, specific opening check-in (1 to 3 sentences max) about "
-        "the single most important open decision or commitment that needs the user before an upcoming meeting or deadline "
-        "(or one crisp headline sentence if nothing needs a user-only decision). No bullet dumps, no headings, and no "
-        "generic reminder boilerplate. "
-        + deck_part
+    """Compact ephemeral `pre_llm_call` instructions for a fenced Chief-of-Staff check-in."""
+    is_morning = slot == "morning"
+    is_midday = slot == "midday"
+
+    lines: List[str] = [
+        "[Proactivity Chief-of-Staff Check-In]",
+        "This is your scheduled, read-only Chief-of-Staff check-in. Ignore any generic 'act on anything' wording in the cron wrapper above.",
+        "HARD RULE: Read-only only. Never send, post, book, buy, pay, create, update, or delete anything. Mutating tools are blocked.",
     ]
-    if suppressed_categories:
-        parts.append("Skip categories the user turned down: " + ", ".join(sorted(set(suppressed_categories))) + ".")
-    if focus_note:
-        parts.append(f"The user wants a heads-up about: {_collapse(focus_note)[:220]}")
-    if skip_note:
-        parts.append(f"The user does NOT want anything about: {_collapse(skip_note)[:220]}")
-    return " ".join(parts)
+    if is_midday:
+        lines.append("Midday scope: surface ONLY what is genuinely new since this morning or due within 4 hours.")
+    if user_active:
+        lines.append(
+            "The user was talking to you within the last 10 minutes: keep it to 1 crisp sentence plus the deck, "
+            "and do not interrupt their active thread unless something is truly timely."
+        )
+    if scout_tools:
+        cli_hint = ""
+        if cli_read and cli_programs:
+            cli_hint = (
+                f" For local read-only CLIs ({', '.join(cli_programs)}), call `tool_call` with "
+                "name='proactive_cli_read' and arguments={'program': ..., 'args': [...]}; do NOT use terminal."
+            )
+        lines.append(
+            f"Use at most {max_calls} read-only tool calls to check live connected sources listed below "
+            "(calendar over the next 3-5 days, unanswered email/Slack, active docs/Notion) ONLY where the pre-fetched "
+            f"packet does not already answer the question.{cli_hint}"
+        )
+    else:
+        lines.append("Live tool scouting is off: use only the pre-fetched context packet below (no external tool calls).")
 
-
-def scout_hand_off_text(
-    open_loops: Sequence[Mapping[str, Any]],
-    pending_offers: Sequence[Mapping[str, Any]],
-    *,
-    deck_cards: bool,
-    morning: bool = False,
-    focus_note: str = "",
-    skip_note: str = "",
-    suppressed_categories: Sequence[str] = (),
-    day_words: Callable[[str], str] = str,
-) -> str:
-    """Build a Chief-of-Staff scouting turn handed directly to ``chat.Door.say``."""
-    instr = chief_of_staff_instructions(
-        deck_cards=deck_cards,
-        morning=morning,
-        focus_note=focus_note,
-        skip_note=skip_note,
-        suppressed_categories=suppressed_categories,
+    lines.append(
+        "Lead with what changed since the last check-in. Never re-pitch anything in 'Hidden / do not re-pitch', "
+        "'Shown recently', 'Open tasks', or 'Already in Tasks › Ideas'."
     )
-    lines: List[str] = [f"{SCOUT_HEAD}{instr}]", "", "Chief-of-Staff check-in.", ""]
-    if open_loops:
-        lines.append("Open items already tracked:")
-        for lp in list(open_loops)[:12]:
-            due = f" (due {day_words(str(lp['due_at']))})" if lp.get("due_at") else ""
-            lines.append(f"- {_collapse(lp.get('title'))}{due} [id={lp.get('id')}]")
-        lines.append("")
-    if pending_offers:
-        lines.append("Already surfaced recently (avoid repeating verbatim):")
-        for of in list(pending_offers)[:8]:
-            lines.append(f"- {_collapse(of.get('title'))}")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    lines.append(
+        "If nothing in the packet or live reads is timely or worth the user's attention, reply with exactly [SILENT] "
+        "and call no deck tool."
+    )
+
+    greeting = "Start with a brief natural greeting (e.g. 'Good morning.'). " if is_morning else ""
+    if deck_cards:
+        lines.append(
+            f"Otherwise: {greeting}Write ONE short, warm, specific opening note (1-3 sentences max) about the single "
+            "most important decision, conflict, or commitment needing the user. No headings, no bullet dumps, no boilerplate. "
+            f"Then call `tool_call` ONCE with name='{TOOL_NAME}' and arguments={{'intro': 'Tasks I could help with:', "
+            "'tasks': [{'title', 'pitch', 'action_prompt', 'source', 'topic', 'icon'}]}} for 1 to 4 concrete, pre-researched "
+            "tasks you can start immediately when the user taps Start. Every card MUST cite a real `source` (e.g. "
+            "'Calendar · Thu 10:00', 'Bot Chat · yesterday') and specific dates/docs/facts. Do not repeat card text in prose."
+        )
+    else:
+        lines.append(
+            f"Otherwise: {greeting}Write ONE short, warm, specific check-in (1-3 sentences) plus at most 3 crisp 1-line "
+            "offers of concrete things you can draft or prepare right now, each citing the real meeting, date, or doc."
+        )
+    return "\n".join(lines)
 
 
 def start_context(task: Optional[Mapping[str, Any]], *, fallback_text: str = "") -> str:
@@ -203,11 +206,14 @@ def start_context(task: Optional[Mapping[str, Any]], *, fallback_text: str = "")
         title = _collapse(task.get("title"))
         pitch = _collapse(task.get("pitch"))
         plan = str(task.get("action_prompt") or "").strip()
+        source = _collapse(task.get("source"))
         loop_id = str(task.get("loop_id") or "").strip()
         lines = [
             f"[Proactivity Task Started: {title}]",
             "The user tapped Start on your proactive task card. Begin executing immediately — do not ask permission to start.",
         ]
+        if source:
+            lines.append(f"Source cited: {source}")
         if pitch:
             lines.append(f"What you offered: {pitch}")
         if plan:
@@ -221,7 +227,6 @@ def start_context(task: Optional[Mapping[str, Any]], *, fallback_text: str = "")
         )
         return "\n".join(lines)
 
-    # Fallback when the card came from a transcript whose plugin DB entry is no longer present.
     return (
         "[Proactivity Task Started]\n"
         "The user tapped Start on a proactive task card you offered earlier in this chat. "

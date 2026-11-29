@@ -196,16 +196,26 @@ def _close_loop(store, offer: Mapping[str, Any], *, status: str, by: str) -> Non
             store.update_loop(str(offer["loop_id"]), status=status, resolved_by=by)
 
 
-def deliver(store, offer: Mapping[str, Any], inbox: Optional[Inbox], door: Any = None) -> str:
-    """Place one new find. Returns ``chat`` (it waits for the bot's next message, see
-    ``chat.say_waiting``), ``ideas``, ``page`` or ``closed`` (it turned out to be on the task list
-    or answered already)."""
+def deliver(
+    store,
+    offer: Mapping[str, Any],
+    inbox: Optional[Inbox],
+    door: Any = None,
+    *,
+    queue_for_checkin: bool = False,
+) -> str:
+    """Place one new find.
+
+    Returns ``chat`` (immediate urgent nudge), ``checkin`` (rides along in the next Chief-of-Staff
+    check-in packet), ``ideas``, ``page``, or ``closed``.
+    """
     offer_id = str(offer["id"])
     # A quiet one is only kept on the page and in the brief.
     goes_to = describe(store, inbox, door)["goes_to"] if int(offer.get("tier") or 0) >= 1 else "page"
     if goes_to == "chat":
-        store.mark_offer_delivered(offer_id, delivered_to="chat")
-        return "chat"
+        dest = "checkin" if queue_for_checkin else "chat"
+        store.mark_offer_delivered(offer_id, delivered_to=dest)
+        return dest
     if goes_to != "ideas" or inbox is None:
         store.mark_offer_delivered(offer_id, delivered_to="page")
         return "page"

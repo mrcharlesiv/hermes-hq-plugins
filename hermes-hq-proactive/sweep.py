@@ -1,27 +1,18 @@
-"""The check: what Proactivity does when nobody is talking to the bot.
+"""Hourly background check for hermes-hq-proactive (0.6.0).
 
 One pass, in this order:
-
-1. Bring back what the person did with earlier finds in Tasks > Ideas (added, dismissed).
-2. Read what is new in their chats (``session_scan``), each chat from its own bookmark. Loops and
-   bot promises are picked out in code; then, when a model may be used, ONE call reads the same
-   text together with the loops already open and says which are new, which got done, and what is
-   worth suggesting. Bookmarks move on only once that call has worked.
-3. Look at the open loops and watches for anything due, overdue or gone quiet (no model).
-4. Turn those into finds. Whether one would be let through is asked BEFORE any draft is
-   written, so a loop that already has a find waiting costs nothing on later checks.
-5. Place each new find: the bot's own chat (``chat.py``), Tasks > Ideas, or the page. Those for
-   the chat go out together, as one turn handed to the bot, which looks into them and writes the
-   person one message. Then refresh the brief.
-
-The check itself never calls a tool: it reads ``state.db`` read-only, writes only this plugin's
-own database, and may ask a model for text through Hermes's ``ctx.llm`` on the ``proactive_sweep``
-auxiliary slot, with secrets redacted first. The one thing it sends is that turn to the bot's own
-chat, which ``pre_tool_call`` keeps to reading.
+1. Sync answers from Tasks > Ideas (legacy route) and expire stale unanswered deck cards & zombies.
+2. Read what is new in the person's private chats — including canonical `Bot Chat` (`hidden=1`) —
+   with human-only settling and row-ID watermarks (`session_scan`).
+3. Reconcile open loops against `tasks.db` on EVERY delivery route (`tasks_link.reconcile_loops`).
+4. Evaluate open loops (excluding ones already on `tasks.db`) and watches for anything due,
+   overdue, or gone quiet.
+5. Route findings: non-urgent findings queue into `delivered_to='checkin'` (riding cleanly in the
+   next Chief-of-Staff check-in packet); only time-critical items (overdue or due within 3 hours)
+   become an immediate nudge within `daily_message_budget`.
 """
 from __future__ import annotations
 
-import json
 import logging
 import threading
 from dataclasses import dataclass
@@ -30,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 try:
-    from . import chat as chat_mod, clock, inbox as inbox_mod, policy, radar, session_scan
+    from . import chat as chat_mod, clock, inbox as inbox_mod, policy, radar, session_scan, tasks_link, taste
     from .store import ProactiveStore
 except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     import importlib.util
@@ -53,19 +44,20 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     ProactiveStore = _load("hermes_hq_proactive_store", "store.py").ProactiveStore
     inbox_mod = _load("hermes_hq_proactive_inbox", "inbox.py")
     chat_mod = _load("hermes_hq_proactive_chat", "chat.py")
+    tasks_link = _load("hermes_hq_proactive_tasks_link", "tasks_link.py")
+    taste = _load("hermes_hq_proactive_taste", "taste.py")
 
 logger = logging.getLogger("hermes-hq-proactive")
 
-# One check at a time per database (per bot), not per process: `hermes serve` runs every bot in
-# one process, and one bot's check must not turn another's away.
 _SWEEP_LOCKS: Dict[str, threading.Lock] = {}
 _SWEEP_LOCKS_GUARD = threading.Lock()
 
-SETTLE_MINUTES = 20.0          # a chat is read once it has been quiet this long
-SCAN_PASSES_IDLE = 2           # reading passes per hourly check (one model call each, at most)
-SCAN_PASSES_MANUAL = 4         # and when the person asks for a check by hand
+SETTLE_MINUTES = 20.0
+SCAN_PASSES_IDLE = 2
+SCAN_PASSES_MANUAL = 4
 MAX_SIGNALS_PER_CHECK = 4
 MAX_CLOSED_PER_PASS = 5
+URGENT_DUE_HOURS = 3.0
 
 
 def _lock_for(store: ProactiveStore) -> threading.Lock:
@@ -87,6 +79,7 @@ class DetectedSignal:
     loop_id: Optional[str] = None
     watch_id: Optional[str] = None
     draft_seed: str = ""
+    urgent: bool = False
 
 
 def _local_day(iso: Optional[str]) -> str:
@@ -98,8 +91,6 @@ def _local_day(iso: Optional[str]) -> str:
 
 
 def _local_when(iso: Optional[str]) -> str:
-    """A date and time as the person reads it ("Wed Mar 4, 5:00 PM"). Said as a time, not as
-    "in 5 hours", because the sentence is still on an Ideas card days later."""
     parsed = policy.parse_iso(iso)
     if parsed is None:
         return ""
@@ -109,7 +100,6 @@ def _local_when(iso: Optional[str]) -> str:
 
 
 def _evaluate_watch(watch: Mapping[str, Any], store: ProactiveStore, now_utc: datetime) -> Optional[tuple[DetectedSignal, str]]:
-    """Evaluate one watch in code, without running shell commands or network calls."""
     last_trig = policy.parse_iso(watch.get("last_triggered_at"))
     cooldown_h = float(watch.get("cooldown_hours") or 12.0)
     if last_trig is not None and (now_utc - last_trig) < timedelta(hours=cooldown_h):
@@ -139,6 +129,7 @@ def _evaluate_watch(watch: Mapping[str, Any], store: ProactiveStore, now_utc: da
                     why="A date you asked to be watched is close.",
                     suggested_action="Check where it stands and decide the next step.",
                     watch_id=str(watch["id"]),
+                    urgent=(hours_left <= URGENT_DUE_HOURS),
                 ),
                 f"tripped:{urgency}",
             )
@@ -154,7 +145,6 @@ def _evaluate_watch(watch: Mapping[str, Any], store: ProactiveStore, now_utc: da
             return None
         prev = str(watch.get("last_state") or "")
         if not prev:
-            # First look only notes how the file is now.
             store.update_watch_state(str(watch["id"]), last_state=sig, triggered=False)
             return None
         if sig != prev:
@@ -169,6 +159,7 @@ def _evaluate_watch(watch: Mapping[str, Any], store: ProactiveStore, now_utc: da
                     why="A file you asked to be watched was changed.",
                     suggested_action="Look at the file and sum up what changed.",
                     watch_id=str(watch["id"]),
+                    urgent=False,
                 ),
                 sig,
             )
@@ -187,6 +178,7 @@ def _evaluate_watch(watch: Mapping[str, Any], store: ProactiveStore, now_utc: da
                     why=f"You asked for a look every {int(every_h)} h.",
                     suggested_action=str(cond.get("prompt") or "Take a quick look and report."),
                     watch_id=str(watch["id"]),
+                    urgent=False,
                 ),
                 policy.iso_utc(now_utc),
             )
@@ -200,7 +192,7 @@ def evaluate_signals(
     now_local: Optional[datetime] = None,
     force_brief: bool = False,
 ) -> Dict[str, Any]:
-    """Find what is due, overdue or gone quiet among loops and watches (no model)."""
+    """Find what is due, overdue or gone quiet among loops (excluding task-matched ones) and watches."""
     now_utc = now_utc or policy.utc_now()
     now_local = now_local or clock.to_local(now_utc)
     settings = store.get_settings()
@@ -214,9 +206,12 @@ def evaluate_signals(
     open_loops = store.list_loops(status="open", limit=120)
 
     for lp in open_loops:
+        # Skip loops already tracked on the shared Tasks list.
+        if lp.get("tasks_match_id"):
+            continue
         due = policy.parse_iso(lp.get("due_at"))
         updated = policy.parse_iso(lp.get("updated_at")) or policy.parse_iso(lp.get("created_at"))
-        bots = lp.get("owner") == "bot"   # something the bot said it would do
+        bots = lp.get("owner") == "bot"
         seed = lp.get("detail") or lp["title"]
         if due is not None:
             hours_left = (due - now_utc).total_seconds() / 3600.0
@@ -237,6 +232,7 @@ def evaluate_signals(
                         suggested_action="Have the bot do it now." if bots else "Do it, move the date, or mark it done.",
                         loop_id=lp["id"],
                         draft_seed=seed,
+                        urgent=True,
                     )
                 )
                 continue
@@ -253,6 +249,7 @@ def evaluate_signals(
                         suggested_action="Have the bot get it ready." if bots else "Get it ready before then.",
                         loop_id=lp["id"],
                         draft_seed=seed,
+                        urgent=(hours_left <= URGENT_DUE_HOURS),
                     )
                 )
                 continue
@@ -277,6 +274,7 @@ def evaluate_signals(
                         suggested_action="Have the bot do it now." if bots else "Send a short nudge, or drop it.",
                         loop_id=lp["id"],
                         draft_seed=f"Quick follow-up regarding: {lp['title']}. {lp.get('detail') or ''}".strip(),
+                        urgent=False,
                     )
                 )
 
@@ -309,7 +307,6 @@ def _draft_with_llm(
     focus_note: str = "",
     redact_fn: Optional[Callable[[str], str]] = None,
 ) -> tuple[str, int, Optional[float]]:
-    """Ask the model for a short draft the person can copy and edit."""
     seed = signal.draft_seed or signal.summary
     if redact_fn is not None:
         seed = redact_fn(seed)
@@ -359,14 +356,11 @@ def _build_deterministic_draft(signal: DetectedSignal) -> str:
             f"Hi, just checking in on \"{signal.title.split(':', 1)[-1].strip()}\". "
             f"Let me know if you need anything from my side to keep this moving."
         )
-    # Anything else has nothing to draft without a model: the suggestion already says what is due
-    # and what to do next, and a stock checklist under it only repeats the title.
     return ""
 
 
 # ── The brief ──────────────────────────────────────────────────────────────────
 
-# A kind of open item, as the brief says it.
 _KIND_WORDS = {
     "commitment": "you said you would",
     "waiting_on": "waiting on someone",
@@ -376,17 +370,17 @@ _KIND_WORDS = {
 
 
 def refresh_brief(store: ProactiveStore, *, now_local: Optional[datetime] = None) -> tuple[Dict[str, Any], bool]:
-    """Work out today's brief from what is open right now and save it when it changed.
-
-    Built in code, so it is always current and costs nothing: every check, and every time the
-    bot or the page asks for it. A loop that already has a suggestion waiting is listed once, as
-    that suggestion. Returns ``(brief, changed)``.
-    """
     now_local = now_local or clock.to_local()
     brief_date = now_local.strftime("%Y-%m-%d")
-    pending = store.list_offers(status="pending", limit=15)
+    pending = [
+        of for of in store.list_offers(status="pending", limit=15)
+        if of.get("delivered_to") not in ("", "deck")
+    ]
     covered = store.loop_ids_with_live_offer()
-    open_loops = [lp for lp in store.list_loops(status="open", limit=40) if lp["id"] not in covered]
+    open_loops = [
+        lp for lp in store.list_loops(status="open", limit=40)
+        if lp["id"] not in covered and not lp.get("tasks_match_id")
+    ]
 
     highlights: List[Dict[str, Any]] = []
     for of in pending[:5]:
@@ -462,9 +456,8 @@ _SCAN_SCHEMA = {
                     "title": {"type": "string"},
                     "summary": {"type": "string"},
                     "why": {"type": "string"},
-                    "draft_content": {"type": "string"},
                     "suggested_action": {"type": "string"},
-                    "confidence": {"type": "number"},
+                    "urgent": {"type": "boolean"},
                     "about_loop": {"type": "string"},
                 },
                 "required": ["category", "title", "summary"],
@@ -482,32 +475,28 @@ def _extract_from_chats_with_llm(
     open_loops: List[Mapping[str, Any]],
     focus_note: str = "",
     skip_note: str = "",
+    hidden_topics: Sequence[str] = (),
     redact_fn: Optional[Callable[[str], str]] = None,
 ) -> tuple[Dict[str, Any], int, Optional[float]]:
-    """One bounded, redacted model call over the new chat text and the loops already open."""
     listed = "\n".join(f"- {lp['id']}: ({lp['kind']}) {lp['title']}" for lp in open_loops[:40]) or "(none)"
     payload = f"ALREADY OPEN:\n{listed}\n\nNEW CHAT TEXT:\n{digest_text}"
     if redact_fn is not None:
         payload = redact_fn(payload)
 
     instructions = (
-        "You review new chat text between a user and their assistant, plus the list of things already tracked "
+        "You review new 1:1 chat text between a user and their assistant, plus the list of things already tracked "
         "as open. Return three lists. "
-        "`open_loops`: things still open that are NOT on the list already: the user is waiting on someone, owes a "
-        "follow-up, has something to get ready for, said they would do something, or the assistant said it would "
-        "come back to something (owner `bot`). Leave out anything the chat shows was finished. "
+        "`open_loops`: genuine unresolved commitments, waiting-on items, pre-event prep, or promises the assistant "
+        "made (owner `bot`) NOT on the list already. Leave out anything finished or already answered. "
         "`resolved_loop_ids`: ids from the list that this chat text clearly shows are done or no longer wanted. "
-        "Only when it is plain; when in doubt leave it open. "
-        "`offers`: at most 2 things worth the assistant bringing up with the user on its own, today. The bar is "
-        "high: would the user be glad of a message about it? Prefer what the assistant can move forward itself by "
-        "reading and looking things up (check a price, a date, a schedule, whether something arrived, compare two "
-        "options) over a reminder of something only the user can do. Leave out what the assistant already answered "
-        "in this chat, what the user is plainly handling, and what loses nothing by waiting. `title` names the thing "
-        "to look into and `summary` says exactly what to find out. Set `about_loop` to the id from the list, or the "
-        "exact title of one of your `open_loops`, when the offer is about that. "
-        "Return empty lists for casual chat or when everything is settled. Never suggest sending, paying, booking, "
-        "posting or deleting something without the user's OK."
+        "`offers`: at most 2 concrete things worth surfacing in the next Chief-of-Staff check-in (set `urgent: true` "
+        "ONLY if time-sensitive within a few hours today). Prefer what the assistant can prepare or look up itself. "
+        "Set `about_loop` to the id from the list or exact title of one of your `open_loops`. "
+        "Return empty lists for casual chat or settled work. Never propose sending, paying, booking, posting or "
+        "deleting without the user's OK."
     )
+    if hidden_topics:
+        instructions += " Skip topics the user recently hid: " + "; ".join(hidden_topics[:6]) + "."
     if focus_note:
         instructions += f" The user wants a heads-up about: {focus_note[:200]}"
     if skip_note:
@@ -518,7 +507,7 @@ def _extract_from_chats_with_llm(
         input=[{"type": "text", "text": payload}],
         json_schema=_SCAN_SCHEMA,
         json_mode=True,
-        max_tokens=700,
+        max_tokens=600,
         timeout=30.0,
         purpose="proactive_chat_scan",
         task="proactive_sweep",
@@ -586,7 +575,6 @@ def _scan_recent_chats(
     inbox: Any,
     door: Any = None,
 ) -> Dict[str, Any]:
-    """Read what is new in the person's chats and act on it. See the module docstring."""
     out = _new_scan_result()
     if not settings.get("scan_recent_chats", True):
         return out
@@ -594,30 +582,55 @@ def _scan_recent_chats(
     if db_path is None:
         return out
     if llm_wanted and not use_llm:
-        # A model would read these, and may not right now (quiet hours). Leave them unread for the
-        # first check after, instead of reading them in code only and moving the bookmarks on.
         out["held"] = "quiet_hours"
         return out
 
     manual = trigger == "manual"
     radar_on = bool(settings.get("loop_radar_enabled", True))
+    hidden_topics = taste.digest(store, now=now_utc).hidden
+
     for _ in range(SCAN_PASSES_MANUAL if manual else SCAN_PASSES_IDLE):
         bundle = session_scan.read_recent_chats(
             db_path,
             lookback_hours=int(settings.get("scan_lookback_hours", 72)),
             marks=store.get_scan_marks(),
+            id_marks=store.get_scan_id_marks(),
             now_utc=now_utc,
             settle_minutes=0.0 if manual else SETTLE_MINUTES,
         )
         out["waiting"] = bundle.waiting
         out["more"] = bundle.more
-        if not bundle.marks:
+        if not bundle.marks and not bundle.id_marks:
             break
         out["sessions_scanned"] += bundle.sessions_scanned
         out["messages_scanned"] += bundle.messages_scanned
 
-        # In code first: what the person said they would do, and what the bot said it would.
-        if radar_on:
+        if use_llm and bundle.digest_text:
+            open_loops = store.list_loops(status="open", limit=40)
+            try:
+                extracted, tok, cost = _extract_from_chats_with_llm(
+                    llm,
+                    bundle.digest_text,
+                    open_loops=open_loops,
+                    focus_note=str(settings.get("focus_note") or ""),
+                    skip_note=str(settings.get("skip_note") or ""),
+                    hidden_topics=hidden_topics,
+                    redact_fn=redact_fn,
+                )
+            except Exception as exc:
+                logger.debug("proactive chat scan: model call failed, will read again: %s", exc)
+                out["held"] = "model_failed"
+                out["more"] = True
+                break
+            out["tokens_used"] += tok
+            if cost is not None:
+                out["cost_usd"] = float(out["cost_usd"] or 0.0) + float(cost)
+            _apply_scan_answer(
+                store, extracted, open_loops, out, radar_on=radar_on, trigger=trigger,
+                now_utc=now_utc, now_local=now_local, inbox=inbox, door=door,
+            )
+        elif radar_on and not use_llm:
+            # Zero-cost deterministic fallback only when model scanning is turned off.
             for turn in bundle.turns:
                 turn_dt = datetime.fromtimestamp(turn.timestamp, tz=timezone.utc) if turn.timestamp > 0 else now_utc
                 found = (
@@ -629,30 +642,7 @@ def _scan_recent_chats(
                     if _capture(store, item, turn):
                         out["loops_captured"] += 1
 
-        if use_llm and bundle.digest_text:
-            open_loops = store.list_loops(status="open", limit=40)
-            try:
-                extracted, tok, cost = _extract_from_chats_with_llm(
-                    llm,
-                    bundle.digest_text,
-                    open_loops=open_loops,
-                    focus_note=str(settings.get("focus_note") or ""),
-                    skip_note=str(settings.get("skip_note") or ""),
-                    redact_fn=redact_fn,
-                )
-            except Exception as exc:
-                # Bookmarks stay where they were, so the next check reads this text again.
-                logger.debug("proactive chat scan: model call failed, will read again: %s", exc)
-                out["held"] = "model_failed"
-                out["more"] = True
-                break
-            out["tokens_used"] += tok
-            if cost is not None:
-                out["cost_usd"] = float(out["cost_usd"] or 0.0) + float(cost)
-            _apply_scan_answer(store, extracted, open_loops, out, radar_on=radar_on, trigger=trigger,
-                               now_utc=now_utc, now_local=now_local, inbox=inbox, door=door)
-
-        store.save_scan_marks(bundle.marks, now=now_utc)
+        store.save_scan_marks(bundle.marks, id_marks=bundle.id_marks, now=now_utc)
         store.set_meta("last_chat_scan_at", policy.iso_utc(now_utc))
         if not bundle.more:
             break
@@ -707,7 +697,6 @@ def _apply_scan_answer(
             if created:
                 out["loops_captured"] += 1
 
-        # What the chat shows got done. Only ids we showed the model, and never a guess of its own.
         for raw_id in extracted.get("resolved_loop_ids", []):
             loop_id = str(raw_id or "").strip()
             if loop_id not in shown_ids:
@@ -731,24 +720,25 @@ def _apply_scan_answer(
         summary = str(raw_of.get("summary") or "").strip()
         if len(title) < 5 or len(summary) < 8:
             continue
+        tkey = taste.topic_key(title)
+        if taste.suppressed(store, tkey, title, now=now_utc):
+            out["suppressed"] += 1
+            continue
         cat = str(raw_of.get("category") or "next_step").strip().lower()
         if cat not in policy.OFFER_CATEGORIES:
             cat = "next_step"
-        try:
-            conf = float(raw_of.get("confidence") if raw_of.get("confidence") is not None else 0.76)
-        except (TypeError, ValueError):
-            conf = 0.76
         about = str(raw_of.get("about_loop") or "").strip()
         loop_id = about if about in shown_ids else by_title.get(about.lower())
+        urgent = bool(raw_of.get("urgent", False))
         res = store.create_offer(
             category=cat,
             title=title,
             summary=summary,
             why=str(raw_of.get("why") or "Seen in a recent chat.").strip(),
-            draft_content=str(raw_of.get("draft_content") or "").strip(),
+            draft_content="",
             suggested_action=str(raw_of.get("suggested_action") or "").strip(),
             tier=1,
-            confidence=conf,
+            confidence=0.80,
             loop_id=loop_id,
             source_session="chat_scan",
             trigger=f"{trigger}:chat_scan",
@@ -756,7 +746,10 @@ def _apply_scan_answer(
             now_local=now_local,
         )
         if res.get("ok"):
-            res["offer"]["shown_in"] = inbox_mod.deliver(store, res["offer"], inbox, door)
+            # Non-urgent chat-scan findings queue into the next Chief-of-Staff check-in instead of nagging.
+            res["offer"]["shown_in"] = inbox_mod.deliver(
+                store, res["offer"], inbox, door, queue_for_checkin=(not urgent)
+            )
             out["offers_created"].append(res["offer"])
         elif res.get("status") == "suppressed":
             out["suppressed"] += 1
@@ -764,17 +757,18 @@ def _apply_scan_answer(
 
 # ── The check itself ───────────────────────────────────────────────────────────
 
-# Why finds meant for the bot's chat did not go out on this check, for the check's own summary.
 _HELD_WORDS = {
     "quiet_hours": "kept {n} for after quiet hours",
-    "limit": "kept {n} for tomorrow (today's limit of messages)",
+    "limit": "kept {n} for tomorrow (today's limit of extra nudges)",
     "busy": "kept {n} until you are done talking to the bot",
     "not_running": "could not reach the bot's chat, so {n} will wait",
     "no_chat": "could not reach the bot's chat, so {n} will wait",
     "refused": "could not reach the bot's chat, so {n} will wait",
+    "ambiguous": "waiting to confirm delivery of {n}",
     "failed": "the bot could not answer, so {n} will be tried again",
     "unavailable": "could not reach the bot's chat, so {n} will wait",
 }
+
 
 def run_signal_sweep(
     store: ProactiveStore,
@@ -787,6 +781,8 @@ def run_signal_sweep(
     now_utc: Optional[datetime] = None,
     now_local: Optional[datetime] = None,
     state_db_path: Optional[Path] = None,
+    tasks_db_path: Optional[Path] = None,
+    profile: str = "default",
     inbox: Any = None,
     door: Any = None,
 ) -> Dict[str, Any]:
@@ -822,10 +818,11 @@ def run_signal_sweep(
         use_llm = llm_wanted and (not quiet or manual)
         on_page = inbox_mod.describe(store, inbox, door)["goes_to"] == "page"
 
-        # 1. What the person did with earlier finds.
+        # 1. Sync legacy Ideas answers & expire stale unanswered deck cards / zombie offers.
         synced = inbox_mod.sync(store, inbox)
+        expired_maint = taste.expire_unanswered(store, now=now_utc)
 
-        # 2. What is new in their chats.
+        # 2. Scan new human messages in private chats (including canonical Bot Chat).
         scan_res = _scan_recent_chats(
             store,
             settings=settings,
@@ -840,10 +837,12 @@ def run_signal_sweep(
             inbox=inbox,
             door=door,
         )
-        # An item the chats just closed takes its suggestion with it, also one made a moment ago.
+
+        # 2b. Reconcile loops against shared tasks.db on EVERY delivery route (not only Ideas).
+        reconciled = tasks_link.reconcile_loops(store, profile, path=tasks_db_path, now_utc=now_utc)
         inbox_mod.settle_closed(store, inbox)
 
-        # 3. What is due, overdue or gone quiet.
+        # 3. Evaluate remaining open loops and watches.
         eval_out = evaluate_signals(store, now_utc=now_utc, now_local=now_local)
         signals: List[DetectedSignal] = eval_out["signals"]
 
@@ -854,8 +853,12 @@ def run_signal_sweep(
         cost_seen = scan_res["cost_usd"] is not None
         already_waiting = 0
 
-        # 4. Suggestions. Ask first, draft second.
+        # 4. Turn due/overdue/stale signals into finds (skip suppressed topics).
         for sig in signals[:MAX_SIGNALS_PER_CHECK]:
+            tkey = taste.topic_key(sig.title, category=sig.category)
+            if taste.suppressed(store, tkey, sig.title, now=now_utc):
+                suppressed_count += 1
+                continue
             ask = store.precheck_offer(
                 category=sig.category,
                 title=sig.title,
@@ -873,10 +876,6 @@ def run_signal_sweep(
                 continue
 
             draft_text = _build_deterministic_draft(sig) if on_page else ""
-            # A model-written draft is for a suggestion shown on the page. In the chat the bot looks
-            # into it itself, in Ideas it does the work when the person taps Add & Start, and one
-            # only kept quietly (over today's limit) may never be opened: a draft for any of those
-            # would be paid for and not read.
             worth_a_draft = int(ask.get("tier", sig.tier)) >= 1 and on_page
             if use_llm and worth_a_draft and sig.category in ("follow_up", "pre_event", "prepared_draft"):
                 try:
@@ -908,9 +907,11 @@ def run_signal_sweep(
             )
             if res.get("ok"):
                 if sig.loop_id and draft_text:
-                    # touch=False: our own draft must not make an untouched loop look fresh.
                     store.update_loop(sig.loop_id, prep_artifact=draft_text, touch=False)
-                res["offer"]["shown_in"] = inbox_mod.deliver(store, res["offer"], inbox, door)
+                # Urgent (overdue / due <= 3h) goes to immediate nudge; non-urgent queues for check-in.
+                res["offer"]["shown_in"] = inbox_mod.deliver(
+                    store, res["offer"], inbox, door, queue_for_checkin=(not sig.urgent)
+                )
                 created_offers.append(res["offer"])
             elif res.get("status") == "suppressed":
                 suppressed_count += 1
@@ -927,10 +928,7 @@ def run_signal_sweep(
         for wid, state_str in eval_out["watch_updates"]:
             store.update_watch_state(wid, last_state=state_str, triggered=True)
 
-        # 4b. Hand what is meant for the bot's chat to the bot, as one message (new finds, and
-        # ones held back earlier for quiet hours, the day's limit or a chat in full flow).
-        # If the setting has since moved away from the chat (or this Hermes lost the door), the
-        # ones still waiting go where finds go now instead.
+        # 4b. Deliver urgent nudges waiting for the bot's chat (bounded by daily_message_budget).
         if inbox_mod.describe(store, inbox, door)["goes_to"] == "chat":
             said = chat_mod.say_waiting(
                 store, door, quiet=quiet, manual=manual, now_utc=now_utc, day_words=_local_day, trigger=trigger
@@ -939,10 +937,10 @@ def run_signal_sweep(
             inbox_mod.move_waiting(store, inbox, door)
             said = {"said": 0, "waiting": 0, "held": "", "titles": []}
 
-        # 5. The brief, as things stand now.
+        # 5. Refresh summary brief.
         brief = None
         brief_changed = False
-        if settings.get("daily_brief_enabled", True) or force_brief:
+        if settings.get("morning_checkin", settings.get("daily_brief_enabled", True)) or force_brief:
             brief, brief_changed = refresh_brief(store, now_local=now_local)
             if brief_changed:
                 emit("brief_ready", {"brief_date": brief["brief_date"], "highlights": len(brief["highlights"])})
@@ -950,14 +948,15 @@ def run_signal_sweep(
         chats_scanned = int(scan_res["sessions_scanned"])
         messages_scanned = int(scan_res["messages_scanned"])
         loops_captured = int(scan_res["loops_captured"])
-        loops_closed = int(scan_res["loops_closed"]) + synced["added"] + synced["dismissed"]
+        loops_closed = int(scan_res["loops_closed"]) + synced["added"] + synced["dismissed"] + reconciled["resolved"]
         sent_to_ideas = sum(1 for o in created_offers if o.get("shown_in") == "ideas")
         suggested = [o for o in created_offers if int(o.get("tier") or 0) >= 1]
         kept_quietly = len(created_offers) - len(suggested)
+        for_checkin = sum(1 for o in suggested if o.get("shown_in") == "checkin")
         for_chat = sum(1 for o in suggested if o.get("shown_in") == "chat")
         nothing_new = not (
-            created_offers or loops_captured or loops_closed or synced["expired"] or eval_out["expired_offers"]
-            or said["said"]
+            created_offers or loops_captured or loops_closed or synced["expired"]
+            or eval_out["expired_offers"] or said["said"] or expired_maint["expired_cards"]
         )
 
         parts = []
@@ -971,13 +970,15 @@ def run_signal_sweep(
             parts.append(f"noted {loops_captured} open item{'s' if loops_captured != 1 else ''}")
         if loops_closed:
             parts.append(f"closed {loops_closed}")
-        if suggested and for_chat == len(suggested):
-            parts.append(f"found {for_chat} thing{'s' if for_chat != 1 else ''} worth bringing up")
-        elif suggested:
+        if for_checkin:
+            parts.append(f"queued {for_checkin} item{'s' if for_checkin != 1 else ''} for the next check-in")
+        if for_chat:
+            parts.append(f"found {for_chat} urgent thing{'s' if for_chat != 1 else ''}")
+        elif suggested and not for_checkin:
             where = " (sent to Tasks › Ideas)" if sent_to_ideas == len(suggested) else ""
             parts.append(f"made {len(suggested)} suggestion{'s' if len(suggested) != 1 else ''}{where}")
         if said["said"]:
-            parts.append(f"asked the bot to message you about {said['said']}")
+            parts.append(f"sent an urgent nudge about {said['said']}")
         if said["held"] and said["waiting"]:
             parts.append(_HELD_WORDS.get(said["held"], _HELD_WORDS["refused"]).format(n=said["waiting"]))
         if kept_quietly:
@@ -991,8 +992,10 @@ def run_signal_sweep(
             "messages_scanned": messages_scanned,
             "loops_captured": loops_captured,
             "loops_closed": loops_closed,
+            "tasks_reconciled": reconciled,
             "signals_detected": len(signals),
             "created_offers": len(created_offers),
+            "queued_for_checkin": for_checkin,
             "sent_to_ideas": sent_to_ideas,
             "said_in_chat": int(said["said"]),
             "chat_waiting": int(said["waiting"]),
@@ -1007,8 +1010,6 @@ def run_signal_sweep(
             "quiet_hours": quiet,
         }
         store.note_check(trigger=trigger, summary=summary_text, tokens_used=total_tokens, quiet=nothing_new, now=now_utc)
-        # A check the person asked for, or one that did something, goes in the activity list. An
-        # hourly check with nothing to say is only noted as the latest check.
         if manual or not nothing_new or total_tokens:
             store.log_audit(
                 event_type="sweep_quiet" if nothing_new else "sweep_completed",

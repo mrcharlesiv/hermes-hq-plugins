@@ -1,19 +1,21 @@
-"""Read-only chat reader for hermes-hq-proactive (Beta).
+"""Read-only chat reader for hermes-hq-proactive (0.6.0).
 
 Reads the person's own one-to-one chats from the active Hermes profile's ``state.db`` strictly in
 SQLite read-only mode (``mode=ro`` + ``PRAGMA query_only=ON``).
 
-How it reads (0.3.0):
-
-* One bookmark per chat. Each chat is read oldest first from its own bookmark, so a busy chat is
-  finished over a few checks instead of being skipped. (0.2.0 read the newest 8 messages of each
-  chat and then moved a single bookmark past everything else.)
-* The caller saves the new bookmarks only once it has dealt with what was read, so a failed
-  model call means the same messages are read again next time.
-* A chat that was active in the last few minutes is left for a later check, so a conversation is
-  not judged halfway through.
-* Continued chats (a chat carried on after a long history is folded up) are read like any other;
-  scheduled jobs, helper agents, one-shots, hidden and archived chats, and group chats are not.
+0.6.0 fixes:
+* Always includes the bot's canonical ``Bot Chat`` (``title = 'Bot Chat'``, plus its non-subagent
+  resume lineage) even when ``hidden = 1`` (Hermes Bot Mode always hides canonical Bot Chats).
+  Hidden task threads (``Task: ...``) remain excluded.
+* Filters human messages strictly via ``display_kind`` (``NULL``, ``''``, or ``'steer'``) and
+  excludes relayed notices, background process completions, and proactive card-tap triggers.
+* Pairs assistant turns ONLY after kept human turns (dropping automated cron replies, hidden/failed
+  turns, and bare ``[SILENT]`` responses).
+* Computes ``settle_minutes`` from the newest **human** message timestamp, so periodic cron
+  notifications in ``Bot Chat`` never starve settling.
+* Supports integer row-ID watermarking alongside timestamps and reads both active and recently
+  compacted non-summary rows so equal-timestamp and compressed turns are never skipped.
+* Exposes pure ``read_human_lines(...)`` (never mutates bookmarks) for the Chief-of-Staff packet.
 """
 from __future__ import annotations
 
@@ -43,6 +45,11 @@ EXCLUDED_SOURCES = frozenset({
     "webhook",
 })
 SHARED_CHAT_TYPES = ("group", "supergroup", "channel", "room", "forum", "thread", "guild")
+LOCAL_SOURCES = frozenset({"", "cli", "tui", "desktop", "acp", "local", "app", "web", "api", "codex-cli"})
+PRIVATE_CHAT_TYPES = frozenset({"dm", "private", "direct"})
+
+HUMAN_DISPLAY_KINDS = frozenset({"", "steer"})
+SKIP_ASSISTANT_DISPLAY_KINDS = frozenset({"hidden", "failed_turn"})
 
 _INTERNAL_TITLE_PREFIXES = (
     "cron:",
@@ -54,6 +61,13 @@ _INTERNAL_TITLE_PREFIXES = (
 
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```", re.M)
 _WS_RE = re.compile(r"\s+")
+_CARD_MARK_RE = re.compile(r"^\s*\[Hermes HQ proactive\b", re.I)
+_PROMISE_RE = re.compile(
+    r"\b(?:i['’]?ll|i\s+will|i['’]?m\s+going\s+to|let\s+me)\s+"
+    r"(?:check\s+back|follow\s+up|circle\s+back|keep\s+an\s+eye|monitor|watch\s+for|"
+    r"let\s+you\s+know|remind\s+you|get\s+back\s+to\s+you|report\s+back|update\s+you)\b",
+    re.I,
+)
 
 USER_DIGEST_CHARS = 420
 ASSISTANT_DIGEST_CHARS = 260
@@ -67,6 +81,17 @@ class ScannedTurn:
     role: str
     content: str
     timestamp: float
+    message_id: int = 0
+
+
+@dataclass(frozen=True)
+class HumanLine:
+    session_id: str
+    session_title: str
+    role: str
+    text: str
+    timestamp: float
+    is_bot_chat: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,10 +100,12 @@ class ChatScanBundle:
     messages_scanned: int
     turns: Tuple[ScannedTurn, ...]
     digest_text: str
-    # chat id -> timestamp of the last message read from it; the caller saves these when done.
+    # chat id -> timestamp of the last message read from it; caller saves these when done.
     marks: Mapping[str, float] = field(default_factory=dict)
-    more: bool = False   # something was left unread for the next pass
-    waiting: int = 0     # chats left alone because they were active a moment ago
+    # chat id -> integer message id read up to (when messages.id exists).
+    id_marks: Mapping[str, int] = field(default_factory=dict)
+    more: bool = False
+    waiting: int = 0
 
     @property
     def user_turns(self) -> Tuple[ScannedTurn, ...]:
@@ -162,8 +189,163 @@ def _is_excluded_session(source: str, title: str) -> bool:
 
 
 def _is_relayed_notice(text: str) -> bool:
-    """A job's output handed to the chat as an inbound turn; nobody typed it."""
-    return text.startswith("[") and "not the user" in text[:400].lower()
+    """A job's output or system notice handed to the chat as an inbound turn; nobody typed it."""
+    t = (text or "").lstrip()
+    if not t.startswith("["):
+        return False
+    head = t[:400].lower()
+    return (
+        "not the user" in head
+        or head.startswith("[important: background process ")
+        or head.startswith("[important: you are running as a scheduled cron")
+        or head.startswith("[cron delivery:")
+        or head.startswith("[cronjob ")
+    )
+
+
+def _is_human_user_row(role: str, content: str, display_kind: str) -> bool:
+    if role != "user":
+        return False
+    dk = (display_kind or "").strip().lower()
+    if dk not in HUMAN_DISPLAY_KINDS:
+        return False
+    text = (content or "").strip()
+    if not text or text.startswith("/"):
+        return False
+    if _is_relayed_notice(text) or _CARD_MARK_RE.match(text):
+        return False
+    return True
+
+
+def _is_private_session_row(source: str, chat_type: str, session_key: str) -> bool:
+    src = (source or "").strip().lower()
+    ct = (chat_type or "").strip().lower()
+    sk = (session_key or "").strip().lower()
+    if ct in SHARED_CHAT_TYPES or any(f":{k}:" in sk for k in SHARED_CHAT_TYPES):
+        return False
+    if ct in PRIVATE_CHAT_TYPES or ":dm:" in sk:
+        return True
+    return src in LOCAL_SOURCES
+
+
+def _bot_chat_ids(conn: sqlite3.Connection, s_cols: set[str]) -> set[str]:
+    """Session IDs belonging to the canonical unarchived `Bot Chat` (including resume lineage)."""
+    if "title" not in s_cols:
+        return set()
+    archived_cond = "AND COALESCE(archived, 0) = 0" if "archived" in s_cols else ""
+    try:
+        if "parent_session_id" in s_cols:
+            rows = conn.execute(
+                f"""
+                WITH RECURSIVE bc(id) AS (
+                    SELECT id FROM sessions WHERE title = 'Bot Chat' {archived_cond}
+                    UNION
+                    SELECT s.id FROM sessions s JOIN bc ON s.parent_session_id = bc.id
+                    WHERE LOWER(COALESCE(s.source, '')) NOT IN ('subagent', 'cron', 'oneshot', 'kanban', 'worker')
+                    {archived_cond}
+                )
+                SELECT id FROM bc
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT id FROM sessions WHERE title = 'Bot Chat' {archived_cond}"
+            ).fetchall()
+        return {str(r[0]) for r in rows if r[0]}
+    except sqlite3.Error:
+        return set()
+
+
+def _eligible_sessions(
+    conn: sqlite3.Connection,
+    s_cols: set[str],
+    *,
+    cutoff_ts: float,
+    mode: str = "all",  # "all" | "botchat" | "private"
+) -> Tuple[List[Dict[str, Any]], set[str]]:
+    """Return `(eligible_rows, botchat_ids)` ordered oldest-active first (for scanning) or newest-first."""
+    bc_ids = _bot_chat_ids(conn, s_cols)
+    activity_cols = [c for c in ("last_activity_at", "ended_at", "started_at") if c in s_cols]
+    activity_expr = (
+        f"MAX({', '.join(f'COALESCE({c}, 0)' for c in activity_cols)})"
+        if len(activity_cols) > 1
+        else activity_cols[0]
+    )
+    title_col = "COALESCE(title, '') AS title" if "title" in s_cols else "'' AS title"
+    ct_col = "COALESCE(chat_type, '') AS chat_type" if "chat_type" in s_cols else "'' AS chat_type"
+    sk_col = "COALESCE(session_key, '') AS session_key" if "session_key" in s_cols else "'' AS session_key"
+    hidden_col = "COALESCE(hidden, 0) AS hidden" if "hidden" in s_cols else "0 AS hidden"
+
+    excluded_list = sorted(EXCLUDED_SOURCES)
+    s_where = [
+        f"{activity_expr} >= ?",
+        f"LOWER(COALESCE(source, '')) NOT IN ({', '.join('?' for _ in excluded_list)})",
+    ]
+    params: List[Any] = [cutoff_ts, *excluded_list]
+    if "archived" in s_cols:
+        s_where.append("COALESCE(archived, 0) = 0")
+    if "chat_type" in s_cols:
+        s_where.append(f"LOWER(COALESCE(chat_type, '')) NOT IN ({', '.join('?' for _ in SHARED_CHAT_TYPES)})")
+        params.extend(SHARED_CHAT_TYPES)
+    if "session_key" in s_cols:
+        for kind in SHARED_CHAT_TYPES:
+            s_where.append("COALESCE(session_key, '') NOT LIKE ?")
+            params.append(f"%:{kind}:%")
+
+    # Allow hidden=0 OR canonical Bot Chat IDs (never hidden Task: ... chats).
+    if mode == "botchat":
+        if not bc_ids:
+            return [], bc_ids
+        s_where.append(f"id IN ({', '.join('?' for _ in bc_ids)})")
+        params.extend(sorted(bc_ids))
+    elif mode == "private":
+        if "hidden" in s_cols:
+            s_where.append("COALESCE(hidden, 0) = 0")
+        if bc_ids:
+            s_where.append(f"id NOT IN ({', '.join('?' for _ in bc_ids)})")
+            params.extend(sorted(bc_ids))
+    else:
+        if "hidden" in s_cols:
+            if bc_ids:
+                s_where.append(f"(COALESCE(hidden, 0) = 0 OR id IN ({', '.join('?' for _ in bc_ids)}))")
+                params.extend(sorted(bc_ids))
+            else:
+                s_where.append("COALESCE(hidden, 0) = 0")
+
+    rows = conn.execute(
+        f"SELECT id, source, {title_col}, {ct_col}, {sk_col}, {hidden_col}, {activity_expr} AS activity_ts "
+        f"FROM sessions WHERE {' AND '.join(s_where)} ORDER BY activity_ts ASC LIMIT 600",
+        params,
+    ).fetchall()
+
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        sid = str(r["id"] or "")
+        src = str(r["source"] or "")
+        title = str(r["title"] or "").strip()
+        if not sid or _is_excluded_session(src, title):
+            continue
+        if not _is_private_session_row(src, str(r["chat_type"] or ""), str(r["session_key"] or "")):
+            continue
+        out.append({
+            "id": sid,
+            "source": src,
+            "title": title,
+            "activity_ts": float(r["activity_ts"] or 0.0),
+            "is_bot_chat": sid in bc_ids,
+        })
+    return out, bc_ids
+
+
+def _message_visibility_clauses(m_cols: set[str]) -> List[str]:
+    clauses: List[str] = []
+    if "active" in m_cols and "compacted" in m_cols:
+        clauses.append("(COALESCE(active, 1) = 1 OR COALESCE(compacted, 0) = 1)")
+    elif "active" in m_cols:
+        clauses.append("COALESCE(active, 1) = 1")
+    if "_compressed_summary" in m_cols:
+        clauses.append("COALESCE(_compressed_summary, 0) = 0")
+    return clauses
 
 
 def read_recent_chats(
@@ -171,6 +353,7 @@ def read_recent_chats(
     *,
     lookback_hours: int = 72,
     marks: Optional[Mapping[str, float]] = None,
+    id_marks: Optional[Mapping[str, int]] = None,
     now_utc: Optional[datetime] = None,
     settle_minutes: float = 20.0,
     max_sessions: int = 12,
@@ -178,27 +361,22 @@ def read_recent_chats(
     max_total_messages: int = 160,
     max_digest_chars: int = 9000,
 ) -> ChatScanBundle:
-    """Read what is new in the person's recent chats, oldest first, from each chat's bookmark.
-
-    *marks* maps a chat id to the timestamp already read up to. The bundle's own ``marks`` are
-    the new bookmarks for the chats read in this pass. ``settle_minutes=0`` reads chats that are
-    still going (a check the person asked for by hand).
-    """
+    """Read what is new in the person's recent chats (including `Bot Chat`), oldest first."""
     if state_db_path is None:
         return EMPTY
     path = Path(state_db_path)
     if not path.is_file():
         return EMPTY
 
-    known = dict(marks or {})
+    known_ts = dict(marks or {})
+    known_id = dict(id_marks or {})
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     hours = max(1, min(336, int(lookback_hours)))
     cutoff_ts = (now_dt - timedelta(hours=hours)).timestamp()
     settle_ts = now_dt.timestamp() - max(0.0, float(settle_minutes)) * 60.0
 
     try:
-        uri = f"file:{path.resolve()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=3.0)
     except (sqlite3.Error, OSError):
         return EMPTY
 
@@ -215,112 +393,152 @@ def read_recent_chats(
             if not {"session_id", "role", "content", "timestamp"}.issubset(m_cols):
                 return EMPTY
 
-            activity_cols = [c for c in ("last_activity_at", "ended_at", "started_at") if c in s_cols]
-            activity_expr = (
-                f"MAX({', '.join(f'COALESCE({c}, 0)' for c in activity_cols)})" if len(activity_cols) > 1 else activity_cols[0]
-            )
-            title_col = "title" if "title" in s_cols else "'' AS title"
+            has_id = "id" in m_cols
+            has_dk = "display_kind" in m_cols
+            vis = _message_visibility_clauses(m_cols)
 
-            excluded_list = sorted(EXCLUDED_SOURCES)
-            s_where = [
-                f"{activity_expr} >= ?",
-                f"LOWER(COALESCE(source, '')) NOT IN ({', '.join('?' for _ in excluded_list)})",
-            ]
-            params: List[Any] = [cutoff_ts, *excluded_list]
-            if "hidden" in s_cols:
-                s_where.append("COALESCE(hidden, 0) = 0")
-            if "archived" in s_cols:
-                s_where.append("COALESCE(archived, 0) = 0")
-            if "chat_type" in s_cols:
-                s_where.append(f"LOWER(COALESCE(chat_type, '')) NOT IN ({', '.join('?' for _ in SHARED_CHAT_TYPES)})")
-                params.extend(SHARED_CHAT_TYPES)
-            if "session_key" in s_cols:
-                for kind in SHARED_CHAT_TYPES:
-                    s_where.append("COALESCE(session_key, '') NOT LIKE ?")
-                    params.append(f"%:{kind}:%")
+            sessions, _ = _eligible_sessions(conn, s_cols, cutoff_ts=cutoff_ts, mode="all")
 
-            # Oldest activity first, so a chat that went quiet is finished before a newer one starts.
-            session_rows = conn.execute(
-                f"SELECT id, source, {title_col}, {activity_expr} AS activity_ts FROM sessions "
-                f"WHERE {' AND '.join(s_where)} ORDER BY activity_ts ASC LIMIT 400",
-                params,
-            ).fetchall()
+            id_sel = "id" if has_id else "0 AS id"
+            dk_sel = "COALESCE(display_kind, '') AS display_kind" if has_dk else "'' AS display_kind"
 
-            m_where = [
+            base_where = [
                 "session_id = ?",
                 "role IN ('user', 'assistant')",
-                "timestamp > ?",
                 "content IS NOT NULL",
                 "TRIM(content) <> ''",
+                *vis,
             ]
-            if "active" in m_cols:
-                m_where.append("COALESCE(active, 1) = 1")
-            if "_compressed_summary" in m_cols:
-                m_where.append("COALESCE(_compressed_summary, 0) = 0")
-            msg_sql = (
-                f"SELECT role, content, timestamp FROM messages WHERE {' AND '.join(m_where)} "
-                f"ORDER BY timestamp ASC LIMIT ?"
-            )
-            newest_sql = f"SELECT MAX(timestamp) FROM messages WHERE {' AND '.join(m_where)}"
+            order_col = "id ASC" if has_id else "timestamp ASC"
 
             sessions_scanned = 0
             total_messages = 0
             waiting = 0
             more = False
             new_marks: Dict[str, float] = {}
+            new_id_marks: Dict[str, int] = {}
             turns: List[ScannedTurn] = []
             digest_sections: List[str] = []
             digest_len = 0
 
-            for srow in session_rows:
-                sid = str(srow["id"] or "")
-                source = str(srow["source"] or "")
-                title = str(srow["title"] or "").strip()
-                activity_ts = float(srow["activity_ts"] or 0.0)
-                if not sid or _is_excluded_session(source, title):
-                    continue
-                since = max(cutoff_ts, float(known.get(sid, 0.0)))
-                newest = conn.execute(newest_sql, (sid, since)).fetchone()[0]
-                if newest is None:
-                    continue   # nothing new in this chat
-                if float(newest) > settle_ts:
-                    waiting += 1
-                    continue   # still going; read it once it has gone quiet
+            for srow in sessions:
+                sid = srow["id"]
+                source = srow["source"]
+                title = srow["title"]
+                activity_ts = srow["activity_ts"]
+
+                since_ts = max(cutoff_ts, float(known_ts.get(sid, 0.0)))
+                since_id = int(known_id.get(sid, 0)) if has_id else 0
+
+                if has_id and since_id > 0:
+                    cursor_clause = "(id > ? AND timestamp >= ?)"
+                    cursor_params: Tuple[Any, ...] = (sid, since_id, cutoff_ts)
+                else:
+                    cursor_clause = "timestamp > ?"
+                    cursor_params = (sid, since_ts)
+
+                # Fetch unread rows (capped slightly above max_turns_per_session to classify human vs machinery).
                 room = max_total_messages - total_messages
                 if sessions_scanned >= max_sessions or room <= 0 or digest_len >= max_digest_chars - 200:
-                    more = True
-                    break
+                    # Peek if this session actually has unread rows before setting `more`.
+                    peek = conn.execute(
+                        f"SELECT 1 FROM messages WHERE {' AND '.join(base_where)} AND {cursor_clause} LIMIT 1",
+                        cursor_params,
+                    ).fetchone()
+                    if peek is not None:
+                        more = True
+                        break
+                    continue
 
-                limit = min(max_turns_per_session, room)
-                raw_msgs = conn.execute(msg_sql, (sid, since, limit + 1)).fetchall()
+                fetch_cap = max(max_turns_per_session * 3, 180)
+                raw_msgs = conn.execute(
+                    f"SELECT {id_sel}, role, content, timestamp, {dk_sel} FROM messages "
+                    f"WHERE {' AND '.join(base_where)} AND {cursor_clause} "
+                    f"ORDER BY {order_col} LIMIT ?",
+                    (*cursor_params, fetch_cap + 1),
+                ).fetchall()
                 if not raw_msgs:
                     continue
-                if len(raw_msgs) > limit:
-                    more = True
-                    raw_msgs = raw_msgs[:limit]
 
-                dt_label = datetime.fromtimestamp(activity_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                has_extra_rows = len(raw_msgs) > fetch_cap
+                if has_extra_rows:
+                    raw_msgs = raw_msgs[:fetch_cap]
+
+                # Separate human turns + their directly paired assistant replies from machinery noise.
+                human_timestamps: List[float] = []
+                parsed_rows: List[Tuple[int, str, str, float, str, bool]] = []
+                for mrow in raw_msgs:
+                    mid = int(mrow["id"] or 0)
+                    role = str(mrow["role"] or "").strip().lower()
+                    ts = float(mrow["timestamp"] or 0.0)
+                    dk = str(mrow["display_kind"] or "").strip().lower()
+                    text = _extract_message_text(mrow["content"])
+                    is_human = _is_human_user_row(role, text, dk)
+                    if is_human:
+                        human_timestamps.append(ts)
+                    parsed_rows.append((mid, role, text, ts, dk, is_human))
+
+                if not human_timestamps:
+                    # Only machinery/cron/card-tap rows since bookmark: advance bookmark cleanly and skip!
+                    max_ts_seen = max(r[3] for r in parsed_rows)
+                    max_id_seen = max(r[0] for r in parsed_rows)
+                    if max_ts_seen > since_ts:
+                        new_marks[sid] = max_ts_seen
+                    if has_id and max_id_seen > since_id:
+                        new_id_marks[sid] = max_id_seen
+                    if has_extra_rows:
+                        more = True
+                    continue
+
+                # Settle check on HUMAN timestamps only, so frequent cron notices in Bot Chat never starve it.
+                newest_human = max(human_timestamps)
+                if settle_minutes > 0.0 and newest_human > settle_ts:
+                    # Also check if there are older completed human turns in a busy chat we shouldn't starve forever?
+                    # If the newest human message itself is fresh (< settle_minutes), wait one pass for it to settle.
+                    waiting += 1
+                    continue
+
+                dt_label = datetime.fromtimestamp(max(activity_ts, newest_human), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 header = f"--- Chat ({source}, {dt_label})" + (f": {title[:80]}" if title else "") + " ---"
                 kept_lines: List[str] = []
                 session_turns: List[ScannedTurn] = []
                 section_len = len(header) + 1
-                last_ts = since
+                last_ts = since_ts
+                last_id = since_id
                 cut_short = False
-                for mrow in raw_msgs:
-                    role = str(mrow["role"] or "").strip().lower()
-                    ts = float(mrow["timestamp"] or 0.0)
-                    text = _extract_message_text(mrow["content"])
-                    if not text or text.startswith("/") or (role == "user" and _is_relayed_notice(text)):
-                        last_ts = max(last_ts, ts)   # read, and nothing to keep
-                        continue
-                    line = (
-                        f"USER: {_compact_for_digest(text, USER_DIGEST_CHARS)}"
-                        if role == "user"
-                        else f"ASSISTANT: {_compact_for_digest(text, ASSISTANT_DIGEST_CHARS)}"
-                    )
-                    if digest_len + section_len + len(line) + 1 > max_digest_chars and (kept_lines or digest_sections):
-                        cut_short = True   # the rest of this chat waits for the next pass
+                in_human_turn = False
+                limit = min(max_turns_per_session, room)
+
+                for idx_row, (mid, role, text, ts, dk, is_human) in enumerate(parsed_rows):
+                    if role == "user":
+                        if not is_human:
+                            in_human_turn = False
+                            last_ts = max(last_ts, ts)
+                            last_id = max(last_id, mid)
+                            continue
+                        in_human_turn = True
+                        line = f"USER: {_compact_for_digest(text, USER_DIGEST_CHARS)}"
+                    else:
+                        # Assistant row: only pair with an actual human turn, skip hidden/failed/[SILENT].
+                        if not in_human_turn or dk in SKIP_ASSISTANT_DISPLAY_KINDS or text.strip() == "[SILENT]":
+                            last_ts = max(last_ts, ts)
+                            last_id = max(last_id, mid)
+                            continue
+                        line = f"ASSISTANT: {_compact_for_digest(text, ASSISTANT_DIGEST_CHARS)}"
+
+                    if len(session_turns) >= limit or (
+                        digest_len + section_len + len(line) + 1 > max_digest_chars and (kept_lines or digest_sections)
+                    ):
+                        # Never split a page between a user message and its paired assistant reply:
+                        # pop the trailing user row if we stopped right on its assistant reply and have prior rows.
+                        if role == "assistant" and len(session_turns) > 1 and session_turns[-1].role == "user":
+                            session_turns.pop()
+                            kept_lines.pop()
+                            last_ts = max(since_ts, max(t.timestamp for t in session_turns))
+                            last_id = max(since_id, max(t.message_id for t in session_turns))
+                        cut_short = True
                         break
+
                     kept_lines.append(line)
                     section_len += len(line) + 1
                     session_turns.append(
@@ -331,14 +549,18 @@ def read_recent_chats(
                             role=role,
                             content=text[:1500],
                             timestamp=ts,
+                            message_id=mid,
                         )
                     )
                     last_ts = max(last_ts, ts)
+                    last_id = max(last_id, mid)
 
-                if cut_short:
+                if cut_short or has_extra_rows:
                     more = True
-                if last_ts > since:
+                if last_ts > since_ts:
                     new_marks[sid] = last_ts
+                if has_id and last_id > since_id:
+                    new_id_marks[sid] = last_id
                 if not kept_lines:
                     if cut_short:
                         break
@@ -347,7 +569,6 @@ def read_recent_chats(
                 sessions_scanned += 1
                 total_messages += len(session_turns)
                 turns.extend(session_turns)
-                # A chat with only bot lines (a job's relayed output) has nothing the person said.
                 if any(t.role == "user" for t in session_turns):
                     digest_sections.append(header + "\n" + "\n".join(kept_lines))
                     digest_len += section_len + 2
@@ -360,8 +581,131 @@ def read_recent_chats(
                 turns=tuple(turns),
                 digest_text="\n\n".join(digest_sections),
                 marks=new_marks,
+                id_marks=new_id_marks,
                 more=more,
                 waiting=waiting,
             )
     except (sqlite3.Error, OSError):
         return EMPTY
+
+
+def read_human_lines(
+    state_db_path: Optional[Path],
+    *,
+    sessions: str = "all",  # "botchat" | "private" | "all"
+    since_ts: float = 0.0,
+    limit: int = 12,
+    max_chars: int = 220,
+    include_promises: bool = False,
+) -> Tuple[List[HumanLine], List[HumanLine], Optional[float]]:
+    """Pure read-only reader for Chief-of-Staff packets (never mutates bookmarks).
+
+    Returns ``(human_lines, bot_promise_lines, newest_human_ts)``.
+    """
+    if state_db_path is None:
+        return [], [], None
+    path = Path(state_db_path)
+    if not path.is_file():
+        return [], [], None
+
+    try:
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=2.0)
+    except (sqlite3.Error, OSError):
+        return [], [], None
+
+    try:
+        with closing(conn):
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 2000")
+
+            s_cols = _table_columns(conn, "sessions")
+            m_cols = _table_columns(conn, "messages")
+            if not {"id", "source", "started_at"}.issubset(s_cols):
+                return [], [], None
+            if not {"session_id", "role", "content", "timestamp"}.issubset(m_cols):
+                return [], [], None
+
+            elig, _ = _eligible_sessions(conn, s_cols, cutoff_ts=max(0.0, float(since_ts)), mode=sessions)
+            if not elig:
+                return [], [], None
+
+            # Newest sessions first for packet freshness.
+            elig.sort(key=lambda r: r["activity_ts"], reverse=True)
+            has_dk = "display_kind" in m_cols
+            has_id = "id" in m_cols
+            dk_sel = "COALESCE(display_kind, '') AS display_kind" if has_dk else "'' AS display_kind"
+            vis = _message_visibility_clauses(m_cols)
+            order_desc = "id DESC" if has_id else "timestamp DESC"
+
+            human_out: List[HumanLine] = []
+            promise_out: List[HumanLine] = []
+            newest_human_ts: Optional[float] = None
+
+            for srow in elig[:12]:
+                sid = srow["id"]
+                title = srow["title"]
+                is_bc = bool(srow["is_bot_chat"])
+                where = [
+                    "session_id = ?",
+                    "role IN ('user', 'assistant')",
+                    "timestamp >= ?",
+                    "content IS NOT NULL",
+                    "TRIM(content) <> ''",
+                    *vis,
+                ]
+                if has_dk:
+                    # Filter automated notification rows in SQL so busy Bot Chats never hide recent human lines.
+                    where.append(
+                        "((role = 'user' AND COALESCE(display_kind, '') IN ('', 'steer')) "
+                        "OR (role = 'assistant' AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn')))"
+                    )
+                rows = list(
+                    conn.execute(
+                        f"SELECT role, content, timestamp, {dk_sel} FROM messages "
+                        f"WHERE {' AND '.join(where)} ORDER BY {order_desc} LIMIT 240",
+                        (sid, float(since_ts)),
+                    ).fetchall()
+                )
+                rows.reverse()
+                in_human = False
+                for mrow in rows:
+                    role = str(mrow["role"] or "").strip().lower()
+                    ts = float(mrow["timestamp"] or 0.0)
+                    dk = str(mrow["display_kind"] or "").strip().lower()
+                    text = _extract_message_text(mrow["content"])
+                    if role == "user":
+                        if _is_human_user_row(role, text, dk):
+                            in_human = True
+                            if newest_human_ts is None or ts > newest_human_ts:
+                                newest_human_ts = ts
+                            human_out.append(
+                                HumanLine(
+                                    session_id=sid,
+                                    session_title=title,
+                                    role="user",
+                                    text=_compact_for_digest(text, max_chars),
+                                    timestamp=ts,
+                                    is_bot_chat=is_bc,
+                                )
+                            )
+                        else:
+                            in_human = False
+                    elif include_promises and in_human and dk not in SKIP_ASSISTANT_DISPLAY_KINDS and text.strip() != "[SILENT]":
+                        if _PROMISE_RE.search(text):
+                            promise_out.append(
+                                HumanLine(
+                                    session_id=sid,
+                                    session_title=title,
+                                    role="assistant",
+                                    text=_compact_for_digest(text, min(max_chars, 160)),
+                                    timestamp=ts,
+                                    is_bot_chat=is_bc,
+                                )
+                            )
+
+            human_out.sort(key=lambda x: x.timestamp)
+            promise_out.sort(key=lambda x: x.timestamp)
+            return human_out[-max(1, int(limit)):], promise_out[-4:], newest_human_ts
+    except (sqlite3.Error, OSError):
+        return [], [], None

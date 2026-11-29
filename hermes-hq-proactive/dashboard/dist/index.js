@@ -78,11 +78,53 @@
     custom_timer: { label: "A regular look", target: "What to look at (optional)", hint: "The weekly numbers" },
   };
 
+  const CHECKIN_DAY_LABELS = {
+    daily: "Every day",
+    weekdays: "Weekdays only",
+  };
+
+  const LIVE_RADAR_LABELS = {
+    "0": "Off",
+    "2": "Every 2 hours",
+    "3": "Every 3 hours",
+    "4": "Every 4 hours",
+  };
+
+  const CLI_PROGRAM_LABELS = {
+    gh: "GitHub (gh)",
+    gws: "Google Workspace (gws)",
+    spark: "Spark Mail (spark)",
+  };
+
+  const CHECKIN_SLOT_LABELS = {
+    morning: "Morning check-in",
+    midday: "Midday check-in",
+    manual: "Manual check-in",
+    radar: "Live radar",
+  };
+
+  const CHECKIN_OUTCOME_LABELS = {
+    said: { label: "Posted", tone: "default" },
+    alerted: { label: "Alerted", tone: "default" },
+    quiet: { label: "Quiet", tone: "secondary" },
+    silent: { label: "Quiet", tone: "secondary" },
+    running: { label: "Running", tone: "warning" },
+    timed_out: { label: "Timed out", tone: "secondary" },
+  };
+
+  const DECK_STATUS_LABELS = {
+    pending: { label: "Waiting", tone: "default" },
+    started: { label: "Started", tone: "default" },
+    hidden: { label: "Hidden", tone: "secondary" },
+    expired: { label: "Expired", tone: "secondary" },
+  };
+
   const ACTIVITY_LABELS = {
     loop_captured: "Noted",
     loop_closed_by_scan: "Closed",
     offer_created: "Found",
     said_in_chat: "Messaged",
+    live_radar_alert: "Live alert",
     offer_answered: "Answered",
     offer_closed: "Closed",
     offer_suppressed: "Held back",
@@ -90,32 +132,38 @@
     fence_blocked_tool: "Stopped",
     settings_updated: "Settings",
     calibration_reset: "Reset",
+    taste_reset: "Reset",
     sweep_completed: "Check",
     sweep_quiet: "Check",
     deck_offered: "Task deck",
     deck_task_started: "Started",
     deck_task_hidden: "Hidden",
     scout_started: "Check-in",
+    checkin_started: "Check-in",
+    checkin_finished: "Check-in",
+    cli_read: "Read tool",
   };
 
-  const NUMBER_FIELDS = [
-    ["daily_message_budget", "Most messages a day", 1, 10],
+  const BASIC_NUMBER_FIELDS = [
+    ["daily_message_budget", "Most messages a day", 0, 10],
+  ];
+
+  const ADVANCED_NUMBER_FIELDS = [
     ["daily_offer_budget", "Most finds a day", 0, 30],
     ["daily_interrupt_budget", "Most Time-sensitive ones a day", 0, 10],
-    ["brief_hour", "Morning brief hour (0–23)", 0, 23],
     ["stale_waiting_days", "Days with no news before a nudge", 1, 30],
     ["scan_lookback_hours", "Hours of chats to read the first time", 1, 336],
     ["max_context_loops", "Open items mentioned per message", 0, 8],
   ];
 
-  const SWITCHES = [
+  const ALL_NUMBER_FIELDS = BASIC_NUMBER_FIELDS.concat(ADVANCED_NUMBER_FIELDS);
+
+  const ADVANCED_SWITCHES = [
     ["loop_radar_enabled", "Keep track of what is left open", "Things you say you will do, things you are waiting on, and things the bot says it will come back to."],
     ["scan_recent_chats", "Read your recent chats", "Only your own one-to-one chats with this bot. Never group chats, scheduled jobs or helper agents."],
     ["idle_sweep_enabled", "Check every hour", "Looks at what is due, overdue or has gone quiet. Free when nothing is new."],
-    ["allow_llm_in_sweep", "Let the check use a model", "A small model reads new chat messages and writes short drafts. Off: fixed rules only, at no cost."],
-    ["chat_lookup", "Look into it before messaging me", "The bot looks the thing up first, reading only, and tells you what it found. Off: it only tells you what is open."],
-    ["daily_brief_enabled", "Morning check-in in the bot's chat", "Posts a Chief-of-Staff check-in and ready-to-start task deck once a day. Nothing is posted when nothing is timely."],
-    ["scout_tools_enabled", "Read connected tools during check-ins", "Reads your bot's connected calendar, Notion, email, Slack, and memory (strictly read-only) so every task card cites real dates and docs."],
+    ["allow_llm_in_sweep", "Let the check use a model", "A small model reads new chat messages and catches what is left open. Off: fixed rules only, at no cost."],
+    ["chat_lookup", "Look into it before messaging me", "For urgent items, the bot looks things up first, reading only, before messaging you."],
     ["in_turn_enabled", "Go one step further in chats", "Asks the bot to do the one obvious read-only check and tell you, instead of only suggesting it."],
     ["pattern_detection_enabled", "Notice requests you repeat", "After the same multi-step request three times, suggests making it a skill or a scheduled job."],
   ];
@@ -183,13 +231,29 @@
   }
 
   function briefJobLine(st) {
-    if (!st.settings.daily_brief_enabled) return "The morning brief is off.";
-    const hour = String(st.settings.brief_hour) + ":00";
-    if (st.brief_job === "on") return "The morning brief is posted in this bot's chat at " + hour + ".";
-    if (st.brief_job === "unavailable") {
-      return "The morning brief could not be scheduled on this Hermes, so it is only shown here.";
+    const cfg = st.settings || {};
+    const morningOn = cfg.morning_checkin !== undefined ? !!cfg.morning_checkin : !!cfg.daily_brief_enabled;
+    const middayOn = !!cfg.midday_checkin;
+    const time = cfg.checkin_time || (String(cfg.brief_hour !== undefined ? cfg.brief_hour : 8) + ":00");
+    const days = cfg.checkin_days === "weekdays" ? " on weekdays" : "";
+    const parts = [];
+    if (!morningOn) {
+      parts.push("The morning check-in is off.");
+    } else if (st.brief_job === "unavailable") {
+      parts.push("The morning check-in could not be scheduled on this Hermes, so it is only shown here.");
+    } else if (st.brief_job === "on") {
+      parts.push("Morning check-in is posted in this bot's chat at " + time + days + ".");
+    } else {
+      parts.push("Morning check-in will be posted in this bot's chat at " + time + days + ".");
     }
-    return "The morning brief will be posted in this bot's chat at " + hour + ".";
+    if (middayOn) {
+      parts.push("Midday check-in at " + (cfg.midday_time || "13:00") + " on weekdays.");
+    }
+    const radarHours = Number(cfg.live_radar_hours || 0);
+    if (radarHours > 0) {
+      parts.push("Silent daytime live radar runs every " + radarHours + " hours and only messages you if something urgent comes up.");
+    }
+    return parts.join(" ");
   }
 
   function checkLine(result) {
@@ -269,8 +333,9 @@
   function SuggestionCard({ offer, busy, onRespond, onCopied }) {
     const inIdeas = offer.delivered_to === "ideas";
     const inChat = offer.delivered_to === "chat";
+    const inCheckin = offer.delivered_to === "checkin";
     const said = inChat && !!offer.said_at;
-    const elsewhere = inIdeas || inChat;   // acted on somewhere else, so this page only reports it
+    const elsewhere = inIdeas || inChat || inCheckin;   // acted on somewhere else, so this page only reports it
     return h(
       "div",
       { className: "hq-pro-item" },
@@ -283,6 +348,7 @@
           { className: "hq-pro-meta" },
           inIdeas ? h(Badge, { tone: "default" }, "In Tasks › Ideas") : null,
           inChat ? h(Badge, { tone: "default" }, said ? "Said in the bot's chat" : "Next message") : null,
+          inCheckin ? h(Badge, { tone: "secondary" }, "Next check-in") : null,
           offer.tier >= 2 ? h(Badge, { tone: "warning" }, "Time-sensitive") : null,
           offer.tier === 0 ? h(Badge, { tone: "secondary" }, "Kept for the brief") : null,
           h(Badge, { tone: "secondary" }, CATEGORY_LABELS[offer.category] || offer.category),
@@ -299,15 +365,17 @@
             { className: "hq-pro-note" },
             "Open Tasks › Ideas in the app to act on this. Add puts it on your list; Add & Start has the bot do it."
           )
-        : said
-          ? h(
-              "div",
-              { className: "hq-pro-note" },
-              "The bot messaged you about this " + ago(offer.said_at) + ". Saying whether it helped makes this kind come up more or less often."
-            )
-          : inChat
-            ? h("div", { className: "hq-pro-note" }, "The bot will look into this and message you at the next check.")
-            : h("div", { className: "hq-pro-note" }, "Marking it done only records your answer. Nothing is sent or changed."),
+        : inCheckin
+          ? h("div", { className: "hq-pro-note" }, "Saved for the next Chief-of-Staff check-in in the bot's chat.")
+          : said
+            ? h(
+                "div",
+                { className: "hq-pro-note" },
+                "The bot messaged you about this " + ago(offer.said_at) + ". Saying whether it helped makes this kind come up more or less often."
+              )
+            : inChat
+              ? h("div", { className: "hq-pro-note" }, "The bot will look into this and message you at the next check.")
+              : h("div", { className: "hq-pro-note" }, "Marking it done only records your answer. Nothing is sent or changed."),
       h(
         "div",
         { className: "hq-pro-actions" },
@@ -350,11 +418,28 @@
     );
   }
 
-  function TodayTab({ overview, busy, checking, onRespond, onCheck, onScout, onCopied }) {
+  function TodayTab({ overview, busy, checking, onRespond, onCheck, onScout, onCopied, onCardAction, onPreviewPacket }) {
+    const [preview, setPreview] = useState(null);
+    const [previewLoading, setPreviewLoading] = useState(false);
+
     const brief = overview.brief;
     const st = overview.status;
     const pending = overview.pending_offers || [];
+    const checkins = overview.checkins || [];
+    const deckTasks = overview.deck_tasks || [];
     const lastCheck = st.last_check;
+
+    const togglePreview = function () {
+      if (preview !== null) {
+        setPreview(null);
+        return;
+      }
+      setPreviewLoading(true);
+      onPreviewPacket().then(function (data) {
+        setPreviewLoading(false);
+        if (data) setPreview(data);
+      });
+    };
 
     return h(
       "div",
@@ -371,13 +456,14 @@
             h(
               "div",
               null,
-              h(CardTitle, null, brief && dayWords(brief.brief_date) ? "Today's brief · " + dayWords(brief.brief_date) : "Today's brief"),
+              h(CardTitle, null, brief && dayWords(brief.brief_date) ? "Today's check-in · " + dayWords(brief.brief_date) : "Today's check-in"),
               h(CardDescription, null, briefJobLine(st))
             ),
             h(
               "div",
               { className: "hq-pro-actions" },
               h(Button, { disabled: busy || checking, onClick: onScout }, "Run Check-In"),
+              h(Button, { outlined: true, disabled: busy || previewLoading, onClick: togglePreview }, preview !== null ? "Hide Context" : previewLoading ? "Loading…" : "Preview Context"),
               h(Button, { outlined: true, disabled: busy || checking, onClick: onCheck }, checking ? "Checking…" : "Check Now")
             )
           )
@@ -385,6 +471,19 @@
         h(
           CardContent,
           { className: "hq-pro-section" },
+          preview !== null
+            ? h(
+                "div",
+                { className: "hq-pro-item" },
+                h(
+                  "div",
+                  { className: "hq-pro-item-head" },
+                  h("strong", { className: "hq-pro-strong" }, "What the next check-in will see"),
+                  h("span", { className: "hq-pro-meta" }, String(preview.chars || 0) + " characters · local read-only snapshot")
+                ),
+                h("pre", { className: "hq-pro-draft hq-pro-preview" }, preview.text || preview.rendered || "Nothing queued right now.")
+              )
+            : null,
           brief
             ? h(
                 "div",
@@ -408,7 +507,38 @@
                   );
                 })
               )
-            : h("p", { className: "hq-pro-empty" }, "No brief yet. It is written on the first check."),
+            : checkins.length === 0
+              ? h("p", { className: "hq-pro-empty" }, "No check-in yet. Tap Run Check-In or wait for the scheduled time.")
+              : null,
+          checkins.length > 0
+            ? h(
+                "div",
+                { className: "hq-pro-section" },
+                h("div", { className: "hq-pro-meta" }, "Recent check-ins"),
+                checkins.slice(0, 5).map(function (ck) {
+                  const badge = CHECKIN_OUTCOME_LABELS[ck.outcome] || { label: ck.outcome || "Done", tone: "secondary" };
+                  const cardCount = (ck.card_ids || []).length;
+                  return h(
+                    "div",
+                    { key: ck.id, className: "hq-pro-row" },
+                    h(
+                      "div",
+                      null,
+                      h("strong", { className: "hq-pro-strong" }, CHECKIN_SLOT_LABELS[ck.slot] || "Check-in"),
+                      h(
+                        "div",
+                        { className: "hq-pro-meta" },
+                        ago(ck.started_at) +
+                          (cardCount > 0 ? " · " + cardCount + (cardCount === 1 ? " task card" : " task cards") : "") +
+                          (Number(ck.tool_calls || 0) > 0 ? " · " + ck.tool_calls + " read calls" : "") +
+                          (Number(ck.blocked_calls || 0) > 0 ? " · " + ck.blocked_calls + " blocked" : "")
+                      )
+                    ),
+                    h(Badge, { tone: badge.tone }, badge.label)
+                  );
+                })
+              )
+            : null,
           h(
             "div",
             { className: "hq-pro-note" },
@@ -420,6 +550,51 @@
           )
         )
       ),
+      deckTasks.length > 0
+        ? h(
+            Card,
+            null,
+            h(
+              CardHeader,
+              null,
+              h(CardTitle, null, "Recent Task Cards (" + deckTasks.length + ")"),
+              h(CardDescription, null, "Ready-to-start suggestions offered during check-ins. Start runs them in chat; Hide teaches the bot to skip that topic.")
+            ),
+            h(
+              CardContent,
+              { className: "hq-pro-section" },
+              deckTasks.slice(0, 10).map(function (card) {
+                const stBadge = DECK_STATUS_LABELS[card.status] || { label: card.status, tone: "secondary" };
+                const isPending = card.status === "pending";
+                return h(
+                  "div",
+                  { key: card.card_id, className: "hq-pro-item" },
+                  h(
+                    "div",
+                    { className: "hq-pro-item-head" },
+                    h("span", { className: "hq-pro-item-title" }, card.title || card.card_id),
+                    h(
+                      "div",
+                      { className: "hq-pro-meta" },
+                      card.source ? h(Badge, { tone: "secondary" }, card.source) : null,
+                      h(Badge, { tone: stBadge.tone }, stBadge.label),
+                      h("span", null, ago(card.created_at))
+                    )
+                  ),
+                  card.pitch ? h("p", { className: "hq-pro-text" }, card.pitch) : null,
+                  isPending
+                    ? h(
+                        "div",
+                        { className: "hq-pro-actions" },
+                        h(Button, { disabled: busy, onClick: function () { onCardAction(card.card_id, "start"); } }, "Mark Started"),
+                        h(Button, { ghost: true, destructive: true, disabled: busy, onClick: function () { onCardAction(card.card_id, "hide"); } }, "Hide")
+                      )
+                    : null
+                );
+              })
+            )
+          )
+        : null,
       h(
         Card,
         null,
@@ -844,10 +1019,30 @@
     return "Suggested as usual.";
   }
 
-  function HistoryTab({ overview, busy, onResetCalibration }) {
+  function tasteLine(row) {
+    const sup = row.suppressed_until;
+    if (sup && String(sup).indexOf("9999") === 0) {
+      return "Skipped from now on, after you hid it three times.";
+    }
+    if (sup && new Date(sup).getTime() > Date.now()) {
+      if (Number(row.hidden || 0) === 0 && Number(row.ignored || 0) > 0) {
+        return "Cooling down briefly until " + when(sup) + " after going unanswered.";
+      }
+      return "Skipped until " + when(sup) + ", because you hid it.";
+    }
+    if (Number(row.started || 0) > 0 && Number(row.consecutive_hides || 0) === 0) {
+      return "Prioritized, because you started this topic before.";
+    }
+    if (Number(row.ignored || 0) > 0) {
+      return "Cooled off briefly after going unanswered.";
+    }
+    return "Suggested as usual.";
+  }
+
+  function HistoryTab({ overview, busy, onResetCalibration, onAllowTopic }) {
+    const tasteRows = overview.taste || [];
     const calibration = overview.calibration || [];
     const audit = overview.audit || [];
-    // Paused or moved counts as something to show, even with no answers left on the books.
     const hasAnswers = function (row) {
       return Number(row.accepted || 0) + Number(row.edited || 0) + Number(row.snoozed || 0) + Number(row.dismissed || 0) +
         Number(row.ignored || 0) > 0 || learningLine(row) !== "Suggested as usual.";
@@ -870,7 +1065,7 @@
               "div",
               null,
               h(CardTitle, null, "What it has learned"),
-              h(CardDescription, null, "Each kind of suggestion is made more or less often by what you do with it. One you never looked at counts for nothing.")
+              h(CardDescription, null, "Topics you start get surfaced again; topics you hide are skipped. One tap lets any topic back in.")
             ),
             h(Button, { outlined: true, disabled: busy, onClick: function () { onResetCalibration(null); } }, "Start Over")
           )
@@ -878,41 +1073,88 @@
         h(
           CardContent,
           { className: "hq-pro-section" },
-          // A kind with nothing answered yet is one name in a line, not a card saying so.
-          unanswered.length
+          tasteRows.length > 0
             ? h(
                 "div",
-                { className: "hq-pro-text is-soft" },
-                unanswered.length === calibration.length
-                  ? "Nothing to learn from yet."
-                  : "Nothing yet for: " +
-                    unanswered.map(function (row) { return CATEGORY_LABELS[row.category] || row.category; }).join(", ") + "."
+                { className: "hq-pro-grid-2" },
+                tasteRows.map(function (row) {
+                  const sup = row.suppressed_until;
+                  const isPerm = sup && String(sup).indexOf("9999") === 0;
+                  const isPaused = sup && (isPerm || new Date(sup).getTime() > Date.now());
+                  return h(
+                    "div",
+                    { key: row.topic_key, className: "hq-pro-item" },
+                    h(
+                      "div",
+                      { className: "hq-pro-item-head" },
+                      h("strong", { className: "hq-pro-strong" }, row.label || row.topic_key),
+                      isPerm
+                        ? h(Badge, { tone: "warning" }, "Hidden")
+                        : isPaused
+                          ? h(Badge, { tone: "warning" }, "Paused")
+                          : Number(row.started || 0) > 0
+                            ? h(Badge, { tone: "default" }, "Helpful")
+                            : null
+                    ),
+                    h("div", { className: "hq-pro-text is-soft" }, tasteLine(row)),
+                    h(
+                      "div",
+                      { className: "hq-pro-meta" },
+                      h("span", null, "Started: " + Number(row.started || 0)),
+                      h("span", null, "Hidden: " + Number(row.hidden || 0)),
+                      h("span", null, "Unanswered: " + Number(row.ignored || 0))
+                    ),
+                    isPaused
+                      ? h(
+                          "div",
+                          { className: "hq-pro-actions" },
+                          h(Button, { outlined: true, disabled: busy, onClick: function () { onAllowTopic(row.topic_key); } }, "Allow Again")
+                        )
+                      : null
+                  );
+                })
               )
-            : null,
-          h("div", { className: "hq-pro-grid-2" },
-          calibration.filter(hasAnswers).map(function (row) {
-            const paused = row.auto_paused_until && new Date(row.auto_paused_until).getTime() > Date.now();
-            const taken = Number(row.accepted || 0) + Number(row.edited || 0);
-            return h(
-              "div",
-              { key: row.category, className: "hq-pro-item" },
-              h(
+            : h(
                 "div",
-                { className: "hq-pro-item-head" },
-                h("strong", { className: "hq-pro-strong" }, CATEGORY_LABELS[row.category] || row.category),
-                paused ? h(Badge, { tone: "warning" }, "Paused") : null
-              ),
-              h("div", { className: "hq-pro-text is-soft" }, learningLine(row)),
-              h(
-                "div",
-                { className: "hq-pro-meta" },
-                h("span", null, "Taken up: " + taken),
-                h("span", null, "Snoozed: " + Number(row.snoozed || 0)),
-                h("span", null, "Dismissed: " + Number(row.dismissed || 0)),
-                h("span", null, "Never looked at: " + Number(row.ignored || 0))
+                { className: "hq-pro-section" },
+                unanswered.length
+                  ? h(
+                      "div",
+                      { className: "hq-pro-text is-soft" },
+                      unanswered.length === calibration.length
+                        ? "Nothing to learn from yet."
+                        : "Nothing yet for: " +
+                          unanswered.map(function (row) { return CATEGORY_LABELS[row.category] || row.category; }).join(", ") + "."
+                    )
+                  : null,
+                h(
+                  "div",
+                  { className: "hq-pro-grid-2" },
+                  calibration.filter(hasAnswers).map(function (row) {
+                    const paused = row.auto_paused_until && new Date(row.auto_paused_until).getTime() > Date.now();
+                    const taken = Number(row.accepted || 0) + Number(row.edited || 0);
+                    return h(
+                      "div",
+                      { key: row.category, className: "hq-pro-item" },
+                      h(
+                        "div",
+                        { className: "hq-pro-item-head" },
+                        h("strong", { className: "hq-pro-strong" }, CATEGORY_LABELS[row.category] || row.category),
+                        paused ? h(Badge, { tone: "warning" }, "Paused") : null
+                      ),
+                      h("div", { className: "hq-pro-text is-soft" }, learningLine(row)),
+                      h(
+                        "div",
+                        { className: "hq-pro-meta" },
+                        h("span", null, "Taken up: " + taken),
+                        h("span", null, "Snoozed: " + Number(row.snoozed || 0)),
+                        h("span", null, "Dismissed: " + Number(row.dismissed || 0)),
+                        h("span", null, "Never looked at: " + Number(row.ignored || 0))
+                      )
+                    );
+                  })
+                )
               )
-            );
-          }))
         )
       ),
       h(
@@ -956,6 +1198,7 @@
 
   function SettingsTab({ settings, timezone, busy, onSave, onInvalid }) {
     const [draft, setDraft] = useState(settings);
+    const [showAdvanced, setShowAdvanced] = useState(false);
 
     useEffect(
       function () {
@@ -975,22 +1218,53 @@
       setField("disabled_categories", Array.from(current));
     };
 
+    const toggleCliProgram = function (prog, enabled) {
+      const current = new Set(draft.cli_read_programs || []);
+      if (enabled) current.add(prog);
+      else current.delete(prog);
+      setField("cli_read_programs", Array.from(current));
+    };
+
     // A number field holds what was typed. An empty or broken one stops the save instead of
     // becoming 0, which for "most suggestions a day" would silently turn everything off.
     const save = function () {
       const next = Object.assign({}, draft);
-      for (let i = 0; i < NUMBER_FIELDS.length; i += 1) {
-        const key = NUMBER_FIELDS[i][0];
-        const raw = String(draft[key] === undefined || draft[key] === null ? "" : draft[key]).trim();
+      for (let i = 0; i < ALL_NUMBER_FIELDS.length; i += 1) {
+        const key = ALL_NUMBER_FIELDS[i][0];
+        if (draft[key] === undefined) continue;
+        const raw = String(draft[key] === null ? "" : draft[key]).trim();
         const num = Number(raw);
         if (raw === "" || Number.isNaN(num)) {
-          onInvalid("Give a number for “" + NUMBER_FIELDS[i][1] + "”.");
+          onInvalid("Give a number for “" + ALL_NUMBER_FIELDS[i][1] + "”.");
           return;
         }
-        next[key] = Math.max(NUMBER_FIELDS[i][2], Math.min(NUMBER_FIELDS[i][3], Math.round(num)));
+        next[key] = Math.max(ALL_NUMBER_FIELDS[i][2], Math.min(ALL_NUMBER_FIELDS[i][3], Math.round(num)));
+      }
+      if (typeof next.watch_bots === "string") {
+        next.watch_bots = next.watch_bots
+          .split(",")
+          .map(function (s) { return s.trim(); })
+          .filter(Boolean);
+      }
+      // Keep morning_checkin/daily_brief_enabled and brief_hour cleanly clamped/synced.
+      if (next.morning_checkin !== undefined) {
+        next.daily_brief_enabled = !!next.morning_checkin;
+      }
+      if (next.brief_hour !== undefined && next.brief_hour !== null && String(next.brief_hour).trim() !== "") {
+        const bh = Number(String(next.brief_hour).trim());
+        if (!Number.isNaN(bh)) {
+          next.brief_hour = Math.max(0, Math.min(23, Math.round(bh)));
+        }
+      }
+      if (next.live_radar_hours !== undefined && next.live_radar_hours !== null) {
+        const rh = Number(String(next.live_radar_hours).trim());
+        next.live_radar_hours = [0, 2, 3, 4].includes(rh) ? rh : 0;
       }
       onSave(next);
     };
+
+    const morningChecked = draft.morning_checkin !== undefined ? !!draft.morning_checkin : !!draft.daily_brief_enabled;
+    const watchBotsText = Array.isArray(draft.watch_bots) ? draft.watch_bots.join(", ") : String(draft.watch_bots || "");
 
     return h(
       "div",
@@ -1009,32 +1283,104 @@
           { className: "hq-pro-section" },
           h(
             "div",
+            { className: "hq-pro-section" },
+            h(
+              "div",
+              { className: "hq-pro-row" },
+              h(
+                "div",
+                null,
+                h("div", { className: "hq-pro-strong is-plain" }, "Morning check-in in the bot's chat"),
+                h("div", { className: "hq-pro-meta" }, "Posts a short Chief-of-Staff check-in and ready-to-start task cards once a morning. Stays silent when nothing is timely.")
+              ),
+              h(Checkbox, {
+                checked: morningChecked,
+                onCheckedChange: function (checked) {
+                  setField("morning_checkin", !!checked);
+                  setField("daily_brief_enabled", !!checked);
+                },
+              })
+            ),
+            h(
+              "div",
+              { className: "hq-pro-row" },
+              h(
+                "div",
+                null,
+                h("div", { className: "hq-pro-strong is-plain" }, "Midday check-in (weekdays)"),
+                h("div", { className: "hq-pro-meta" }, "Optional short weekday check-in that only speaks up if something new arrived since morning.")
+              ),
+              h(Checkbox, {
+                checked: !!draft.midday_checkin,
+                onCheckedChange: function (checked) { setField("midday_checkin", !!checked); },
+              })
+            ),
+            h(
+              "div",
+              { className: "hq-pro-row" },
+              h(
+                "div",
+                null,
+                h("div", { className: "hq-pro-strong is-plain" }, "Read connected tools during check-ins"),
+                h("div", { className: "hq-pro-meta" }, "Reads your bot's connected calendar, Notion, email, and Slack (strictly read-only) so every task card cites real dates and docs.")
+              ),
+              h(Checkbox, {
+                checked: draft.scout_tools_enabled !== undefined ? !!draft.scout_tools_enabled : true,
+                onCheckedChange: function (checked) { setField("scout_tools_enabled", !!checked); },
+              })
+            )
+          ),
+          h(
+            "div",
             { className: "hq-pro-field-grid" },
             h(
               "div",
               { className: "hq-pro-field" },
-              h(Label, null, "How much it does"),
+              h(Label, null, "Morning check-in time"),
+              h(Input, {
+                value: draft.checkin_time || (String(draft.brief_hour !== undefined ? draft.brief_hour : 8).padStart(2, "0") + ":00"),
+                placeholder: "08:00",
+                onChange: function (e) { setField("checkin_time", e.target.value); },
+              })
+            ),
+            h(
+              "div",
+              { className: "hq-pro-field" },
+              h(Label, null, "Morning check-in days"),
               h(
                 Select,
-                { value: draft.autonomy_mode, onValueChange: function (v) { setField("autonomy_mode", v); } },
-                Object.keys(MODE_LABELS).map(function (m) {
-                  return h(SelectOption, { key: m, value: m }, MODE_LABELS[m]);
+                { value: draft.checkin_days || "daily", onValueChange: function (v) { setField("checkin_days", v); } },
+                Object.keys(CHECKIN_DAY_LABELS).map(function (k) {
+                  return h(SelectOption, { key: k, value: k }, CHECKIN_DAY_LABELS[k]);
                 })
               )
             ),
             h(
               "div",
               { className: "hq-pro-field" },
-              h(Label, null, "When it finds something"),
+              h(Label, null, "Midday check-in time"),
+              h(Input, {
+                value: draft.midday_time || "13:00",
+                placeholder: "13:00",
+                onChange: function (e) { setField("midday_time", e.target.value); },
+              })
+            ),
+            h(
+              "div",
+              { className: "hq-pro-field" },
+              h(Label, null, "Daytime live radar (silent unless urgent)"),
               h(
                 Select,
-                { value: draft.finds_go_to || "chat", onValueChange: function (v) { setField("finds_go_to", v); } },
-                Object.keys(PLACE_LABELS).map(function (place) {
-                  return h(SelectOption, { key: place, value: place }, PLACE_LABELS[place]);
+                {
+                  value: String(draft.live_radar_hours || 0),
+                  onValueChange: function (v) { setField("live_radar_hours", Number(v) || 0); },
+                },
+                Object.keys(LIVE_RADAR_LABELS).map(function (k) {
+                  return h(SelectOption, { key: k, value: k }, LIVE_RADAR_LABELS[k]);
                 })
               )
             ),
-            NUMBER_FIELDS.map(function (field) {
+            BASIC_NUMBER_FIELDS.map(function (field) {
               return h(
                 "div",
                 { key: field[0], className: "hq-pro-field" },
@@ -1076,47 +1422,6 @@
           ),
           h(
             "div",
-            { className: "hq-pro-section" },
-            SWITCHES.map(function (row) {
-              return h(
-                "div",
-                { key: row[0], className: "hq-pro-row" },
-                h(
-                  "div",
-                  null,
-                  h("div", { className: "hq-pro-strong is-plain" }, row[1]),
-                  h("div", { className: "hq-pro-meta" }, row[2])
-                ),
-                h(Checkbox, {
-                  checked: !!draft[row[0]],
-                  onCheckedChange: function (checked) { setField(row[0], !!checked); },
-                })
-              );
-            })
-          ),
-          h(
-            "div",
-            { className: "hq-pro-section" },
-            h(Label, null, "Kinds of suggestion to make"),
-            h(
-              "div",
-              { className: "hq-pro-grid-2" },
-              Object.keys(CATEGORY_LABELS).map(function (cat) {
-                const isOn = (draft.disabled_categories || []).indexOf(cat) === -1;
-                return h(
-                  "div",
-                  { key: cat, className: "hq-pro-row" },
-                  h("span", { className: "hq-pro-strong is-plain" }, CATEGORY_LABELS[cat]),
-                  h(Checkbox, {
-                    checked: isOn,
-                    onCheckedChange: function (checked) { toggleCategory(cat, !!checked); },
-                  })
-                );
-              })
-            )
-          ),
-          h(
-            "div",
             { className: "hq-pro-field-grid" },
             h(
               "div",
@@ -1141,6 +1446,150 @@
               })
             )
           ),
+          h(
+            "div",
+            { className: "hq-pro-divider" },
+            h(
+              Button,
+              {
+                type: "button",
+                outlined: true,
+                onClick: function () { setShowAdvanced(function (v) { return !v; }); },
+              },
+              showAdvanced ? "Hide Advanced Settings" : "Show Advanced Settings"
+            )
+          ),
+          showAdvanced
+            ? h(
+                "div",
+                { className: "hq-pro-section" },
+                h(
+                  "div",
+                  { className: "hq-pro-field-grid" },
+                  h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, "How much it does"),
+                    h(
+                      Select,
+                      { value: draft.autonomy_mode, onValueChange: function (v) { setField("autonomy_mode", v); } },
+                      Object.keys(MODE_LABELS).map(function (m) {
+                        return h(SelectOption, { key: m, value: m }, MODE_LABELS[m]);
+                      })
+                    )
+                  ),
+                  h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, "When it finds something"),
+                    h(
+                      Select,
+                      { value: draft.finds_go_to || "chat", onValueChange: function (v) { setField("finds_go_to", v); } },
+                      Object.keys(PLACE_LABELS).map(function (place) {
+                        return h(SelectOption, { key: place, value: place }, PLACE_LABELS[place]);
+                      })
+                    )
+                  ),
+                  h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, "Also summarize these teammate bots (optional)"),
+                    h(Input, {
+                      value: watchBotsText,
+                      placeholder: "otto, wren",
+                      onChange: function (e) { setField("watch_bots", e.target.value); },
+                    })
+                  ),
+                  ADVANCED_NUMBER_FIELDS.map(function (field) {
+                    return h(
+                      "div",
+                      { key: field[0], className: "hq-pro-field" },
+                      h(Label, null, field[1]),
+                      h(Input, {
+                        type: "number",
+                        min: field[2],
+                        max: field[3],
+                        value: draft[field[0]] === undefined || draft[field[0]] === null ? "" : String(draft[field[0]]),
+                        onChange: function (e) { setField(field[0], e.target.value); },
+                      })
+                    );
+                  })
+                ),
+                h(
+                  "div",
+                  { className: "hq-pro-section" },
+                  h(
+                    "div",
+                    { className: "hq-pro-row" },
+                    h(
+                      "div",
+                      null,
+                      h("div", { className: "hq-pro-strong is-plain" }, "Allow read-only CLI lookups during check-ins"),
+                      h("div", { className: "hq-pro-meta" }, "Opt-in read-only access to selected local command-line tools without opening a general shell.")
+                    ),
+                    h(Checkbox, {
+                      checked: !!draft.cli_read_enabled,
+                      onCheckedChange: function (checked) { setField("cli_read_enabled", !!checked); },
+                    })
+                  ),
+                  draft.cli_read_enabled
+                    ? h(
+                        "div",
+                        { className: "hq-pro-grid-2" },
+                        Object.keys(CLI_PROGRAM_LABELS).map(function (prog) {
+                          const on = (draft.cli_read_programs || []).indexOf(prog) !== -1;
+                          return h(
+                            "div",
+                            { key: prog, className: "hq-pro-row" },
+                            h("span", { className: "hq-pro-strong is-plain" }, CLI_PROGRAM_LABELS[prog]),
+                            h(Checkbox, {
+                              checked: on,
+                              onCheckedChange: function (checked) { toggleCliProgram(prog, !!checked); },
+                            })
+                          );
+                        })
+                      )
+                    : null,
+                  ADVANCED_SWITCHES.map(function (row) {
+                    return h(
+                      "div",
+                      { key: row[0], className: "hq-pro-row" },
+                      h(
+                        "div",
+                        null,
+                        h("div", { className: "hq-pro-strong is-plain" }, row[1]),
+                        h("div", { className: "hq-pro-meta" }, row[2])
+                      ),
+                      h(Checkbox, {
+                        checked: !!draft[row[0]],
+                        onCheckedChange: function (checked) { setField(row[0], !!checked); },
+                      })
+                    );
+                  })
+                ),
+                h(
+                  "div",
+                  { className: "hq-pro-section" },
+                  h(Label, null, "Kinds of suggestion to make"),
+                  h(
+                    "div",
+                    { className: "hq-pro-grid-2" },
+                    Object.keys(CATEGORY_LABELS).map(function (cat) {
+                      const isOn = (draft.disabled_categories || []).indexOf(cat) === -1;
+                      return h(
+                        "div",
+                        { key: cat, className: "hq-pro-row" },
+                        h("span", { className: "hq-pro-strong is-plain" }, CATEGORY_LABELS[cat]),
+                        h(Checkbox, {
+                          checked: isOn,
+                          onCheckedChange: function (checked) { toggleCategory(cat, !!checked); },
+                        })
+                      );
+                    })
+                  )
+                )
+              )
+            : null,
           h(
             "div",
             { className: "hq-pro-actions" },
@@ -1300,9 +1749,42 @@
 
     const onScout = useCallback(
       function () {
-        return call("/scout", "POST", {}, "Chief-of-Staff check-in started in this bot's chat.", "Could not start the check-in.");
+        return call("/checkin", "POST", {}, "Chief-of-Staff check-in started in this bot's chat.", "Could not start the check-in.");
       },
       [call]
+    );
+
+    const onCardAction = useCallback(
+      function (cardId, action) {
+        const path = "/tasks/" + encodeURIComponent(cardId) + "/" + (action === "start" ? "start" : "hide");
+        const msg = action === "start" ? "Marked started." : "Hidden; the bot will skip this topic.";
+        return call(path, "POST", {}, msg, "Could not update task card.");
+      },
+      [call]
+    );
+
+    const onAllowTopic = useCallback(
+      function (topicKey) {
+        return call(
+          "/taste/" + encodeURIComponent(topicKey),
+          "DELETE",
+          undefined,
+          "Topic allowed again.",
+          "Could not update topic."
+        );
+      },
+      [call]
+    );
+
+    const onPreviewPacket = useCallback(
+      function () {
+        return SDK.fetchJSON(API + "/packet/preview")
+          .catch(function (err) {
+            showToast((err && err.message) || "Could not load context preview.", "error");
+            return null;
+          });
+      },
+      [showToast]
     );
 
     const onAddLoop = useCallback(
@@ -1471,7 +1953,12 @@
                   onDeleteWatch: onDeleteWatch,
                 })
               : tab === "history"
-                ? h(HistoryTab, { overview: overview, busy: busy, onResetCalibration: onResetCalibration })
+                ? h(HistoryTab, {
+                    overview: overview,
+                    busy: busy,
+                    onResetCalibration: onResetCalibration,
+                    onAllowTopic: onAllowTopic,
+                  })
                 : tab === "settings"
                   ? h(SettingsTab, {
                       settings: st.settings,
@@ -1488,6 +1975,8 @@
                       onCheck: onCheck,
                       onScout: onScout,
                       onCopied: onCopied,
+                      onCardAction: onCardAction,
+                      onPreviewPacket: onPreviewPacket,
                     })
           )
     );

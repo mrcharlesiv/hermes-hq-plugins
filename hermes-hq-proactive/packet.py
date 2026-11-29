@@ -1,0 +1,489 @@
+"""Deterministic read-only Chief-of-Staff context packet builder (0.6.0).
+
+Assembles a compact, redacted local snapshot (strictly <= 7,000 chars so Hermes's 10,000-char
+`pre_llm_call` spill limit is never hit) before a check-in LLM turn starts. Every read is local
+and read-only (`mode=ro`, `PRAGMA query_only=ON`, 2 s busy timeout).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from . import cli_read, clock, deck, policy, session_scan, tasks_link, taste
+except ImportError:  # pragma: no cover - loaded via spec_from_file_location
+    import importlib.util
+    import sys
+
+    def _load(mod_name: str, filename: str):
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    policy = _load("hermes_hq_proactive_policy", "policy.py")
+    clock = _load("hermes_hq_proactive_clock", "clock.py")
+    deck = _load("hermes_hq_proactive_deck", "deck.py")
+    cli_read = _load("hermes_hq_proactive_cli_read", "cli_read.py")
+    session_scan = _load("hermes_hq_proactive_session_scan", "session_scan.py")
+    tasks_link = _load("hermes_hq_proactive_tasks_link", "tasks_link.py")
+    taste = _load("hermes_hq_proactive_taste", "taste.py")
+
+MAX_PACKET_CHARS = 7000
+USER_ACTIVE_MINUTES = 10.0
+
+
+@dataclass(frozen=True)
+class BotDigest:
+    bot: str
+    human_lines: Tuple[str, ...]
+    attention_tasks: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Packet:
+    now_local: datetime
+    slot: str
+    since: datetime
+    user_active: bool
+    bot_chat: Tuple[session_scan.HumanLine, ...] = ()
+    other_chats: Tuple[session_scan.HumanLine, ...] = ()
+    bot_promises: Tuple[session_scan.HumanLine, ...] = ()
+    tasks: Tuple[tasks_link.TaskRow, ...] = ()
+    ideas_titles: Tuple[str, ...] = ()
+    loops: Tuple[Mapping[str, Any], ...] = ()
+    queued_finds: Tuple[Mapping[str, Any], ...] = ()
+    other_bots: Tuple[BotDigest, ...] = ()
+    taste_digest: taste.TasteDigest = field(
+        default_factory=lambda: taste.TasteDigest(started=(), hidden=(), recent_shown=(), suppressed_count=0)
+    )
+    sources: Tuple[str, ...] = ()
+    focus_note: str = ""
+    skip_note: str = ""
+
+    def is_quiet(self) -> bool:
+        """True when nothing new arrived since the last check-in and nothing is due within 4 hours."""
+        if self.bot_chat or self.other_chats or self.queued_finds:
+            return False
+        now_utc = self.now_local.astimezone(timezone.utc)
+        for t in self.tasks:
+            due = tasks_link._parse_due(t.due)
+            if due is not None and (due - now_utc).total_seconds() <= 4 * 3600:
+                return False
+            # Only treat `needs_you`/`ready` as midday delta if updated since the previous check-in.
+            if t.status in ("needs_you", "ready"):
+                upd = policy.parse_iso(t.updated_at)
+                if upd is not None and upd >= self.since:
+                    return False
+        for lp in self.loops:
+            due = policy.parse_iso(lp.get("due_at"))
+            if due is not None and (due - now_utc).total_seconds() <= 4 * 3600:
+                return False
+        if any(b.human_lines or b.attention_tasks for b in self.other_bots):
+            return False
+        return True
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "local_time": self.now_local.strftime("%Y-%m-%d %H:%M"),
+            "since": policy.iso_utc(self.since),
+            "user_active": self.user_active,
+            "counts": {
+                "bot_chat": len(self.bot_chat),
+                "other_chats": len(self.other_chats),
+                "bot_promises": len(self.bot_promises),
+                "tasks": len(self.tasks),
+                "ideas": len(self.ideas_titles),
+                "loops": len(self.loops),
+                "queued_finds": len(self.queued_finds),
+                "other_bots": len(self.other_bots),
+                "suppressed_topics": self.taste_digest.suppressed_count,
+            },
+            "sources": list(self.sources),
+        }
+
+    def render(self, max_chars: int = MAX_PACKET_CHARS) -> str:
+        """Render the context packet within *max_chars*, dropping lowest-priority sections first."""
+        mins_since = max(0, int((self.now_local.astimezone(timezone.utc) - self.since).total_seconds() // 60))
+        hours_str = f"{mins_since // 60}h {mins_since % 60}m" if mins_since >= 60 else f"{mins_since}m"
+        header = (
+            f"Now: {self.now_local.strftime('%a %b %d, %H:%M')} ({self.slot} check-in; "
+            f"delta window {hours_str}; user_active={'yes' if self.user_active else 'no'})"
+        )
+
+        # Build named sections in display order.
+        sec: Dict[str, str] = {}
+
+        if self.sources:
+            sec["sources"] = "Connected read sources: " + ", ".join(self.sources)
+
+        notes_lines = []
+        if self.focus_note:
+            notes_lines.append("Watch for: " + policy.mask_secrets(self.focus_note[:220]))
+        if self.skip_note:
+            notes_lines.append("Leave alone: " + policy.mask_secrets(self.skip_note[:220]))
+        if notes_lines:
+            sec["notes"] = "\n".join(notes_lines)
+
+        if self.tasks:
+            t_lines = ["Open tasks (do NOT duplicate as cards; only surface genuine prep/conflicts):"]
+            for t in self.tasks[:12]:
+                bits = [t.status]
+                if t.due:
+                    bits.append(f"due {t.due[:16]}")
+                if t.bot and t.bot != "default":
+                    bits.append(f"@{t.bot}")
+                note = f" — {policy.mask_secrets(t.status_note[:80])}" if t.status_note else ""
+                t_lines.append(f"- {policy.mask_secrets(t.title[:100])} ({', '.join(bits)}){note}")
+            sec["tasks"] = "\n".join(t_lines)
+
+        if self.bot_chat:
+            b_lines = ["Recent Bot Chat messages from user:"]
+            for ln in self.bot_chat[-12:]:
+                when = clock.to_local(datetime.fromtimestamp(ln.timestamp, tz=timezone.utc)).strftime("%b %d %H:%M")
+                b_lines.append(f"- [{when}] {policy.mask_secrets(ln.text[:220])}")
+            sec["bot_chat"] = "\n".join(b_lines)
+
+        taste_lines: List[str] = []
+        if self.taste_digest.started:
+            taste_lines.append("Do more like this (started recently): " + "; ".join(self.taste_digest.started[:6]))
+        if self.taste_digest.hidden:
+            taste_lines.append("Hidden / do NOT re-pitch: " + "; ".join(self.taste_digest.hidden[:8]))
+        if self.taste_digest.recent_shown:
+            taste_lines.append("Shown recently (avoid repeating): " + "; ".join(self.taste_digest.recent_shown[:6]))
+        if self.ideas_titles:
+            taste_lines.append("Already in Tasks › Ideas (skip): " + "; ".join(self.ideas_titles[:8]))
+        if taste_lines:
+            sec["taste"] = "\n".join(taste_lines)
+
+        if self.loops:
+            l_lines = ["Tracked open items (close with proactive_loop_resolve if settled):"]
+            for lp in self.loops[:8]:
+                due = ""
+                if lp.get("due_at"):
+                    dt = policy.parse_iso(lp["due_at"])
+                    if dt is not None:
+                        due = f", due {clock.to_local(dt).strftime('%b %d')}"
+                l_lines.append(f"- {policy.mask_secrets(str(lp.get('title') or '')[:120])}{due} [id={lp['id']}]")
+            sec["loops"] = "\n".join(l_lines)
+
+        if self.bot_promises:
+            p_lines = ["Recent promises you made to the user:"]
+            for ln in self.bot_promises[-4:]:
+                p_lines.append(f"- {policy.mask_secrets(ln.text[:160])}")
+            sec["promises"] = "\n".join(p_lines)
+
+        if self.other_chats:
+            o_lines = ["Other recent private chats:"]
+            for ln in self.other_chats[-6:]:
+                chat_lbl = ln.session_title[:40] or "Chat"
+                o_lines.append(f"- ({chat_lbl}) {policy.mask_secrets(ln.text[:200])}")
+            sec["other_chats"] = "\n".join(o_lines)
+
+        if self.other_bots:
+            ob_lines = ["Watched teammate bots:"]
+            for bd in self.other_bots[:6]:
+                bits: List[str] = []
+                if bd.attention_tasks:
+                    bits.append("needs attention: " + "; ".join(policy.mask_secrets(t[:100]) for t in bd.attention_tasks[:3]))
+                if bd.human_lines:
+                    bits.append("recent chat: " + " | ".join(policy.mask_secrets(ln[:160]) for ln in bd.human_lines[-2:]))
+                if bits:
+                    ob_lines.append(f"- @{bd.bot}: " + " · ".join(bits))
+            if len(ob_lines) > 1:
+                sec["other_bots"] = "\n".join(ob_lines)
+
+        if self.queued_finds:
+            q_lines = ["Queued findings from hourly checks:"]
+            for of in self.queued_finds[:5]:
+                q_lines.append(f"- {policy.mask_secrets(str(of.get('title') or '')[:120])}: {policy.mask_secrets(str(of.get('summary') or '')[:140])}")
+            sec["queued_finds"] = "\n".join(q_lines)
+
+        display_order = [
+            "sources", "notes", "tasks", "bot_chat", "taste",
+            "loops", "promises", "other_chats", "other_bots", "queued_finds",
+        ]
+        # Trim priority: drop lowest-priority sections first if rendered output exceeds max_chars.
+        drop_order = ["queued_finds", "other_bots", "other_chats", "promises", "loops", "taste", "bot_chat", "tasks"]
+
+        active = [k for k in display_order if k in sec]
+
+        def _assemble(keys: Sequence[str]) -> str:
+            blocks = [header] + [sec[k] for k in keys]
+            return "\n\n".join(blocks)
+
+        rendered = _assemble(active)
+        for victim in drop_order:
+            if len(rendered) <= max_chars:
+                break
+            if victim in active:
+                active.remove(victim)
+                rendered = _assemble(active)
+
+        if len(rendered) > max_chars:
+            rendered = rendered[: max_chars - 2].rstrip() + "…"
+        return rendered
+
+
+def _detect_sources(home: Optional[Path], settings: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Inspect `<home>/config.yaml` (read-only) + enabled CLI presets to name live read sources."""
+    try:
+        from . import fence as _fence
+    except ImportError:
+        import sys
+        _fence = sys.modules.get("hermes_hq_proactive_fence")  # type: ignore[assignment]
+
+    found: List[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str) -> None:
+        key = label.lower()
+        if key not in seen:
+            seen.add(key)
+            found.append(label)
+
+    if home is not None:
+        cfg_path = Path(home) / "config.yaml"
+        if cfg_path.is_file():
+            try:
+                import yaml
+
+                raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8", errors="ignore")) or {}
+            except Exception:
+                raw_cfg = {}
+            if isinstance(raw_cfg, Mapping):
+                mcp = raw_cfg.get("mcp_servers")
+                if isinstance(mcp, Mapping):
+                    for srv, spec in mcp.items():
+                        name = str(srv or "").strip()
+                        if not name:
+                            continue
+                        if isinstance(spec, Mapping) and spec.get("enabled") is False:
+                            continue
+                        if _fence is not None and _fence._BLOCKED_MCP_SERVER_RE.search(name):
+                            continue
+                        _add(f"MCP:{name}")
+                conns = raw_cfg.get("connectors")
+                if isinstance(conns, Mapping):
+                    for cname, spec in conns.items():
+                        name = str(cname or "").strip()
+                        if not name:
+                            continue
+                        if isinstance(spec, Mapping) and spec.get("enabled") is False:
+                            continue
+                        _add(f"Connector:{name}")
+    if settings.get("cli_read_enabled"):
+        progs = cli_read.available_programs(settings.get("cli_read_programs"))
+        for prog in progs:
+            _add(f"CLI:{prog} (via proactive_cli_read)")
+    return tuple(found)
+
+
+def _profile_home(profile_name: str, base_home: Optional[Path]) -> Optional[Path]:
+    name = (profile_name or "").strip()
+    if not name:
+        return None
+    if base_home is not None:
+        root = Path(base_home)
+        if name == "default":
+            return root if root.is_dir() else None
+        cand = root / "profiles" / name
+        return cand if cand.is_dir() else None
+    try:
+        from hermes_cli.profiles import get_profile_dir
+
+        p = Path(get_profile_dir(name))
+        return p if p.is_dir() else None
+    except Exception:
+        pass
+    env = os.environ.get("HERMES_HOME")
+    root = Path(env) if env else (Path.home() / ".hermes")
+    if name == "default":
+        return root if root.is_dir() else None
+    cand = root / "profiles" / name
+    return cand if cand.is_dir() else None
+
+
+def build(
+    store: Any,
+    *,
+    slot: str = "morning",
+    now_utc: Optional[datetime] = None,
+    home: Optional[Path] = None,
+    profile: str = "default",
+    settings: Optional[Mapping[str, Any]] = None,
+    state_db_path: Optional[Path] = None,
+    tasks_db_path: Optional[Path] = None,
+) -> Packet:
+    """Build a bounded, deterministic local Chief-of-Staff packet (zero LLM calls, zero writes)."""
+    now_utc = now_utc or policy.utc_now()
+    now_local = clock.to_local(now_utc)
+    cfg = dict(settings) if settings is not None else store.get_settings()
+
+    # Delta window: since last finished check-in (fallback 24h, capped at 72h).
+    # Morning/midday ignore silent background `radar` rows so radar doesn't clip chat coverage.
+    if hasattr(store, "get_last_finished_checkin"):
+        try:
+            if slot == "radar":
+                last_ck = store.get_last_finished_checkin()
+            else:
+                last_ck = store.get_last_finished_checkin(slots=("morning", "midday", "manual"))
+        except TypeError:
+            last_ck = store.get_last_finished_checkin()
+    else:
+        last_ck = None
+    last_dt = policy.parse_iso((last_ck or {}).get("finished_at") or (last_ck or {}).get("started_at"))
+    floor_dt = now_utc - timedelta(hours=72)
+    default_since = now_utc - timedelta(hours=24)
+    if last_dt is not None and last_dt < now_utc:
+        since = max(floor_dt, last_dt)
+    else:
+        since = default_since
+    since_ts = since.timestamp()
+
+    db_path = state_db_path if state_db_path is not None else store.resolve_state_db_path()
+    bc_lines, promises, newest_bc_human = session_scan.read_human_lines(
+        db_path, sessions="botchat", since_ts=since_ts, limit=12, max_chars=220, include_promises=True
+    )
+    other_lines, _, _ = session_scan.read_human_lines(
+        db_path, sessions="private", since_ts=since_ts, limit=6, max_chars=200, include_promises=False
+    )
+    user_active = bool(
+        newest_bc_human is not None and (now_utc.timestamp() - newest_bc_human) <= USER_ACTIVE_MINUTES * 60.0
+    )
+
+    open_t = tasks_link.open_tasks(profile, path=tasks_db_path, limit=12, now_utc=now_utc)
+    ideas = tasks_link.new_ideas(path=tasks_db_path, limit=12)
+
+    # Open loops not already mirrored in tasks.db.
+    raw_loops = store.list_loops(status="open", limit=30)
+    loops = [lp for lp in raw_loops if not lp.get("tasks_match_id")][:8]
+
+    queued_finds = store.list_offers_for_checkin(limit=5) if hasattr(store, "list_offers_for_checkin") else []
+    taste_dig = taste.digest(store, now=now_utc)
+
+    # Optional multi-bot summaries (`watch_bots`).
+    bot_digests: List[BotDigest] = []
+    watch_bots = cfg.get("watch_bots") or []
+    if isinstance(watch_bots, list):
+        all_tasks = tasks_link.open_tasks(profile, path=tasks_db_path, include_all_bots=True, limit=120, now_utc=now_utc) if watch_bots else []
+        for raw_bot in watch_bots[:6]:
+            bname = str(raw_bot or "").strip()
+            if not bname or bname == profile:
+                continue
+            bhome = _profile_home(bname, home)
+            b_lines: List[str] = []
+            if bhome is not None and (bhome / "state.db").is_file():
+                hl, _, _ = session_scan.read_human_lines(
+                    bhome / "state.db", sessions="all", since_ts=(now_utc - timedelta(hours=24)).timestamp(),
+                    limit=3, max_chars=140,
+                )
+                b_lines = [policy.mask_secrets(x.text) for x in hl]
+            b_tasks = [
+                f"{policy.mask_secrets(t.title[:80])} ({t.status})"
+                for t in all_tasks
+                if t.bot.lower() == bname.lower() and t.status in ("needs_you", "ready")
+            ][:3]
+            if b_lines or b_tasks:
+                bot_digests.append(BotDigest(bot=bname, human_lines=tuple(b_lines), attention_tasks=tuple(b_tasks)))
+
+    sources = _detect_sources(home, cfg) if cfg.get("scout_tools_enabled", True) else ()
+
+    return Packet(
+        now_local=now_local,
+        slot=slot,
+        since=since,
+        user_active=user_active,
+        bot_chat=tuple(bc_lines),
+        other_chats=tuple(other_lines),
+        bot_promises=tuple(promises),
+        tasks=tuple(open_t),
+        ideas_titles=tuple(ideas),
+        loops=tuple(loops),
+        queued_finds=tuple(queued_finds),
+        other_bots=tuple(bot_digests),
+        taste_digest=taste_dig,
+        sources=sources,
+        focus_note=str(cfg.get("focus_note") or "").strip(),
+        skip_note=str(cfg.get("skip_note") or "").strip(),
+    )
+
+
+def render_checkin_context(
+    pkt: Packet,
+    *,
+    settings: Mapping[str, Any],
+    deck_cards: bool,
+) -> str:
+    """Compose the full ephemeral `pre_llm_call` context block (prompt + bounded packet)."""
+    scout_on = bool(settings.get("scout_tools_enabled", True))
+    if pkt.slot == "midday" and pkt.is_quiet():
+        if not scout_on or not pkt.sources:
+            return (
+                "[Proactivity Chief-of-Staff Check-In]\n"
+                "Nothing new has happened locally since this morning and nothing is due within 4 hours. "
+                "Reply with exactly [SILENT] and do not call any tools."
+            )
+        return (
+            "[Proactivity Chief-of-Staff Check-In]\n"
+            "Midday check-in (read-only): nothing changed in local chats or tasks since this morning. "
+            f"Connected read sources: {', '.join(pkt.sources)}.\n"
+            "Make at most 2 quick read-only checks (calendar events starting within 4 hours or urgent inbox). "
+            "If nothing new or urgent turns up, reply with exactly [SILENT] and call no deck tool."
+        )
+    cli_on = bool(settings.get("cli_read_enabled", False))
+    cli_progs = cli_read.available_programs(settings.get("cli_read_programs")) if cli_on else ()
+    instr = deck.checkin_instructions(
+        slot=pkt.slot,
+        deck_cards=deck_cards,
+        scout_tools=bool(settings.get("scout_tools_enabled", True)),
+        cli_read=cli_on and bool(cli_progs),
+        cli_programs=cli_progs,
+        user_active=pkt.user_active,
+        max_calls=8,
+    )
+    body = pkt.render(max_chars=MAX_PACKET_CHARS)
+    return f"{instr}\n\n--- Pre-fetched local context ---\n{body}"
+
+
+def render_radar_context(
+    pkt: Packet,
+    *,
+    settings: Mapping[str, Any],
+    max_calls: int = 6,
+) -> str:
+    """Compose the silent daytime live-radar prompt (`deliver='local'`)."""
+    cli_on = bool(settings.get("cli_read_enabled", False))
+    cli_progs = cli_read.available_programs(settings.get("cli_read_programs")) if cli_on else ()
+    src_line = ", ".join(pkt.sources) if pkt.sources else "your connected read-only tools"
+    cli_line = (
+        f" Read-only CLI lookups (`proactive_cli_read`) are also enabled for: {', '.join(cli_progs)}."
+        if (cli_on and cli_progs)
+        else ""
+    )
+    instr = (
+        "[Proactivity Silent Daytime Live Radar]\n"
+        "You are running a SILENT background radar check (read-only). Nothing you write in this reply "
+        "is sent to the user's chat.\n"
+        f"- Tool budget: at most {max_calls} quick read-only checks across {src_line}.{cli_line}\n"
+        "- Look ONLY for genuinely time-sensitive or urgent developments since the last check: a meeting "
+        "moved/canceled/starting soon today, an urgent email/DM/approval blocking someone, an outage, "
+        "or an unexpected deadline.\n"
+        "- DEFAULT IS SILENT. Do NOT alert for newsletters, automated receipts, routine FYI threads, "
+        "topics the user hid, or anything already covered by open tasks / recent cards below.\n"
+        "- Do NOT send, edit, reply, book, pay, post, or delete anything.\n"
+        "- If you find something that truly needs the user's attention NOW, call `proactive_radar_alert` "
+        "ONCE with a crisp title, 1-2 sentence summary, exact source citation (e.g. 'Gmail · 10:40 AM' or "
+        "'Calendar · Today 1:00 PM'), short topic, and optional concrete action_prompt, then reply ALERTED.\n"
+        "- If nothing urgent needs attention right now, call NO alert tool and reply with exactly: SILENT"
+    )
+    body = pkt.render(max_chars=4200)
+    return f"{instr}\n\n--- Known local context (do not repeat) ---\n{body}"

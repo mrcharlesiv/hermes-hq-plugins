@@ -42,21 +42,36 @@ def is_background_source(source: str) -> bool:
 
 
 def is_relayed_notice(user_message: str) -> bool:
-    """A job's output handed to the chat as an inbound turn ("... scheduled job, not the user ...")."""
+    """True for a system-injected turn nobody typed (cron output, background process completion, etc.)."""
     text = (user_message or "").lstrip()
-    return text.startswith("[") and "not the user" in text[:400].lower()
+    if not text.startswith("["):
+        return False
+    head = text[:400].lower()
+    if "not the user" in head:
+        return True
+    if head.startswith("[important: background process ") or head.startswith("[important: you are running as a scheduled cron"):
+        return True
+    if head.startswith("[cron delivery:") or head.startswith("[cronjob "):
+        return True
+    return False
 
 
-def session_row(state_db_path: Optional[Path], session_id: str) -> Optional[Tuple[str, str, str]]:
-    """``(source, chat_type, session_key)`` of one session, read-only and cached; None when unknown."""
+def session_row(
+    state_db_path: Optional[Path],
+    session_id: str,
+    *,
+    fresh: bool = False,
+) -> Optional[Tuple[str, str, str]]:
+    """``(source, chat_type, session_key)`` of one session, read-only; ``fresh=True`` bypasses cache."""
     sid = (session_id or "").strip()
     if state_db_path is None or not sid:
         return None
     key = (str(state_db_path), sid)
-    with _CACHE_LOCK:
-        hit = _CACHE.get(key)
-    if hit is not None:
-        return hit
+    if not fresh:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+        if hit is not None:
+            return hit
     try:
         conn = sqlite3.connect(f"file:{Path(state_db_path).resolve()}?mode=ro", uri=True, timeout=1.0)
     except (sqlite3.Error, OSError):
@@ -89,6 +104,7 @@ def classify_turn(
     in_cron_run: bool = False,
     state_db_path: Optional[Path] = None,
     extra: Optional[Dict[str, Any]] = None,
+    fresh: bool = False,
 ) -> str:
     """Place one turn as ``private``, ``background`` or ``shared``."""
     plat = (platform or "").strip().lower()
@@ -98,7 +114,7 @@ def classify_turn(
     if hinted in SHARED_CHAT_TYPES:
         return SHARED
 
-    row = session_row(state_db_path, session_id)
+    row = session_row(state_db_path, session_id, fresh=fresh)
     if row is not None:
         source, chat_type, session_key = row
         if is_background_source(source):
@@ -112,3 +128,23 @@ def classify_turn(
     if hinted in PRIVATE_CHAT_TYPES:
         return PRIVATE
     return PRIVATE if plat in LOCAL_SOURCES else SHARED
+
+
+def is_private_session(
+    *,
+    platform: str = "",
+    session_id: str = "",
+    state_db_path: Optional[Path] = None,
+    extra: Optional[Dict[str, Any]] = None,
+    fresh: bool = True,
+) -> bool:
+    """True when the session itself is a private 1:1 surface (re-checks state.db fresh by default)."""
+    return classify_turn(
+        platform=platform,
+        session_id=session_id,
+        user_message="",
+        in_cron_run=False,
+        state_db_path=state_db_path,
+        extra=extra,
+        fresh=fresh,
+    ) == PRIVATE

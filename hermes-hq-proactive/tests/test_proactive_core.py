@@ -301,7 +301,7 @@ def test_off_by_default_does_nothing_at_all(tmp_path):
     ctx = _FakeCtx(tmp_path / "p1")
     pkg.register(ctx)
 
-    assert len(ctx.tools) == 8
+    assert set(ctx.tools) == {"proactive_task_deck", "proactive_loop_resolve", "proactive_cli_read", "proactive_radar_alert"}
     for spec in ctx.tools.values():
         assert spec["check_fn"]() is False
         res = json.loads(spec["handler"]({"title": "Test", "summary": "Test"}))
@@ -327,8 +327,9 @@ def test_on_off_and_mode_from_the_command(tmp_path):
     slash = ctx.commands["proactivity"]["handler"]
 
     assert "is ON" in slash("on")
-    assert all(spec["check_fn"]() is True for name, spec in ctx.tools.items() if name != "proactive_task_deck")
+    assert ctx.tools["proactive_loop_resolve"]["check_fn"]() is True
     assert ctx.tools["proactive_task_deck"]["check_fn"]() is False
+    assert ctx.tools["proactive_cli_read"]["check_fn"]() is False
     injected = ctx.hooks["pre_llm_call"][0](user_message="Let's plan the release.")
     assert injected is not None and injected["context"].startswith("[Proactivity]")
     # The person is in the chat: the bot is told to say it, not to file it on a page.
@@ -348,21 +349,20 @@ def test_tool_arguments_that_are_not_numbers_do_not_raise(tmp_path):
     ctx = _FakeCtx(tmp_path / "p3")
     pkg.register(ctx)
     ctx.commands["proactivity"]["handler"]("on")
+    store = ProactiveStore(data_dir=tmp_path / "p3", sync_hermes_config=False)
+    store.set_deck_cards_enabled(True)
     tools = {name: spec["handler"] for name, spec in ctx.tools.items()}
 
-    made = json.loads(tools["proactive_loop_track"]({"title": "Send the signed lease back", "priority": "high"}))
-    assert made["ok"] is True and made["loop"]["priority"] == 2
-    assert json.loads(tools["proactive_loop_list"]({"limit": "lots"}))["ok"] is True
-    offered = json.loads(tools["proactive_offer"](
-        {"title": "Draft the lease cover note", "summary": "A short note to go with the lease.",
-         "tier": "one", "confidence": "sure"}))
-    assert offered["ok"] is True
-    snoozed = json.loads(tools["proactive_loop_resolve"]({"loop_id": made["loop"]["id"], "snooze_hours": "soon"}))
+    made, _ = store.add_loop(kind="commitment", title="Send the signed lease back")
+    snoozed = json.loads(tools["proactive_loop_resolve"]({"loop_id": made["id"], "snooze_hours": "soon"}))
     assert snoozed["ok"] is True
-    watch = json.loads(tools["proactive_watch_add"]({"kind": "custom_timer", "label": "Weekly look", "every_hours": "x"}))
-    assert watch["ok"] is True
-    # A watch kind that nothing ever checks is refused instead of sitting there silently.
-    assert json.loads(tools["proactive_watch_add"]({"kind": "git_branch", "label": "Main"}))["ok"] is False
+    deck_res = json.loads(tools["proactive_task_deck"]({
+        "intro": "Tasks I could help with:",
+        "tasks": [{"title": "Draft the lease cover note", "pitch": "A short note to go with the lease.", "icon": "draft"}],
+    }))
+    assert deck_res["ok"] is True and deck_res["shown"] == 1
+    bad_cli = json.loads(tools["proactive_cli_read"]({"program": "gh", "args": "not-a-list"}))
+    assert bad_cli["ok"] is False
 
 
 # ── 2. Which turns it acts on ──────────────────────────────────────────────────
@@ -455,8 +455,8 @@ def test_fence_applies_to_the_brief_run_and_only_there(tmp_path):
             res = pre_tool(tool_name=blocked, args={}, session_id=session_id)
             assert isinstance(res, dict) and res["action"] == "block", blocked
         assert pre_tool(tool_name="memory", args={"action": "write"}, session_id=session_id)["action"] == "block"
-        assert pre_tool(tool_name="memory", args={"action": "search"}, session_id=session_id) is None
-        for allowed in ("read_file", "search_files", "session_search", "proactive_loop_list"):
+        assert pre_tool(tool_name="memory", args={"action": "search"}, session_id=session_id)["action"] == "block"
+        for allowed in ("read_file", "search_files", "session_search", "proactive_loop_resolve"):
             assert pre_tool(tool_name=allowed, args={}, session_id=session_id) is None
     assert any(row["event_type"] == "fence_blocked_tool" for row in store.list_audit(limit=40))
 
@@ -529,9 +529,18 @@ def test_dismissals_cool_a_kind_down_and_reset_restores_it(tmp_path):
     assert cal["consecutive_dismissals"] == 3 and cal["auto_paused_until"] is not None
     assert cal["threshold"] > policy.DEFAULT_THRESHOLD
 
-    blocked = st.create_offer(category="follow_up", title="Fourth follow up topic gamma",
-                              summary="Should be held back.", confidence=0.99, now_local=day)
-    assert blocked["ok"] is False and blocked["status"] == "suppressed"
+    # 0.6.0: dismissals still update calibration stats, while offer gating no longer auto-pauses
+    # whole categories blindly (topic-level taste memory governs suppression).
+    not_blocked = st.create_offer(category="follow_up", title="Fourth follow up topic gamma",
+                                  summary="Allowed because taste is per-topic in 0.6.", confidence=0.99, now_local=day)
+    assert not_blocked["ok"] is True
+
+    # Legacy calibration gate remains available when explicitly opted in.
+    legacy_gate = policy.evaluate_offer_gate(
+        settings=st.get_settings(), category="follow_up", requested_tier=1, confidence=0.99,
+        offers_last_24h=0, interrupts_last_24h=0, calibration=cal, now_local=day, use_legacy_calibration=True,
+    )
+    assert legacy_gate.allowed is False and "paused" in legacy_gate.reason.lower()
 
     st.reset_calibration("follow_up")
     after = st.get_calibration("follow_up")
@@ -628,11 +637,12 @@ def test_same_thing_twice_is_one_item_and_a_repeated_ask_is_offered_once(tmp_pat
     ctx = _FakeCtx(tmp_path / "p4")
     pkg.register(ctx)
     ctx.commands["proactivity"]["handler"]("on")
+    st = ProactiveStore(data_dir=tmp_path / "p4", sync_hermes_config=False)
+    st.update_settings({"pattern_detection_enabled": True})
     post = ctx.hooks["post_llm_call"][0]
 
     post(user_message="I'm waiting on vendor quote for warehouse shelving.", session_id="s1")
     post(user_message="Still waiting on the vendor quote for warehouse shelving.", session_id="s2")
-    st = ProactiveStore(data_dir=tmp_path / "p4", sync_hermes_config=False)
     assert len(st.list_loops(status="open")) == 1
 
     for sid, date in (("s1", "2026-02-01"), ("s2", "2026-02-08"), ("s3", "2026-02-15"), ("s4", "2026-02-22")):
@@ -862,6 +872,12 @@ def _due_soon(st: ProactiveStore, title: str, **kw) -> Dict[str, Any]:
     return loop
 
 
+def _urgent_due(st: ProactiveStore, title: str, *, hours: float = 2.0, at: datetime = NOW_UTC, **kw) -> Dict[str, Any]:
+    loop, _ = st.add_loop(kind=kw.pop("kind", "commitment"), title=title,
+                          due_at=policy.iso_utc(at + timedelta(hours=hours)), **kw)
+    return loop
+
+
 def test_a_find_goes_to_ideas_and_costs_no_draft(tmp_path):
     st = _on(tmp_path, scan_recent_chats=False)
     box, ideas = _fake_inbox()
@@ -1068,35 +1084,36 @@ def _check(st, door, box=None, *, at: datetime = NOW_UTC, trigger: str = "idle_t
 
 
 def test_a_find_is_looked_into_and_said_in_the_bots_chat(tmp_path):
-    st = _on(tmp_path, scan_recent_chats=False)
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
     box, ideas = _fake_inbox()
-    lease = _due_soon(st, "Send the signed lease back", detail="The landlord wants it by email.")
-    _due_soon(st, "Renew the parking permit")
+    lease = _urgent_due(st, "Send the signed lease back", detail="The landlord wants it by email.")
+    _urgent_due(st, "Renew the parking permit")
     llm = _FakeLlm()
     res = _check(st, door, box, llm=llm)
 
-    # Both finds ride in ONE turn handed to the bot; nothing goes to Ideas and no draft is bought.
+    # Both urgent finds ride in ONE turn handed to the bot; nothing goes to Ideas and no draft is bought.
     assert res["created_offers"] == 2 and res["said_in_chat"] == 2 and res["sent_to_ideas"] == 0
     assert ideas.rows == {} and llm.calls == []
     (turn,) = hermes.turns.values()
-    assert "asked the bot to message you about 2" in res["summary"]
+    assert "sent an urgent nudge about 2" in res["summary"]
     assert inbox.describe(st, box, door) == {"goes_to": "chat", "state": "chat", "to_chat": True, "to_ideas": False,
                                              "note": inbox.STATES["chat"]}
 
-    # The first line is what Hermes, the app and the push add-on know a job's hand-off by: one
-    # bracketed line that says nobody typed it. The app leaves that line out and shows the rest.
+    # The first line is a short, bracket-safe Cronjob header (<220 chars, no inner ']'); full
+    # instructions live in `hand_offs.context` and are injected via `pre_llm_call`.
     head, _, body = turn.partition("\n")
     assert head.startswith('[Cronjob "Proactivity" output') and head.endswith("]") and head.count("]") == 1
+    assert len(head) < 220 and "[SILENT]" not in head
     assert "not the user" in head[:400].lower() and chat.is_hand_off(turn)
-    # (The pattern the Hermes HQ app reads a job's hand-off with: the name is the card's byline.)
     assert re.match(r'^\[Cronjob "([^"\n]{1,160})" output\b[^\]\n]*\][ \t]*(?:\n|$)', turn).group(1) == "Proactivity"
     assert origin.is_relayed_notice(turn) and session_scan._is_relayed_notice(turn)
-    # The bot is told to read only, to ask before anything else, and which items these are.
-    assert "reading only" in head and "Do not book, buy, pay, send" in head and lease["id"] in head
-    assert "Looking into 2 things you left open." in body
+    m = pkg.turns.parse_marker(turn)
+    assert m is not None and m.kind == "nudge"
+    ho = st.get_hand_off(m.ref)
+    assert ho is not None and "read-only" in ho["context"].lower() and lease["id"] in ho["context"]
+    assert "Looking into 2 urgent things you left open." in body
     assert "1. Due soon: Send the signed lease back\n" in body and "Renew the parking permit" in body
-    # The date is said once per find, and a "why" that only repeats it is left out.
     assert body.count("Mar 4") == 2 and "Why now" not in body
     told = chat.hand_off_text(
         [{"title": "Answer the landlord", "summary": "They are waiting on the lease.", "why": "They wrote twice.",
@@ -1114,14 +1131,17 @@ def test_a_find_is_looked_into_and_said_in_the_bots_chat(tmp_path):
 
 
 def test_one_find_reads_as_one_thing_and_lookup_can_be_turned_off(tmp_path):
-    st = _on(tmp_path, scan_recent_chats=False, chat_lookup=False)
+    st = _on(tmp_path, scan_recent_chats=False, chat_lookup=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
-    _due_soon(st, "Call the dentist about Thursday")
+    _urgent_due(st, "Call the dentist about Thursday")
     _check(st, door)
     (turn,) = hermes.turns.values()
     head, _, body = turn.partition("\n")
-    assert "Do not use tools" in head and "reading only" not in head and "Item ids" not in head
-    assert "Something you left open." in body and "1. " not in body
+    m = pkg.turns.parse_marker(turn)
+    assert m is not None and m.kind == "nudge"
+    ho = st.get_hand_off(m.ref)
+    assert ho is not None and "Do not use tools" in ho["context"]
+    assert "Something urgent you left open." in body and "1. " not in body
     assert inbox.describe(st, None, door)["state"] == "chat_tell"
 
 
@@ -1129,26 +1149,26 @@ def test_messages_wait_for_quiet_hours_the_daily_limit_and_a_chat_in_full_flow(t
     night = datetime(2026, 3, 5, 5, 0, tzinfo=timezone.utc)       # 11 pm in Chicago
     morning = datetime(2026, 3, 5, 15, 0, tzinfo=timezone.utc)    # 9 am
 
-    # Quiet hours: found, kept, said after them. A check the person asked for goes out anyway.
-    st = _on(tmp_path / "quiet", scan_recent_chats=False)
+    # Quiet hours: urgent find is held and said after them. A check the person asked for goes out anyway.
+    st = _on(tmp_path / "quiet", scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
-    st.add_loop(kind="commitment", title="Send the signed lease back", due_at=policy.iso_utc(night + timedelta(hours=5)))
+    _urgent_due(st, "Send the signed lease back", at=night)
     held = _check(st, door, at=night)
     assert held["said_in_chat"] == 0 and held["chat_held"] == "quiet_hours" and held["chat_waiting"] == 1
     assert hermes.turns == {} and "for after quiet hours" in held["summary"]
     assert _check(st, door, at=morning)["said_in_chat"] == 1 and len(hermes.turns) == 1
 
-    st = _on(tmp_path / "asked", scan_recent_chats=False)
+    st = _on(tmp_path / "asked", scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
-    st.add_loop(kind="commitment", title="Send the signed lease back", due_at=policy.iso_utc(night + timedelta(hours=5)))
+    _urgent_due(st, "Send the signed lease back", at=night)
     assert _check(st, door, at=night, trigger="manual")["said_in_chat"] == 1
 
     # The limit is on messages, and holds even for a check the person asked for.
     st = _on(tmp_path / "limit", scan_recent_chats=False, daily_message_budget=1)
     door, hermes = _door(tmp_path)
-    _due_soon(st, "Send the signed lease back")
+    _urgent_due(st, "Send the signed lease back")
     assert _check(st, door)["said_in_chat"] == 1
-    _due_soon(st, "Renew the parking permit")
+    _urgent_due(st, "Renew the parking permit")
     later = _check(st, door, at=NOW_UTC + timedelta(hours=1), trigger="manual")
     assert later["said_in_chat"] == 0 and later["chat_held"] == "limit" and len(hermes.turns) == 1
     assert _check(st, door, at=NOW_UTC + timedelta(hours=25))["said_in_chat"] == 1
@@ -1158,9 +1178,9 @@ def test_messages_wait_for_quiet_hours_the_daily_limit_and_a_chat_in_full_flow(t
     conn = _state_db(db)
     _chat(conn, "botchat", [("user", "What is for dinner?", NOW_UTC - timedelta(minutes=2))], title="Bot Chat")
     st = ProactiveStore(data_dir=tmp_path / "busy" / "data", sync_hermes_config=False, state_db_path=db)
-    st.update_settings({"enabled": True, "scan_recent_chats": False})
+    st.update_settings({"enabled": True, "scan_recent_chats": False, "daily_message_budget": 3})
     door, hermes = _door(tmp_path)
-    _due_soon(st, "Send the signed lease back")
+    _urgent_due(st, "Send the signed lease back")
     busy = _check(st, door)
     assert busy["said_in_chat"] == 0 and busy["chat_held"] == "busy" and hermes.turns == {}
     assert _check(st, door, at=NOW_UTC + timedelta(minutes=1), trigger="manual")["chat_held"] == "busy"
@@ -1168,11 +1188,11 @@ def test_messages_wait_for_quiet_hours_the_daily_limit_and_a_chat_in_full_flow(t
 
 
 def test_a_message_carries_three_finds_at_most_and_a_hand_off_hermes_refuses_is_tried_again(tmp_path):
-    st = _on(tmp_path, scan_recent_chats=False)
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path, takes=False)
     for title in ("Send the signed lease back", "Renew the parking permit", "Call the dentist about Thursday",
                   "Book the car in for its service"):
-        _due_soon(st, title)
+        _urgent_due(st, title)
     first = _check(st, door)
     assert first["created_offers"] == 4 and first["said_in_chat"] == 0 and first["chat_held"] == "refused"
     assert all(o["said_at"] is None for o in st.list_offers(status="pending"))
@@ -1181,21 +1201,21 @@ def test_a_message_carries_three_finds_at_most_and_a_hand_off_hermes_refuses_is_
     second = _check(st, door, at=NOW_UTC + timedelta(hours=1))
     assert second["said_in_chat"] == 3 and second["chat_waiting"] == 1
     (turn,) = hermes.turns.values()
-    assert "Looking into 3 things" in turn and "4. " not in turn
+    assert "Looking into 3 urgent things" in turn and "4. " not in turn
     third = _check(st, door, at=NOW_UTC + timedelta(hours=2))
     assert third["said_in_chat"] == 1 and len(hermes.turns) == 2
 
     # The bot was not running at all: the same, with its own reason.
-    st2 = _on(tmp_path / "down", scan_recent_chats=False)
+    st2 = _on(tmp_path / "down", scan_recent_chats=False, daily_message_budget=3)
     door2, hermes2 = _door(tmp_path, running=False)
-    _due_soon(st2, "Send the signed lease back")
+    _urgent_due(st2, "Send the signed lease back")
     assert _check(st2, door2)["chat_held"] == "not_running"
 
 
 def test_the_same_item_is_brought_up_twice_at_most(tmp_path):
-    st = _on(tmp_path, scan_recent_chats=False)
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
-    loop = _due_soon(st, "Send the signed lease back")
+    loop = _urgent_due(st, "Send the signed lease back")
     assert _check(st, door)["said_in_chat"] == 1
     # Nobody answers; days later it is past its date and comes up once more.
     day4 = NOW_UTC + timedelta(days=4)
@@ -1208,27 +1228,28 @@ def test_the_same_item_is_brought_up_twice_at_most(tmp_path):
 
 
 def test_a_second_mention_is_a_new_message_even_in_the_same_words(tmp_path):
-    st = _on(tmp_path, scan_recent_chats=False)
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
-    # Already past its date, so the find reads the same both times, word for word.
+    # Already past its date, so the find body reads the same both times, with a fresh hand-off id.
     loop = st.add_loop(kind="commitment", title="Send the signed lease back",
                        due_at=policy.iso_utc(NOW_UTC - timedelta(days=2)))[0]
     assert _check(st, door)["said_in_chat"] == 1
     assert _check(st, door, at=NOW_UTC + timedelta(days=4))["said_in_chat"] == 1
     first, second = hermes.turns.values()
-    assert first == second and len(hermes.turns) == 2 and st.times_said(loop["id"]) == 2
+    assert first.partition("\n")[2] == second.partition("\n")[2]
+    assert len(hermes.turns) == 2 and st.times_said(loop["id"]) == 2
 
 
 def test_a_hand_off_in_doubt_goes_again_as_it_was_and_a_failed_one_is_not_counted(tmp_path):
     # Hermes took the turn but its answer to us was lost. A new find turns up before the next
     # check: the first one still goes again as it was, so the bot gets it once, not twice.
-    st = _on(tmp_path / "doubt", scan_recent_chats=False)
+    st = _on(tmp_path / "doubt", scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
     hermes.lost_reply = True
-    _due_soon(st, "Send the signed lease back")
+    _urgent_due(st, "Send the signed lease back")
     assert _check(st, door)["chat_held"] == "refused" and len(hermes.turns) == 1
     hermes.lost_reply = False
-    _due_soon(st, "Renew the parking permit")
+    _urgent_due(st, "Renew the parking permit")
     again = _check(st, door, at=NOW_UTC + timedelta(hours=1))
     assert again["said_in_chat"] == 1 and again["chat_waiting"] == 1 and len(hermes.turns) == 1
     last = _check(st, door, at=NOW_UTC + timedelta(hours=2))
@@ -1237,10 +1258,10 @@ def test_a_hand_off_in_doubt_goes_again_as_it_was_and_a_failed_one_is_not_counte
 
     # The bot could not answer the turn: nothing was said, so it is not counted and goes again
     # as a new message (asking again under the spent id would only return the same failure).
-    st = _on(tmp_path / "failed", scan_recent_chats=False)
+    st = _on(tmp_path / "failed", scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
     hermes.fail_next = True
-    loop = _due_soon(st, "Send the signed lease back")
+    loop = _urgent_due(st, "Send the signed lease back")
     failed = _check(st, door)
     assert failed["said_in_chat"] == 0 and failed["chat_held"] == "failed" and st.times_said(loop["id"]) == 0
     assert st.count_chat_messages(hours=24, now=NOW_UTC) == 0
@@ -1251,11 +1272,10 @@ def test_finds_waiting_for_the_chat_follow_a_change_of_setting(tmp_path):
     night = datetime(2026, 3, 5, 5, 0, tzinfo=timezone.utc)       # 11 pm in Chicago
     morning = datetime(2026, 3, 5, 15, 0, tzinfo=timezone.utc)
     for place in ("page", "ideas"):
-        st = _on(tmp_path / place, scan_recent_chats=False)
+        st = _on(tmp_path / place, scan_recent_chats=False, daily_message_budget=3)
         door, hermes = _door(tmp_path)
         box, ideas = _fake_inbox()
-        st.add_loop(kind="commitment", title="Send the signed lease back",
-                    due_at=policy.iso_utc(night + timedelta(hours=5)))
+        _urgent_due(st, "Send the signed lease back", at=night)
         assert _check(st, door, box, at=night)["chat_held"] == "quiet_hours"
         # Overnight the person picks another place for finds. The one held back goes there.
         st.update_settings({"finds_go_to": place})
@@ -1273,23 +1293,21 @@ def test_the_turn_handed_to_the_bot_only_reads(tmp_path):
     pre_llm, pre_tool = ctx.hooks["pre_llm_call"][0], ctx.hooks["pre_tool_call"][0]
     turn = chat.hand_off_text([{"title": "Send the signed lease back", "summary": "Due today."}], {})
 
-    # Our hand-off gets no private note of its own, and its tool calls are kept to reading.
-    assert pre_llm(user_message=turn, session_id="botchat", turn_id="t1", platform="desktop") is None
-    for blocked in ("write_file", "terminal", "send_message", "message_agent", "delegate_task", "gmail_send_email",
-                    "stripe_pay_invoice", "calendar_delete_event", "schedule_cronjob"):
-        res = pre_tool(tool_name=blocked, args={}, session_id="botchat", turn_id="t1")
-        assert isinstance(res, dict) and res["action"] == "block" and "look-up" in res["message"], blocked
-    for allowed in ("web_search", "web_extract", "read_file", "session_search", "proactive_loop_resolve",
-                    "proactive_loop_list"):
+    # Our hand-off gets ephemeral read-only nudge instructions via pre_llm_call, and its tools are fenced.
+    injected = pre_llm(user_message=turn, session_id="botchat", turn_id="t1", platform="desktop")
+    assert injected is not None and "read-only" in injected["context"].lower()
+    for allowed in ("web_search", "read_file", "session_search", "proactive_loop_resolve"):
         assert pre_tool(tool_name=allowed, args={}, session_id="botchat", turn_id="t1") is None, allowed
-    # It may not make new finds out of its own look-up: they would come back as the next message.
-    for own in ("proactive_offer", "proactive_loop_track", "proactive_watch_add"):
-        assert pre_tool(tool_name=own, args={}, session_id="botchat", turn_id="t1")["action"] == "block", own
-    # Hermes can give a long chat a new id in the middle of a turn. The turn is still ours.
+    # Mutating tools, web_extract (SSRF/injection), and removed/write tools are blocked.
+    for blocked in ("write_file", "terminal", "send_message", "message_agent", "delegate_task", "gmail_send_email",
+                    "stripe_pay_invoice", "calendar_delete_event", "schedule_cronjob", "web_extract",
+                    "proactive_offer", "proactive_loop_track", "proactive_watch_add"):
+        res = pre_tool(tool_name=blocked, args={}, session_id="botchat", turn_id="t1")
+        assert isinstance(res, dict) and res["action"] == "block", blocked
+    # Hermes can give a long chat a new id in the middle of a turn. The turn is still fenced by turn_id.
     assert pre_tool(tool_name="write_file", args={}, session_id="botchat-shortened", turn_id="t1")["action"] == "block"
     # Another chat is none of its business, and neither is this chat once the person types.
     assert pre_tool(tool_name="write_file", args={}, session_id="elsewhere", turn_id="t9") is None
-    assert pre_tool(tool_name="proactive_offer", args={}, session_id="elsewhere", turn_id="t9") is None
     pre_llm(user_message="Thanks. Go ahead and email it.", session_id="botchat", turn_id="t2", platform="desktop")
     assert pre_tool(tool_name="gmail_send_email", args={}, session_id="botchat", turn_id="t2") is None
 
@@ -1298,36 +1316,24 @@ def test_how_the_person_took_it_is_learned_from_the_chat(tmp_path):
     ctx = _FakeCtx(tmp_path / "p")
     pkg.register(ctx)
     store = ProactiveStore(data_dir=tmp_path / "p", sync_hermes_config=False)
-    store.update_settings({"enabled": True, "scan_recent_chats": False})
+    store.update_settings({"enabled": True, "scan_recent_chats": False, "daily_message_budget": 3})
     door, hermes = _door(tmp_path)
-    lease = _due_soon(store, "Send the signed lease back")
-    permit = _due_soon(store, "Renew the parking permit")
+    lease = _urgent_due(store, "Send the signed lease back")
+    permit = _urgent_due(store, "Renew the parking permit")
     _check(store, door)
     said = {o["loop_id"]: o for o in store.list_offers_said(hours=48, now=NOW_UTC + timedelta(hours=1))}
     assert set(said) == {lease["id"], permit["id"]}
 
-    # In the person's next message the bot is told what it brought up, with the ids to answer by.
+    # In the person's next message the bot is told what it nudged about, with proactive_loop_resolve.
     note = radar.build_pre_llm_context(
         settings=store.get_settings(), user_message="Thanks, that was useful.", open_loops=[],
         pending_offers=store.list_offers(status="pending"), calibration_rows=[], said_offers=list(said.values()),
     )
-    assert "proactive_feedback" in note and said[lease["id"]]["id"] in note and "Already suggested" not in note
+    assert "proactive_loop_resolve" in note and lease["id"] in note and "Already suggested" not in note
 
-    feedback = ctx.tools["proactive_feedback"]["handler"]
-    ok = json.loads(feedback({"offer_id": said[lease["id"]]["id"], "verdict": "helpful"}))
-    assert ok == {"ok": True, "recorded": "helpful"}
-    # Welcome is about the message: the item itself stays open until it is done.
-    assert store.get_offer(said[lease["id"]]["id"])["status"] == "accepted"
-    assert store.get_loop(lease["id"])["status"] == "open"
-    assert store.get_calibration(said[lease["id"]]["category"])["accepted"] == 1
-
-    no = json.loads(feedback({"offer_id": said[permit["id"]]["id"], "verdict": "not_wanted"}))
-    assert no["recorded"] == "not_wanted" and store.get_offer(said[permit["id"]]["id"])["status"] == "dismissed"
-    assert store.get_loop(permit["id"])["status"] == "dropped"   # it stops coming back
-
-    assert json.loads(feedback({"offer_id": said[permit["id"]]["id"], "verdict": "helpful"}))["note"] == "Already recorded."
-    assert json.loads(feedback({"offer_id": "of_nothing", "verdict": "helpful"}))["ok"] is False
-    assert json.loads(feedback({"offer_id": said[lease["id"]]["id"], "verdict": "meh"}))["ok"] is False
+    resolve = ctx.tools["proactive_loop_resolve"]["handler"]
+    done = json.loads(resolve({"loop_id": permit["id"], "status": "dropped"}))
+    assert done["ok"] is True and store.get_loop(permit["id"])["status"] == "dropped"
 
 
 def test_where_a_find_goes_is_the_persons_pick_with_a_fallback(tmp_path):
@@ -1345,19 +1351,26 @@ def test_where_a_find_goes_is_the_persons_pick_with_a_fallback(tmp_path):
         ("0.3.0's switch was off, so the page", {"ideas_inbox": False}, door, box, "page"),
         ("a pick made since wins over that switch", {"ideas_inbox": False, "finds_go_to": "chat"}, door, box, "chat"),
     ):
-        st = _on(tmp_path / label.replace(" ", "_").replace(",", "").replace("'", ""), scan_recent_chats=False, **settings)
+        st = _on(tmp_path / label.replace(" ", "_").replace(",", "").replace("'", ""), scan_recent_chats=False, daily_message_budget=3, **settings)
         where = inbox.describe(st, use_box, use_door)
         assert where["goes_to"] == goes_to, label
-        _due_soon(st, "Send the signed lease back " + label)
+        _urgent_due(st, "Send the signed lease back " + label)
         _check(st, use_door, use_box)
         (offer,) = st.list_offers(status="pending")
         assert offer["delivered_to"] == goes_to, label
     assert "cannot post to the bot's chat" in inbox.describe(_on(tmp_path / "said", scan_recent_chats=False), box, no_door)["note"]
 
+    # Non-urgent finds (>3h away) queue cleanly for the next check-in instead of nagging in chat.
+    st_q = _on(tmp_path / "checkin_queue", scan_recent_chats=False)
+    _due_soon(st_q, "Send the signed lease back later")
+    _check(st_q, door, box)
+    (queued,) = st_q.list_offers(status="pending")
+    assert queued["delivered_to"] == "checkin"
+
     st = _on(tmp_path / "checked")
     with pytest.raises(ValueError):
         st.update_settings({"finds_go_to": "carrier pigeon"})
-    assert st.update_settings({"daily_message_budget": 0})["daily_message_budget"] == 1
+    assert st.update_settings({"daily_message_budget": 0})["daily_message_budget"] == 0
     st.update_settings({"finds_go_to": "ideas"})
     assert any("what it does with a find: send it to Tasks › Ideas" in row["summary"] for row in st.list_audit(limit=5))
 
@@ -1400,10 +1413,17 @@ def test_only_the_brief_run_is_handed_the_brief(tmp_path):
     store.add_loop(kind="commitment", title="Send the signed lease back")
     pre = ctx.hooks["pre_llm_call"][0]
 
+    # Legacy agent-mode brief run (before migration) still gets brief context.
     ctx.cron_execution = _Run("briefjob")
-    handed = pre(user_message=brief_job.JOB_PROMPT, session_id="cron_briefjob_20260304_080000", platform="cron")
+    handed = pre(user_message=brief_job.JOB_MARK, session_id="cron_briefjob_20260304_080000", platform="cron")
     assert handed is not None and handed["context"].startswith("Proactivity brief items:")
     assert "Send the signed lease back" in handed["context"]
+
+    # 0.6.0 Bot Chat check-in turn gets full pre-fetched Chief-of-Staff packet + instructions.
+    ctx.cron_execution = None
+    ck = pre(user_message=pkg.turns.checkin_envelope("morning"), session_id="botchat", turn_id="t_ck1")
+    assert ck is not None and "[Proactivity Chief-of-Staff Check-In]" in ck["context"]
+    assert "Send the signed lease back" in ck["context"]
 
     ctx.cron_execution = _Run("another-job")
     assert pre(user_message="Do the weekly report.", session_id="cron_another-job_20260304_080000",
@@ -1412,7 +1432,6 @@ def test_only_the_brief_run_is_handed_the_brief(tmp_path):
     assert brief_job.run_job_id("cron_briefjob_20260304_080000") == "briefjob"
     assert brief_job.run_job_id("own-chat") == ""
     assert "Nothing to report" in brief_job.context_for_run({"highlights": []})
-    assert brief_job.SILENT in brief_job.JOB_PROMPT
     assert "Nothing here has been done or sent" in brief_job.context_for_run(
         {"summary": "1 open", "highlights": [{"title": "Send lease", "note": "due Fri"}]}, scout_tools=False
     )
@@ -1471,9 +1490,9 @@ def _api(tmp_path, monkeypatch):
     monkeypatch.setattr(api_mod, "_store", lambda: store)
     monkeypatch.setattr(api_mod, "_optional_llm", lambda: None)
     monkeypatch.setattr(api_mod, "_inbox", lambda: box)
-    real_job = api_mod._brief_job()
-    monkeypatch.setattr(real_job, "_cron_jobs", lambda: cron)
-    monkeypatch.setattr(real_job, "bot_home", lambda: None)
+    real_chk = api_mod._checkin()
+    monkeypatch.setattr(real_chk, "_cron_jobs", lambda: cron)
+    monkeypatch.setattr(real_chk, "bot_home", lambda: None)
     app = fastapi.FastAPI()
     app.include_router(api_mod.router, prefix="/api")
     return testclient.TestClient(app), store, ideas, cron, api_mod
@@ -1586,8 +1605,9 @@ def test_manifest_settings_and_scanner_with_real_hermes():
     by_key = {f["key"]: f for f in plugin_settings_fields("hermes-hq-proactive", PLUGIN_DIR)}
     assert by_key["enabled"]["type"] == "boolean"
     assert by_key["autonomy_mode"]["choices"] == ["observe", "prep", "full"]
-    for key in ("scan_recent_chats", "scan_lookback_hours", "finds_go_to", "chat_lookup", "daily_message_budget",
-                "ideas_inbox", "daily_brief_enabled"):
+    for key in ("morning_checkin", "checkin_time", "checkin_days", "midday_checkin", "scout_tools_enabled",
+                "cli_read_enabled", "scan_recent_chats", "scan_lookback_hours", "finds_go_to", "daily_message_budget",
+                "daily_brief_enabled"):
         assert key in by_key, key
     # Every setting the plugin keeps is one Hermes's own settings screen can show.
     store_mod = sys.modules[ProactiveStore.__module__]
@@ -1658,14 +1678,14 @@ def test_task_deck_capability_gate_validation_start_and_hide(tmp_path):
     assert "Search Notion for this week's lead numbers" in injected["context"]
     assert st.get_deck_task(cid)["status"] == "started"
     assert st.get_deck_task_states()[cid] == "started"
-    assert st.get_calibration("pre_event")["accepted"] >= 1
+    assert any(t["started"] >= 1 for t in st.list_taste())
 
     # post_llm_call does NOT capture a card Start trigger as a new open loop.
     loops_before = len(st.list_loops(status="open"))
     ctx.hooks["post_llm_call"][0](user_message=start_msg, session_id="s_deck")
     assert len(st.list_loops(status="open")) == loops_before
 
-    # Silent Hide marks hidden and feeds dismissal into adaptive calibration.
+    # Silent Hide marks hidden and feeds topic-level taste memory (no zombie offers row).
     res2 = json.loads(deck_spec["handler"]({
         "tasks": [
             {
@@ -1674,14 +1694,17 @@ def test_task_deck_capability_gate_validation_start_and_hide(tmp_path):
                 "pitch": "No reply since Monday on the Q3 pricing sheet. I can draft a short nudge.",
                 "action_prompt": "Draft a concise follow-up note for the Q3 pricing sheet.",
                 "category": "follow_up",
+                "source": "Bot Chat · Monday",
             }
         ],
     }, session_id="s_deck"))
     cid2 = res2["tasks"][0]["card_id"]
+    assert res2["tasks"][0]["source"] == "Bot Chat · Monday"
+    assert st.list_offers(status="pending") == []  # 0.6.0: no zombie offers rows for deck cards
     st.respond_deck_task(cid2, "hide", actor="chat_card")
     assert st.get_deck_task(cid2)["status"] == "hidden"
     assert st.get_deck_task_states()[cid2] == "hidden"
-    assert st.get_calibration("follow_up")["dismissed"] >= 1
+    assert any(t["hidden"] >= 1 and t["suppressed_until"] for t in st.list_taste())
 
 
 def test_chief_of_staff_scout_fenced_to_read_only_and_allows_deck_and_mcp_reads(tmp_path):
@@ -1691,17 +1714,18 @@ def test_chief_of_staff_scout_fenced_to_read_only_and_allows_deck_and_mcp_reads(
     st = ProactiveStore(data_dir=tmp_path / "scout_fence", sync_hermes_config=False)
     st.set_deck_cards_enabled(True)
 
-    scout_msg = pkg.deck.scout_hand_off_text([], [], deck_cards=True, morning=True)
+    scout_msg = pkg.turns.checkin_envelope("morning")
     pre = ctx.hooks["pre_llm_call"][0]
     pre_tool = ctx.hooks["pre_tool_call"][0]
 
-    assert pre(user_message=scout_msg, session_id="s_main", turn_id="t_scout") is None
+    injected = pre(user_message=scout_msg, session_id="s_main", turn_id="t_scout")
+    assert injected is not None and "[Proactivity Chief-of-Staff Check-In]" in injected["context"]
 
-    # Connected read-only tools & proactive_task_deck are allowed during Chief-of-Staff scout.
+    # Connected read-only tools & proactive_task_deck are allowed during Chief-of-Staff check-in.
     for safe_tool in ("notion_search", "googlecalendar_list_events", "gmail_list_messages", "slack_search_messages", "proactive_task_deck"):
         assert pre_tool(tool_name=safe_tool, args={}, session_id="s_main", turn_id="t_scout") is None
 
-    # Mutating/external tools are strictly blocked during Chief-of-Staff scout!
+    # Mutating/external tools are strictly blocked during Chief-of-Staff check-in!
     for unsafe_tool in ("gmail_send_message", "notion_create_page", "slack_post_message", "terminal", "write_file", "composio_multi_execute_tool"):
         blocked = pre_tool(tool_name=unsafe_tool, args={}, session_id="s_main", turn_id="t_scout")
         assert isinstance(blocked, dict) and blocked["action"] == "block", f"Expected block for {unsafe_tool}"
@@ -1749,10 +1773,11 @@ def test_dashboard_api_deck_cards_states_hide_start_and_scout(tmp_path, monkeypa
     assert states["pt-1111111111"] == "started"
     assert states["pt-2222222222"] == "hidden"
 
-    # On-demand Chief-of-Staff scout delivers directly into the bot's chat.
+    # On-demand Chief-of-Staff check-in delivers short bracket-safe envelope into Bot Chat.
     r_scout = client.post("/api/plugins/hermes-hq-proactive/scout")
     assert r_scout.status_code == 200
     assert r_scout.json()["delivery_id"] == "del_scout_1"
     assert len(said_messages) == 1
     assert pkg.deck.is_scout_hand_off(said_messages[0])
-    assert "proactive_task_deck" in said_messages[0]
+    head = said_messages[0].splitlines()[0]
+    assert len(head) < 220 and "[SILENT]" not in head and head.count("]") == 1
