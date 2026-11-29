@@ -3,7 +3,7 @@
   "label": "Proactivity (Beta)",
   "description": "Beta, off by default. Keeps track of what is left open in your chats with this bot, reads connected apps strictly read-only, and posts one short check-in with ready-to-start tasks in the bot's chat.",
   "icon": "Sparkles",
-  "version": "0.6.0-beta.3",
+  "version": "0.6.0-beta.4",
   "tab": {
     "path": "/proactive",
     "position": "after:sessions"

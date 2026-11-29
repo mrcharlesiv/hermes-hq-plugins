@@ -1670,7 +1670,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.6.0-beta.3");
+  assert.equal(version, "0.6.0-beta.4");
 });
 
 // ---- Every surface, in plain words --------------------------------------------------------------

@@ -68,6 +68,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             ("events",),
             ("availability",),
             ("contacts",),
+            ("contact",),
+            ("team",),
         ),
         "deny_flags": frozenset({
             "--output", "-o", "--save", "--download", "--download-attachments",

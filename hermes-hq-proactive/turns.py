@@ -24,6 +24,8 @@ _CHECKIN_RE = re.compile(
     re.I,
 )
 _RADAR_RE = re.compile(r'^\[hermes-hq-proactive:radar\]', re.I)
+_RADAR_LINE_RE = re.compile(r'^\[hermes-hq-proactive:radar\]\s*$', re.I | re.M)
+_CRON_WRAPPER_RE = re.compile(r'^\[IMPORTANT:\s+You are running as a scheduled cron job\.', re.I)
 _NUDGE_RE = re.compile(
     r'^\[Cronjob "Proactivity" output\b[^\]\n]*From the Proactivity plugin:\s*nudge\s+([a-z0-9_-]{4,40})\.?\]',
     re.I,
@@ -104,7 +106,7 @@ def parse_marker(user_message: str) -> Optional[Marker]:
     if m_card:
         return Marker(kind="card", ref=m_card.group(1), action=m_card.group(2).lower())
 
-    if _RADAR_RE.match(text):
+    if _RADAR_RE.match(text) or (_CRON_WRAPPER_RE.match(text) and _RADAR_LINE_RE.search(text)):
         return Marker(kind="radar", slot="radar")
 
     m_chk = _CHECKIN_RE.match(text)

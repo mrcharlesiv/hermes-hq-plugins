@@ -134,7 +134,10 @@ class Packet:
             sec["notes"] = "\n".join(notes_lines)
 
         if self.tasks:
-            t_lines = ["Open tasks (do NOT duplicate as cards; only surface genuine prep/conflicts):"]
+            t_lines = [
+                "Current open tasks (surface 1-2 crisp updates where a deadline, meeting, or elapsed time matters; "
+                "cards may offer a specific prep/next step, never copy a bare task title):"
+            ]
             for t in self.tasks[:12]:
                 bits = [t.status]
                 if t.due:
@@ -465,7 +468,8 @@ def render_radar_context(
     cli_progs = cli_read.available_programs(settings.get("cli_read_programs")) if cli_on else ()
     src_line = ", ".join(pkt.sources) if pkt.sources else "your connected read-only tools"
     cli_line = (
-        f" Read-only CLI lookups (`proactive_cli_read`) are also enabled for: {', '.join(cli_progs)}."
+        f" Read-only CLI lookups (`proactive_cli_read`) are enabled for: {', '.join(cli_progs)} "
+        "(e.g. program='spark', args=['emails', '--limit', '15'] or ['events'] — never use terminal or execute_code)."
         if (cli_on and cli_progs)
         else ""
     )
