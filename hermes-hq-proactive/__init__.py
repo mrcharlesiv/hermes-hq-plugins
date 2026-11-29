@@ -801,8 +801,8 @@ def register(ctx) -> None:
                 skipped.append(f"Skipped '{item['title']}': similar card was already shown recently.")
                 continue
 
-            # Already on open task list?
-            if tasks_link.match(item["title"], open_t, threshold=0.6) is not None:
+            # Already on open task list as a bare duplicate?
+            if tasks_link.match(item["title"], open_t, threshold=0.72) is not None:
                 skipped.append(f"Skipped '{item['title']}': already on your task list.")
                 continue
 
@@ -858,9 +858,14 @@ def register(ctx) -> None:
             outcome="shown",
             details={"card_ids": card_ids, "checkin_id": active_ck_id},
         )
+        raw_intro = str(args.get("intro") or "").strip()[:80]
+        if not raw_intro or (len(admitted) == 1 and raw_intro.lower() == deck.DEFAULT_INTRO.lower()):
+            intro_out = "A task I could help with:" if len(admitted) == 1 else deck.DEFAULT_INTRO
+        else:
+            intro_out = raw_intro
         return _json({
             "ok": True,
-            "intro": str(args.get("intro") or deck.DEFAULT_INTRO).strip()[:80] or deck.DEFAULT_INTRO,
+            "intro": intro_out,
             "shown": len(admitted),
             "tasks": admitted,
             "skipped": skipped,

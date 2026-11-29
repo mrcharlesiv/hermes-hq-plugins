@@ -806,7 +806,7 @@ def test_packet_strict_7000_char_cap_secret_masking_and_watch_bots(tmp_path):
     assert "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ" not in rendered
     assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in rendered
     assert "[hidden]" in rendered
-    assert "Open tasks" in rendered
+    assert "Current open tasks" in rendered
 
     # Combined pre_llm_call check-in context MUST stay safely below Hermes's 10,000-char spill threshold!
     full_ctx = packet.render_checkin_context(pkt, settings=st.get_settings(), deck_cards=True)
@@ -1393,6 +1393,92 @@ def test_silent_daytime_live_radar_end_to_end_and_security(tmp_path: Path):
         assert pre_tool(tool_name="mcp__calendar__list_events", args={}, session_id="cron_rad_night", turn_id="t_rad_night")["action"] == "block"
         assert pre_tool(tool_name="proactive_radar_alert", args={}, session_id="cron_rad_night", turn_id="t_rad_night")["action"] == "block"
         post_llm(user_message=turns.radar_prompt(), session_id="cron_rad_night", assistant_response="SILENT", turn_id="t_rad_night")
+
+
+def test_beta4_cron_wrapped_radar_fence_and_morning_duet_polish(tmp_path: Path):
+    """Regressions caught from live 0.6.0-beta.1 production runs:
+    1) Hermes cron scheduler prepends `[IMPORTANT: You are running as a scheduled cron job. ...]`
+       + `[CURRENT RUN TIME: ...]` before `[hermes-hq-proactive:radar]` -> MUST parse as radar,
+       open the read-only fence (blocking `terminal` & `execute_code`), allow `proactive_cli_read`,
+       and log a `checkins` row!
+    2) Same wrapped text sent from a chat platform (`desktop` / `telegram`) MUST NOT trigger radar.
+    3) Morning check-in instructions require live reads first & include Duet-style task updates;
+       single admitted deck card uses singular 'A task I could help with:'.
+    4) `spark contact` and `spark team` are allowed in `cli_read` while `spark event` / `draft` stay blocked.
+    """
+    import unittest.mock as mock
+
+    cron_wrapped_radar = (
+        "[IMPORTANT: You are running as a scheduled cron job. DELIVERY: Your final response will be "
+        'automatically delivered to the user. SILENT: respond with "[SILENT]".]\n\n'
+        "[CURRENT RUN TIME: Sunday, 2026-11-29 11:00 CST (UTC-06:00)]\n\n"
+        f"{turns.radar_prompt()}"
+    )
+    m = turns.parse_marker(cron_wrapped_radar)
+    assert m is not None and m.kind == "radar" and m.slot == "radar"
+
+    # Non-cron wrapper text containing radar marker in random prose MUST NOT match.
+    assert turns.parse_marker("User talking about\n[hermes-hq-proactive:radar]\nin chat") is None
+
+    data_dir = tmp_path / "beta4_e2e"
+    db = tmp_path / "state.db"
+    conn = _make_state_db(db)
+    conn.execute("INSERT INTO sessions(id, source, title, hidden, archived, started_at) VALUES ('bc_priv', 'desktop', 'Bot Chat', 1, 0, 1000)")
+    conn.commit()
+    conn.close()
+
+    ctx = _FakeCtx(data_dir)
+    pkg.register(ctx)
+    st = ProactiveStore(data_dir=data_dir, sync_hermes_config=False, state_db_path=db)
+    st.update_settings({"enabled": True, "live_radar_hours": 3, "cli_read_enabled": True, "daily_message_budget": 3})
+    st.set_deck_cards_enabled(True)
+
+    pre_llm = ctx.hooks["pre_llm_call"][0]
+    pre_tool = ctx.hooks["pre_tool_call"][0]
+    post_llm = ctx.hooks["post_llm_call"][0]
+    deck_fn = ctx.tools["proactive_task_deck"]["handler"]
+
+    # Chat platforms cannot spoof cron-wrapped radar prompt!
+    assert pre_llm(user_message=cron_wrapped_radar, session_id="bc_priv", turn_id="t_sp1", platform="desktop") is None
+    assert pre_llm(user_message=cron_wrapped_radar, session_id="grp_1", turn_id="t_sp2", platform="telegram") is None
+
+    midday_utc = datetime(2026, 6, 10, 16, 0, tzinfo=timezone.utc)
+    with mock.patch.object(policy, "utc_now", lambda: midday_utc), \
+         mock.patch.object(ProactiveStore, "resolve_state_db_path", lambda self: db):
+        # Real cron-wrapped radar opens fence, blocks terminal & execute_code, allows proactive_cli_read, logs checkin!
+        res = pre_llm(user_message=cron_wrapped_radar, session_id="cron_wrap_1", turn_id="t_wrap_1", platform="cron")
+        assert res is not None and "SILENT background radar check" in res["context"]
+        assert pre_tool(tool_name="terminal", args={"command": "spark emails"}, session_id="cron_wrap_1", turn_id="t_wrap_1")["action"] == "block"
+        assert pre_tool(tool_name="execute_code", args={"code": "print(1)"}, session_id="cron_wrap_1", turn_id="t_wrap_1")["action"] == "block"
+        assert pre_tool(tool_name="proactive_cli_read", args={"program": "spark", "args": ["emails", "--limit", "10"]}, session_id="cron_wrap_1", turn_id="t_wrap_1") is None
+        post_llm(user_message=cron_wrapped_radar, session_id="cron_wrap_1", assistant_response="SILENT", turn_id="t_wrap_1")
+        ck = st.list_checkins(limit=1)[0]
+        assert ck["slot"] == "radar" and ck["outcome"] == "quiet" and ck["blocked_calls"] == 2 and ck["tool_calls"] == 1
+
+    # Morning check-in instructions require live reads first & include Duet-style task updates.
+    m_instr = deck.checkin_instructions(slot="morning", deck_cards=True, scout_tools=True, cli_read=True, cli_programs=("spark", "gh"))
+    assert "LIVE READS FIRST" in m_instr
+    assert "Updates on your current tasks:" in m_instr
+    assert "A task I could help with:" in m_instr
+
+    # Single admitted card auto-uses singular intro; 2 cards keep plural intro.
+    one = json.loads(deck_fn({
+        "tasks": [{
+            "title": "Prep reply before Monday call",
+            "pitch": "The weekly review is Monday at 10 AM and the vendor asked for feedback.",
+            "action_prompt": "Draft three talking points for Monday's review.",
+            "source": "Calendar · Mon 10:00",
+            "topic": "monday review prep",
+        }]
+    }, session_id="bc_priv"))
+    assert one["ok"] is True and one["intro"] == "A task I could help with:"
+
+    # cli_read allows spark contact/team, denies spark event/draft.
+    assert cli_read.validate_invocation("spark", ["contact", "123"], allowed_programs=["spark"])[0] is True
+    assert cli_read.validate_invocation("spark", ["team", "sales"], allowed_programs=["spark"])[0] is True
+    assert cli_read.validate_invocation("spark", ["event", "create"], allowed_programs=["spark"])[0] is False
+    assert cli_read.validate_invocation("spark", ["draft", "create"], allowed_programs=["spark"])[0] is False
+
 
 
 
