@@ -1,9 +1,9 @@
 {
   "name": "hermes-hq-proactive",
   "label": "Proactivity (Beta)",
-  "description": "Beta, off by default. Keeps track of what is left open in your chats with this bot, suggests next steps in Tasks › Ideas, and posts a short brief each morning. It only reads and suggests.",
+  "description": "Beta, off by default. A quiet Chief of Staff for this bot: pre-fetches local context from Bot Chat and Tasks, reads connected apps strictly read-only, and sends one check-in with ready-to-start task cards directly in Bot Chat.",
   "icon": "Sparkles",
-  "version": "0.5.0-beta.1",
+  "version": "0.6.0-beta.1",
   "tab": {
     "path": "/proactive",
     "position": "after:sessions"

@@ -1,4 +1,4 @@
-"""FastAPI routes for hermes-hq-proactive (Beta).
+"""FastAPI routes for hermes-hq-proactive (Beta 0.6.0).
 
 Mounted by the Hermes web server at ``/api/plugins/hermes-hq-proactive/``.
 Resolves the active profile's data directory per request (supporting multi-profile
@@ -42,7 +42,12 @@ def _sibling(mod_name: str, filename: str):
         return mod
 
 
+def _fence():
+    return _sibling("hermes_hq_proactive_fence", "fence.py")
+
+
 def _policy():
+    _fence()
     return _sibling("hermes_hq_proactive_policy", "policy.py")
 
 
@@ -50,10 +55,33 @@ def _clock():
     return _sibling("hermes_hq_proactive_clock", "clock.py")
 
 
+def _turns():
+    return _sibling("hermes_hq_proactive_turns", "turns.py")
+
+
+def _deck():
+    return _sibling("hermes_hq_proactive_deck", "deck.py")
+
+
+def _cli_read():
+    return _sibling("hermes_hq_proactive_cli_read", "cli_read.py")
+
+
 def _store_mod():
     _policy()
     _clock()
     return _sibling("hermes_hq_proactive_store", "store.py")
+
+
+def _tasks_link():
+    _policy()
+    _clock()
+    return _sibling("hermes_hq_proactive_tasks_link", "tasks_link.py")
+
+
+def _taste():
+    _policy()
+    return _sibling("hermes_hq_proactive_taste", "taste.py")
 
 
 def _radar():
@@ -67,32 +95,46 @@ def _inbox_mod():
     return _sibling("hermes_hq_proactive_inbox", "inbox.py")
 
 
+def _chat_mod():
+    _turns()
+    return _sibling("hermes_hq_proactive_chat", "chat.py")
+
+
+def _checkin():
+    _policy()
+    _turns()
+    return _sibling("hermes_hq_proactive_checkin", "checkin.py")
+
+
+def _packet():
+    _policy()
+    _clock()
+    _deck()
+    _cli_read()
+    _sibling("hermes_hq_proactive_session_scan", "session_scan.py")
+    _tasks_link()
+    _taste()
+    return _sibling("hermes_hq_proactive_packet", "packet.py")
+
+
 def _sweep():
     _store_mod()
     _radar()
     _sibling("hermes_hq_proactive_origin", "origin.py")
     _sibling("hermes_hq_proactive_session_scan", "session_scan.py")
+    _tasks_link()
+    _taste()
     _inbox_mod()
-    _sibling("hermes_hq_proactive_chat", "chat.py")
+    _chat_mod()
     return _sibling("hermes_hq_proactive_sweep", "sweep.py")
 
 
-def _brief_job():
-    _store_mod()
-    _sibling("hermes_hq_proactive_deck", "deck.py")
-    return _sibling("hermes_hq_proactive_brief_job", "brief_job.py")
-
-
-def _deck():
-    return _sibling("hermes_hq_proactive_deck", "deck.py")
-
-
 def _store():
+    _taste()  # ensure taste module is loaded so atomic respond_deck_task records taste
     return _store_mod().ProactiveStore()
 
 
 def _bot() -> str:
-    """The bot this request is for (the page is opened per bot)."""
     try:
         from hermes_cli.profiles import current_profile_name
 
@@ -111,19 +153,15 @@ def _inbox():
 
 
 def _door():
-    """This bot's own chat (the page is opened per bot, so the home is asked for per request)."""
     _store_mod()
-    return _sibling("hermes_hq_proactive_chat", "chat.py").Door(_brief_job().bot_home())
+    return _chat_mod().Door(_checkin().bot_home())
 
 
 def _where(store) -> Dict[str, Any]:
-    """Where finds are going right now, for the page."""
-    mod = _inbox_mod()
-    return mod.describe(store, _inbox(), _door())
+    return _inbox_mod().describe(store, _inbox(), _door())
 
 
 def _due(raw: Optional[str]) -> Optional[str]:
-    """A date typed on the page: ISO, or words like 'tomorrow' and 'by Friday' on the person's clock."""
     if not raw or not raw.strip():
         return None
     pol = _policy()
@@ -158,7 +196,15 @@ class SettingsPatch(BaseModel):
     loop_radar_enabled: Optional[bool] = None
     idle_sweep_enabled: Optional[bool] = None
     daily_brief_enabled: Optional[bool] = None
+    morning_checkin: Optional[bool] = None
+    checkin_time: Optional[str] = None
+    checkin_days: Optional[str] = None
+    midday_checkin: Optional[bool] = None
+    midday_time: Optional[str] = None
     scout_tools_enabled: Optional[bool] = None
+    cli_read_enabled: Optional[bool] = None
+    cli_read_programs: Optional[List[str]] = None
+    watch_bots: Optional[List[str]] = None
     pattern_detection_enabled: Optional[bool] = None
     allow_llm_in_sweep: Optional[bool] = None
     scan_recent_chats: Optional[bool] = None
@@ -199,7 +245,7 @@ class LoopPatchBody(BaseModel):
     snooze_hours: Optional[float] = None
     prep_artifact: Optional[str] = None
     detail: Optional[str] = None
-    due_at: Optional[str] = None      # "" clears the date
+    due_at: Optional[str] = None
     priority: Optional[int] = None
     title: Optional[str] = None
     kind: Optional[str] = None
@@ -221,6 +267,10 @@ class SweepRunBody(BaseModel):
 
 class CalibrationResetBody(BaseModel):
     category: Optional[str] = None
+
+
+class CheckinRunBody(BaseModel):
+    slot: str = "manual"
 
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
@@ -247,19 +297,19 @@ def patch_settings(body: SettingsPatch) -> Dict[str, Any]:
         settings = st.update_settings(patch, actor="dashboard")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # The morning message is a scheduled job: it follows on/off, the brief switch and the hour.
-    if {"enabled", "daily_brief_enabled", "brief_hour"} & set(patch):
-        job = _brief_job()
-        job.reconcile(st, home=job.bot_home())
+    schedule_keys = {
+        "enabled", "autonomy_mode", "daily_brief_enabled", "morning_checkin",
+        "checkin_time", "checkin_days", "brief_hour", "midday_checkin", "midday_time",
+    }
+    if schedule_keys & set(patch):
+        chk = _checkin()
+        chk.reconcile(st, home=chk.bot_home())
     return {"ok": True, "settings": settings, "status": st.get_status(inbox=_where(st))}
 
 
 @router.post("/offers/{offer_id}/respond")
 def respond_offer(offer_id: str, body: OfferRespondBody) -> Dict[str, Any]:
     st = _store()
-    # An answer to something the bot said in its chat is about the message. "It helped" says
-    # nothing about whether the thing itself is done, so the open item is left as it is. "Not
-    # helpful" means do not bring it up again, the same as the bot's own proactive_feedback.
     said = bool((st.get_offer(offer_id) or {}).get("said_at"))
     unwanted = said and body.action.strip().lower() in ("dismiss", "dismissed")
     try:
@@ -272,7 +322,6 @@ def respond_offer(offer_id: str, body: OfferRespondBody) -> Dict[str, Any]:
     if result is None:
         raise HTTPException(status_code=404, detail="Suggestion not found.")
     if result["offer"].get("status") == "dismissed":
-        # Dismissed here: take it out of Tasks › Ideas too, so it is not answered twice.
         try:
             _inbox_mod().withdraw(st, result["offer"], _inbox())
         except Exception:
@@ -326,7 +375,6 @@ def patch_loop(loop_id: str, body: LoopPatchBody) -> Dict[str, Any]:
     if updated is None:
         raise HTTPException(status_code=404, detail="Item not found.")
     if updated.get("status") in ("resolved", "dropped"):
-        # Done or dropped: its suggestion goes with it, on this page and in Tasks › Ideas.
         _inbox_mod().settle_closed(_store(), _inbox())
     return {"ok": True, "loop": updated}
 
@@ -362,8 +410,6 @@ def remove_watch(watch_id: str) -> Dict[str, Any]:
     return {"ok": True}
 
 
-# A check reads chats and may ask a model, which can take a minute: longer than a phone waits
-# for one request. So the page starts it, gets an answer at once, and asks how it went.
 _CHECKS: Dict[str, Dict[str, Any]] = {}
 _CHECKS_LOCK = threading.Lock()
 _CHECK_STALE_SECONDS = 15 * 60
@@ -374,7 +420,7 @@ def _check_state(store) -> Dict[str, Any]:
         state = dict(_CHECKS.get(str(store.db_path)) or {})
     running = bool(state.get("running"))
     if running and time.time() - float(state.get("started") or 0) > _CHECK_STALE_SECONDS:
-        running = False   # the worker died without reporting; do not show "checking" forever
+        running = False
     return {
         "running": running,
         "started_at": state.get("started_at"),
@@ -384,7 +430,17 @@ def _check_state(store) -> Dict[str, Any]:
     }
 
 
-def _run_check(store, force_brief: bool, key: str) -> None:
+def _check_state_unlocked(state: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "running": bool(state.get("running")),
+        "started_at": state.get("started_at"),
+        "finished_at": state.get("finished_at"),
+        "result": state.get("result"),
+        "error": state.get("error"),
+    }
+
+
+def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
     pol = _policy()
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
@@ -395,11 +451,12 @@ def _run_check(store, force_brief: bool, key: str) -> None:
             redact_fn=_optional_redact,
             force_brief=force_brief,
             trigger="manual",
+            profile=profile,
             inbox=_inbox(),
             door=_door(),
         )
-        result.pop("brief", None)   # the page reads the brief from the overview
-    except Exception as exc:   # report it on the page instead of losing it in a thread
+        result.pop("brief", None)
+    except Exception as exc:
         error = f"The check stopped: {type(exc).__name__}: {exc}"[:300]
     with _CHECKS_LOCK:
         _CHECKS[key] = {
@@ -422,27 +479,18 @@ def trigger_sweep(body: Optional[SweepRunBody] = None) -> Dict[str, Any]:
         current = _CHECKS.get(key) or {}
         if current.get("running") and time.time() - float(current.get("started") or 0) <= _CHECK_STALE_SECONDS:
             return {"ok": True, "started": False, "check": _check_state_unlocked(current)}
-        _CHECKS[key] = {"running": True, "started": time.time(), "started_at": _policy().iso_utc(),
-                        "finished_at": None, "result": None, "error": None}
-    # A store bound to this bot's folder, and this request's context (which bot it is for),
-    # so the worker thread reads the same bot's chats and settings.
+        _CHECKS[key] = {
+            "running": True, "started": time.time(), "started_at": _policy().iso_utc(),
+            "finished_at": None, "result": None, "error": None,
+        }
     bound = _store_mod().ProactiveStore(data_dir=st.data_dir, state_db_path=st.resolve_state_db_path())
+    prof = _bot()
     run_ctx = contextvars.copy_context()
     threading.Thread(
-        target=run_ctx.run, args=(_run_check, bound, force_brief, key),
+        target=run_ctx.run, args=(_run_check, bound, force_brief, key, prof),
         name="hq-proactive-check", daemon=True,
     ).start()
     return {"ok": True, "started": True, "check": _check_state(st)}
-
-
-def _check_state_unlocked(state: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "running": bool(state.get("running")),
-        "started_at": state.get("started_at"),
-        "finished_at": state.get("finished_at"),
-        "result": state.get("result"),
-        "error": state.get("error"),
-    }
 
 
 @router.get("/sweep")
@@ -454,15 +502,15 @@ def sweep_state() -> Dict[str, Any]:
 @router.post("/calibration/reset")
 def reset_calibration(body: Optional[CalibrationResetBody] = None) -> Dict[str, Any]:
     cat = body.category if body is not None else None
-    rows = _store().reset_calibration(cat)
-    return {"ok": True, "calibration": rows}
+    st = _store()
+    rows = st.reset_calibration(cat)
+    return {"ok": True, "calibration": rows, "taste": st.list_taste(limit=40)}
 
 
-# ── Chief-of-Staff Task Deck (0.5.0) ───────────────────────────────────────────
+# ── Chief-of-Staff Check-Ins, Packet Preview, Taste & Task Deck (0.6.0) ───────
 
 @router.put("/cards")
 def announce_deck_cards() -> Dict[str, Any]:
-    """Called by Hermes HQ to announce native swipeable ``proactive_task_deck`` support."""
     st = _store()
     st.set_deck_cards_enabled(True)
     return {"ok": True, "deckCards": True, "deckCardsShown": True}
@@ -475,14 +523,29 @@ def get_task_states() -> Dict[str, Any]:
         "ok": True,
         "deckCards": True,
         "deckCardsShown": st.deck_cards_enabled(),
-        "states": st.get_deck_task_states(limit=250),
+        "states": st.get_deck_task_states(limit=500),
     }
+
+
+_CARD_ID_RE = None
+
+
+def _validate_card_id(card_id: str) -> str:
+    global _CARD_ID_RE
+    if _CARD_ID_RE is None:
+        import re as _re
+        _CARD_ID_RE = _re.compile(r"^pt-[0-9a-f]{10}$")
+    cid = (card_id or "").strip().lower()
+    if not _CARD_ID_RE.match(cid):
+        raise HTTPException(status_code=400, detail="Invalid card_id format (expected pt-<10 hex chars>).")
+    return cid
 
 
 @router.post("/tasks/{card_id}/start")
 def start_deck_task(card_id: str) -> Dict[str, Any]:
+    cid = _validate_card_id(card_id)
     try:
-        task = _store().respond_deck_task(card_id, "start", actor="chat_card")
+        task = _store().respond_deck_task(cid, "start", actor="chat_card")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "task": task}
@@ -490,53 +553,89 @@ def start_deck_task(card_id: str) -> Dict[str, Any]:
 
 @router.post("/tasks/{card_id}/hide")
 def hide_deck_task(card_id: str) -> Dict[str, Any]:
+    cid = _validate_card_id(card_id)
     try:
-        task = _store().respond_deck_task(card_id, "hide", actor="chat_card")
+        task = _store().respond_deck_task(cid, "hide", actor="chat_card")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "task": task}
 
 
-@router.post("/scout")
-def trigger_scout() -> Dict[str, Any]:
-    """Start an on-demand read-only Chief-of-Staff check-in right in this bot's chat."""
+def _trigger_checkin_now(slot: str = "manual") -> Dict[str, Any]:
     st = _store()
     if not st.is_enabled():
         raise HTTPException(status_code=400, detail="Turn Proactivity (Beta) on before running a check-in.")
     pol = _policy()
-    settings = st.get_settings()
     now = pol.utc_now()
-    suppressed = set(settings.get("disabled_categories") or [])
-    for cal in st.list_calibration():
-        paused = pol.parse_iso(cal.get("auto_paused_until"))
-        if paused is not None and paused > now:
-            suppressed.add(str(cal.get("category")))
-    prompt = _deck().scout_hand_off_text(
-        st.list_loops(status="open", limit=12),
-        st.list_offers(status="pending", limit=8),
-        deck_cards=st.deck_cards_enabled(),
-        morning=False,
-        focus_note=str(settings.get("focus_note") or ""),
-        skip_note=str(settings.get("skip_note") or ""),
-        suppressed_categories=tuple(sorted(suppressed)),
-        day_words=_sweep()._local_day,
-    )
+    clean_slot = slot if slot in ("morning", "midday", "manual") else "manual"
+    envelope = _turns().checkin_envelope(clean_slot)
     door = _door()
-    chat_mod = _sibling("hermes_hq_proactive_chat", "chat.py")
+    chat_m = _chat_mod()
     res = door.say(
-        prompt,
-        key=f"scout:{pol.iso_utc(now)}",
+        envelope,
+        key=f"checkin:{clean_slot}:{pol.iso_utc(now)}",
         state_db_path=st.resolve_state_db_path(),
         even_if_busy=True,
     )
     if not res.get("said"):
         why = str(res.get("why") or "unavailable")
-        raise HTTPException(status_code=409, detail=chat_mod.HELD.get(why, f"Could not start check-in ({why})."))
+        raise HTTPException(status_code=409, detail=chat_m.HELD.get(why, f"Could not start check-in ({why})."))
     st.log_audit(
         event_type="scout_started",
         trigger="dashboard",
         summary="Started a Chief-of-Staff check-in in this bot's chat.",
         outcome="said",
-        details={"delivery_id": res.get("delivery_id")},
+        details={"delivery_id": res.get("delivery_id"), "slot": clean_slot},
     )
-    return {"ok": True, "delivery_id": res.get("delivery_id"), "deck_cards": st.deck_cards_enabled()}
+    return {"ok": True, "delivery_id": res.get("delivery_id"), "deck_cards": st.deck_cards_enabled(), "slot": clean_slot}
+
+
+@router.post("/scout")
+def trigger_scout() -> Dict[str, Any]:
+    """Start an on-demand read-only Chief-of-Staff check-in directly in this bot's chat."""
+    return _trigger_checkin_now("manual")
+
+
+@router.post("/checkin")
+def trigger_checkin(body: Optional[CheckinRunBody] = None) -> Dict[str, Any]:
+    """Start a Chief-of-Staff check-in directly in this bot's chat."""
+    slot = body.slot if body is not None else "manual"
+    return _trigger_checkin_now(slot)
+
+
+@router.get("/checkins")
+def list_checkins(limit: int = 20) -> Dict[str, Any]:
+    st = _store()
+    return {"ok": True, "checkins": st.list_checkins(limit=limit)}
+
+
+@router.get("/packet/preview")
+def preview_packet(slot: str = "morning") -> Dict[str, Any]:
+    """Preview the pre-fetched local context packet without triggering a check-in or calling a model."""
+    st = _store()
+    clean_slot = slot if slot in ("morning", "midday", "manual") else "morning"
+    pkt = _packet().build(st, slot=clean_slot, home=_checkin().bot_home(), profile=_bot())
+    text = pkt.render()
+    return {
+        "ok": True,
+        "slot": clean_slot,
+        "chars": len(text),
+        "quiet": pkt.is_quiet(),
+        "summary": pkt.to_summary_dict(),
+        "text": text,
+        "rendered": text,
+    }
+
+
+@router.get("/taste")
+def list_taste() -> Dict[str, Any]:
+    st = _store()
+    return {"ok": True, "taste": st.list_taste(limit=100)}
+
+
+@router.delete("/taste/{topic_key:path}")
+def delete_taste(topic_key: str) -> Dict[str, Any]:
+    st = _store()
+    if not st.delete_taste(topic_key):
+        raise HTTPException(status_code=404, detail="Topic not found.")
+    return {"ok": True}

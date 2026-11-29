@@ -1,25 +1,11 @@
-"""Saying a find in the bot's own chat (hermes-hq-proactive 0.4.0).
+"""Saying urgent nudges and manual check-ins in the bot's own chat (hermes-hq-proactive 0.6.0).
 
-0.3.0 filed every find as a card in Tasks > Ideas. A card that asks "shall I check this?" is one
-more thing to answer, and most finds are things the bot can simply look up. So a find is now
-handed to the bot in its own chat, the way a scheduled job's result arrives there: as a turn
-nobody typed. The bot looks into it, reading only, and writes the person one message saying what
-it found. Anything that books, pays, sends or changes something is still asked first.
-
-The hand-off is one call into Hermes (``tools.bot_live_delivery``, the door scheduled jobs use
-for ``deliver="bot-chat"``). Hermes HQ shows such a turn as a small card named "Proactivity" with
-the bot's answer under it; the instructions to the bot ride in the bracketed first line, which
-the app leaves out.
-
-What keeps it from being a nuisance:
-
-* one message per check at most, carrying up to ``MAX_PER_MESSAGE`` finds
-* the person's own limit of messages a day, and never in quiet hours
-* never while they are in the middle of talking to the bot there
-* the same open item is brought up at most ``MAX_TIMES_PER_ITEM`` times, days apart
-* ``pre_tool_call`` keeps that one turn to reading (see ``is_hand_off``)
-
-On a Hermes without that door, finds go to Ideas or stay on the page, as before.
+0.6.0 fixes:
+- Ambiguous delivery receipts (`status == "ambiguous"`) are NO LONGER marked `said=True`: the
+  same `delivery_id` and payload are preserved in `META_ATTEMPT` for idempotent reconciliation.
+- Nudge hand-offs use a short, bracket-safe header (`turns.nudge_head(hand_off_id)`) so Hermes
+  HQ's `Deliveries.swift` collapses it cleanly, while full instructions live in `hand_offs.context`
+  and are injected ephemerally via `pre_llm_call`.
 """
 from __future__ import annotations
 
@@ -33,59 +19,83 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+try:
+    from . import origin, turns
+except ImportError:  # pragma: no cover - loaded via spec_from_file_location
+    import importlib.util
+    import sys
+
+    def _load(mod_name: str, filename: str):
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    origin = _load("hermes_hq_proactive_origin", "origin.py")
+    turns = _load("hermes_hq_proactive_turns", "turns.py")
+
+MAX_AMBIGUOUS_RETRIES = 2
+
 logger = logging.getLogger("hermes-hq-proactive")
 
 JOB_NAME = "Proactivity"
-# The opening Hermes gives a job's result, so the app, the push add-on and Hermes itself all
-# treat it as a turn nobody typed. The words after it are ours, and are how we know our own turn.
+# Legacy 0.4/0.5 prefix kept for detecting any old hand-offs still in flight.
 HEAD = f'[Cronjob "{JOB_NAME}" output — scheduled job, not the user. From the Proactivity plugin, on its own: '
 
 MAX_PER_MESSAGE = 3
 MAX_TIMES_PER_ITEM = 2
-QUIET_CHAT_MINUTES = 5.0   # the person typed or the bot answered this recently: wait for the next check
-KEEP_HOURS = 72.0          # how long a find that was said waits for an answer, and is left alone
-META_ATTEMPT = "chat_attempt"   # a hand-off whose outcome is not known yet, kept to be tried again as it was
+QUIET_CHAT_MINUTES = 5.0
+KEEP_HOURS = 72.0
+META_ATTEMPT = "chat_attempt"
 
 _LOOK = (
-    "the user left these open and has not asked about them. Look into each one now, reading only: search, "
-    "look things up, read files and earlier chats. Then write the user one short message in plain words: "
-    "for each item, what it is and what you found, the most useful first. Do not book, buy, pay, send, post, "
-    "change or delete anything, and do not start other agents; when a next step needs that, say what you "
-    "would do and ask. If what you found settles an item, close it with proactive_loop_resolve. If you found "
-    "nothing useful on an item, give it one line saying it is still open. No headings, and no list of what "
-    "you checked."
+    "This is a read-only Proactivity look-up for urgent open items. Look into each item below using "
+    "read-only tools only (never send, post, book, buy, pay, create, update, or delete anything; do not "
+    "start other agents). Then write the user one short message in plain words: for each item, what it is "
+    "and what you found, most urgent first. If what you found settles an item, close it with "
+    "proactive_loop_resolve. If nothing useful turns up, give it one line saying it is still open. "
+    "No headings, and no list of what you checked."
 )
 _LOOK_DECK_EXTRA = (
-    " If your look-up surfaces 1 to 3 concrete tasks you can immediately draft, compare, or prepare for the user, "
-    "call `proactive_task_deck` once with those cards (each citing the specific facts you just found and a clear "
-    "action_prompt to execute when the user taps Start)."
+    " If your look-up surfaces 1 to 3 concrete tasks you can draft or prepare right now, call "
+    "`tool_call` with name='proactive_task_deck' once with those cards (each citing a real `source` "
+    "and a self-contained `action_prompt` to run when the user taps Start)."
 )
 _TELL = (
-    "the user left these open and has not asked about them. Do not use tools or look anything up. Write the "
-    "user one short message in plain words: for each item, what is open and the one next step you could take "
-    "if they say so. Do not book, buy, pay, send, post, change or delete anything. No headings."
+    "This is a Proactivity reminder. Do not use tools. Write the user one short message in plain words: "
+    "for each item below, what is open and the one next step you could take if they say so. "
+    "Never send, book, buy, pay, create, or delete anything. No headings."
 )
 
-# Why a message did not go out this time. The Activity list and the page show the sentence.
 HELD = {
     "quiet_hours": "It is quiet hours, so the bot will message you after them.",
-    "limit": "Today's limit of messages is reached, so the rest wait for tomorrow.",
+    "limit": "Today's limit of extra nudges is reached, so the rest wait for tomorrow.",
     "busy": "You were talking to the bot, so it will bring this up at the next check.",
     "not_running": "The bot was not running, so it will bring this up at the next check.",
     "no_chat": "The bot has no chat of its own yet, so this waits on the Proactivity page.",
     "refused": "Hermes did not take the message, so it will be tried again at the next check.",
+    "ambiguous": "Hermes did not confirm delivery yet, so the same message will be reconciled on the next check.",
     "failed": "The bot could not answer that message, so it will be tried again at the next check.",
     "unavailable": "This Hermes cannot post to the bot's chat.",
 }
 
-
-# "Why now" lines that only repeat what the find's own words already say.
-_PLAIN_WHYS = ("seen in a recent chat.", "an open item is due within a day.", "an open item passed its date.",
-               "open for more than ")
+_PLAIN_WHYS = (
+    "seen in a recent chat.",
+    "an open item is due within a day.",
+    "an open item passed its date.",
+    "open for more than ",
+)
 
 
 def is_hand_off(user_message: str) -> bool:
-    """Is this turn one of ours: a find handed to the bot's chat?"""
+    """True for either a 0.6 nudge envelope or a legacy 0.4/0.5 hand-off."""
+    marker = turns.parse_marker(user_message)
+    if marker is not None and marker.kind in ("nudge", "legacy_handoff"):
+        return True
     return (user_message or "").lstrip().startswith(HEAD)
 
 
@@ -93,29 +103,36 @@ def _one_line(text: Any, limit: int) -> str:
     return " ".join(str(text or "").split())[:limit].strip()
 
 
-def hand_off_text(
+def nudge_context(
     offers: Sequence[Mapping[str, Any]],
-    loops: Mapping[str, Mapping[str, Any]],
     *,
     lookup: bool = True,
     deck_cards: bool = False,
+) -> str:
+    """Ephemeral `pre_llm_call` instructions stored in `hand_offs.context` (never in the header line)."""
+    loop_ids = [str(o.get("loop_id") or "") for o in offers]
+    body = (_LOOK + (_LOOK_DECK_EXTRA if deck_cards else "")) if lookup else _TELL
+    if lookup and any(loop_ids):
+        safe = [i if i.replace("_", "").isalnum() else "" for i in loop_ids]
+        body += " Item ids, in order: " + ", ".join(i or "none" for i in safe) + "."
+    return f"[Proactivity Nudge]\n{body}"
+
+
+def nudge_body_text(
+    offers: Sequence[Mapping[str, Any]],
+    loops: Mapping[str, Mapping[str, Any]],
+    *,
+    hand_off_id: str,
+    lookup: bool = True,
     day_words: Callable[[str], str] = str,
 ) -> str:
-    """The turn handed to the bot: instructions in the bracketed first line (the app leaves that
-    line out), then the finds in plain words (the app shows those in the card)."""
-    loop_ids = [str(o.get("loop_id") or "") for o in offers]
-    head = HEAD + ((_LOOK + (_LOOK_DECK_EXTRA if deck_cards else "")) if lookup else _TELL)
-    if lookup and any(loop_ids):
-        # Ids are letters, digits and underscores; a "]" or a line break here would end the first line early.
-        safe = [i if i.replace("_", "").isalnum() else "" for i in loop_ids]
-        head += " Item ids, in order: " + ", ".join(i or "none" for i in safe) + "."
-    head += "]"
-
+    """Short bracket-safe header + plain-text list of items shown in the collapsed cron card."""
+    head = turns.nudge_head(hand_off_id)
     count = len(offers)
     if count == 1:
-        opening = "Looking into something you left open." if lookup else "Something you left open."
+        opening = "Looking into something urgent you left open." if lookup else "Something urgent you left open."
     else:
-        opening = f"Looking into {count} things you left open." if lookup else f"{count} things you left open."
+        opening = f"Looking into {count} urgent things you left open." if lookup else f"{count} urgent things you left open."
     lines: List[str] = [head, "", opening, ""]
     for n, offer in enumerate(offers, start=1):
         loop = loops.get(str(offer.get("loop_id") or "")) or {}
@@ -123,7 +140,7 @@ def hand_off_text(
         summary = _one_line(offer.get("summary"), 400)
         if loop.get("due_at"):
             day = day_words(str(loop["due_at"]))
-            if day not in summary:   # say the date once
+            if day not in summary:
                 title += f" (due {day})"
         lines.append(f"{n}. {title}" if count > 1 else title)
         pad = "   " if count > 1 else ""
@@ -139,8 +156,21 @@ def hand_off_text(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _last_activity(state_db_path: Optional[Path], session_id: str) -> Optional[float]:
-    """When the newest message of one chat was written (epoch seconds), or None when unknown."""
+def hand_off_text(
+    offers: Sequence[Mapping[str, Any]],
+    loops: Mapping[str, Mapping[str, Any]],
+    *,
+    lookup: bool = True,
+    deck_cards: bool = False,
+    day_words: Callable[[str], str] = str,
+    hand_off_id: str = "n_compat",
+) -> str:
+    """Bracket-safe nudge envelope (replaces 0.4/0.5's long prompt-in-header format)."""
+    return nudge_body_text(offers, loops, hand_off_id=hand_off_id, lookup=lookup, day_words=day_words)
+
+
+def _last_human_activity(state_db_path: Optional[Path], session_id: str) -> Optional[float]:
+    """Newest human message timestamp in *session_id* (ignoring automated cron notifications)."""
     if state_db_path is None or not session_id:
         return None
     try:
@@ -150,7 +180,15 @@ def _last_activity(state_db_path: Optional[Path], session_id: str) -> Optional[f
     try:
         with closing(conn):
             conn.execute("PRAGMA query_only = ON")
-            row = conn.execute("SELECT MAX(timestamp) FROM messages WHERE session_id=?", (session_id,)).fetchone()
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "display_kind" in cols:
+                row = conn.execute(
+                    "SELECT MAX(timestamp) FROM messages WHERE session_id=? AND role='user' "
+                    "AND (display_kind IS NULL OR display_kind = '' OR display_kind = 'steer')",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT MAX(timestamp) FROM messages WHERE session_id=?", (session_id,)).fetchone()
     except (sqlite3.Error, OSError):
         return None
     try:
@@ -190,10 +228,13 @@ class Door:
         now: Optional[float] = None,
         even_if_busy: bool = False,
     ) -> Dict[str, Any]:
-        """Hand one turn to the bot's chat. ``{"said": True, "delivery_id": ...}`` once Hermes has
-        taken it (the bot answers in its own time), else ``{"said": False, "why": <a key of HELD>}``.
-        The id is made from *key* (else the text), so handing the same turn over twice under one
-        key is one message, and ``refused`` (Hermes may or may not have taken it) is safe to retry."""
+        """Hand one turn to the bot's chat.
+
+        Returns ``{"said": True, "delivery_id": ..., "status": ...}`` ONLY when Hermes confirms
+        admission (`queued`, `claimed`, `settled`, or blank status on legacy transports).
+        An ``ambiguous`` receipt returns ``{"said": False, "why": "ambiguous", "delivery_id": ...}``
+        so callers retry with the exact same delivery id and immutable payload.
+        """
         api = self._api()
         if self.home is None or api is None:
             return {"said": False, "why": "unavailable"}
@@ -203,8 +244,14 @@ class Door:
             return {"said": False, "why": "not_running"}
         if owner is None:
             return {"said": False, "why": "no_chat"}
+        owner_sid = str(owner.get("session_id") or "")
+        # Never deliver private Proactivity content into a Bot Chat that was /handoff-ed to a group/shared lane.
+        if state_db_path is not None and owner_sid:
+            if not origin.is_private_session(session_id=owner_sid, state_db_path=state_db_path, fresh=True):
+                logger.info("hermes-hq-proactive: refusing delivery to shared/handed-off session %s", owner_sid)
+                return {"said": False, "why": "shared_chat"}
         if not even_if_busy:
-            last = _last_activity(state_db_path, str(owner.get("session_id") or ""))
+            last = _last_human_activity(state_db_path, owner_sid)
             if last is not None and (now or time.time()) - last < QUIET_CHAT_MINUTES * 60.0:
                 return {"said": False, "why": "busy"}
         delivery_id = hashlib.sha256((key or text).encode("utf-8")).hexdigest()
@@ -212,14 +259,16 @@ class Door:
             receipt = api.deliver_to_live_owner(self.home, owner, text, delivery_id=delivery_id)
         except Exception as exc:
             logger.debug("hermes-hq-proactive: the bot's chat did not take the hand-off: %s", exc)
-            return {"said": False, "why": "refused"}
-        if not isinstance(receipt, Mapping) or receipt.get("refused") or not receipt.get("admission_id"):
-            return {"said": False, "why": "refused"}
-        status = str(receipt.get("status") or "")
+            return {"said": False, "why": "refused", "delivery_id": delivery_id}
+        if not isinstance(receipt, Mapping):
+            return {"said": False, "why": "refused", "delivery_id": delivery_id}
+        status = str(receipt.get("status") or "").strip().lower()
+        if status == "ambiguous":
+            return {"said": False, "why": "ambiguous", "delivery_id": delivery_id}
         if status in ("failed", "cancelled"):
-            # Known not to have reached the bot. This id is spent: asking again under it only
-            # returns this same receipt.
-            return {"said": False, "why": "failed"}
+            return {"said": False, "why": "failed", "delivery_id": delivery_id}
+        if receipt.get("refused") or not receipt.get("admission_id"):
+            return {"said": False, "why": "refused", "delivery_id": delivery_id}
         return {"said": True, "delivery_id": delivery_id, "status": status}
 
 
@@ -235,7 +284,13 @@ def _attempt(store, waiting_ids: Sequence[str]) -> Optional[Dict[str, Any]]:
     if not ids or not set(ids) <= set(waiting_ids):
         return None
     try:
-        return {"ids": ids, "text": kept["text"], "n": int(kept.get("n") or 0)}
+        return {
+            "ids": ids,
+            "text": kept["text"],
+            "n": int(kept.get("n") or 0),
+            "hand_off_id": str(kept.get("hand_off_id") or ""),
+            "ambig": int(kept.get("ambig") or 0),
+        }
     except (TypeError, ValueError):
         return None
 
@@ -250,9 +305,7 @@ def say_waiting(
     day_words: Callable[[str], str] = str,
     trigger: str = "idle_task",
 ) -> Dict[str, Any]:
-    """Hand what is waiting to the bot's chat, as one message. Returns ``{"said": n, "waiting": n,
-    "held": <a key of HELD or "">, "titles": [...]}``. A check the person asked for goes out even
-    in quiet hours; their daily limit and "not while you are talking to the bot" always hold."""
+    """Hand urgent waiting finds to the bot's chat as one bracket-safe nudge turn."""
     out: Dict[str, Any] = {"said": 0, "waiting": 0, "held": "", "titles": []}
     if door is None:
         return out
@@ -262,7 +315,6 @@ def say_waiting(
 
     batch: List[Dict[str, Any]] = []
     for offer in waiting:
-        # Brought up twice already: a third time is nagging. It stays on the page and in the brief.
         if offer.get("loop_id") and store.times_said(str(offer["loop_id"])) >= MAX_TIMES_PER_ITEM:
             store.mark_offer_delivered(str(offer["id"]), delivered_to="page")
             continue
@@ -276,17 +328,16 @@ def say_waiting(
     if quiet and not manual:
         out["held"] = "quiet_hours"
         return out
-    if store.count_chat_messages(hours=24, now=now_utc) >= int(settings.get("daily_message_budget", 3)):
+    budget = int(settings.get("daily_message_budget", 1))
+    if budget <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= budget:
         out["held"] = "limit"
         return out
 
-    # A hand-off Hermes may or may not have taken goes again exactly as it was (same finds, same
-    # words, same id), so it can never arrive as two messages.
     kept = _attempt(store, [str(o["id"]) for o in batch])
     if kept is not None:
         by_id = {str(o["id"]): o for o in batch}
         batch = [by_id[i] for i in kept["ids"]]
-        text, tries = kept["text"], kept["n"]
+        text, tries, hid, ambig = kept["text"], kept["n"], kept["hand_off_id"], kept["ambig"]
     else:
         batch = batch[:MAX_PER_MESSAGE]
         loops: Dict[str, Mapping[str, Any]] = {}
@@ -295,17 +346,19 @@ def say_waiting(
                 loop = store.get_loop(str(offer["loop_id"]))
                 if loop is not None:
                     loops[str(offer["loop_id"])] = loop
-        text = hand_off_text(
-            batch,
-            loops,
-            lookup=bool(settings.get("chat_lookup", True)),
-            deck_cards=bool(store.deck_cards_enabled()) if hasattr(store, "deck_cards_enabled") else False,
-            day_words=day_words,
-        )
+        lookup = bool(settings.get("chat_lookup", True))
+        deck_cards = bool(store.deck_cards_enabled()) if hasattr(store, "deck_cards_enabled") else False
+        ctx_text = nudge_context(batch, lookup=lookup, deck_cards=deck_cards)
+        saved_ho = store.save_hand_off(kind="nudge", context=ctx_text, now=now_utc)
+        hid = str(saved_ho["id"])
+        text = nudge_body_text(batch, loops, hand_off_id=hid, lookup=lookup, day_words=day_words)
         tries = 0
+        ambig = 0
+
     ids = [str(o["id"]) for o in batch]
-    # The id comes from the finds as well as the words: the same item brought up a second time,
-    # days later and in the same words, is a new message and not a replay of the first.
+    # Write-ahead record of the exact payload/ids BEFORE calling deliver_to_live_owner so a crash
+    # after gateway admission still replays under the identical delivery_id (no duplicate sends).
+    store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries, "hand_off_id": hid, "ambig": ambig}))
     res = door.say(
         text,
         key=json.dumps([ids, tries, text]),
@@ -314,10 +367,22 @@ def say_waiting(
     )
     if not res.get("said"):
         why = str(res.get("why") or "refused")
-        if why == "refused":
-            store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries}))
+        if why == "ambiguous":
+            next_ambig = ambig + 1
+            if next_ambig > MAX_AMBIGUOUS_RETRIES:
+                # Avoid permanent queue head-of-line blocking on a durable terminal ambiguous receipt.
+                for oid in ids:
+                    store.mark_offer_delivered(oid, delivered_to="page")
+                store.set_meta(META_ATTEMPT, "")
+            else:
+                store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries, "hand_off_id": hid, "ambig": next_ambig}))
+        elif why == "refused":
+            store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries, "hand_off_id": hid, "ambig": ambig}))
         elif why == "failed":
-            store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries + 1}))
+            store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries + 1, "hand_off_id": hid, "ambig": 0}))
+        elif why in ("busy", "not_running", "no_chat", "unavailable", "shared_chat"):
+            # Nothing was sent to the gateway, so clear the write-ahead entry cleanly.
+            store.set_meta(META_ATTEMPT, "")
         out["held"] = why
         return out
     store.set_meta(META_ATTEMPT, "")
@@ -327,9 +392,9 @@ def say_waiting(
     store.log_audit(
         event_type="said_in_chat",
         trigger=trigger,
-        summary="Asked the bot to message you about: " + "; ".join(titles) + ".",
+        summary="Sent an urgent nudge about: " + "; ".join(titles) + ".",
         outcome="said",
-        details={"offer_ids": [str(o["id"]) for o in batch], "delivery_id": res["delivery_id"]},
+        details={"offer_ids": [str(o["id"]) for o in batch], "delivery_id": res["delivery_id"], "hand_off_id": hid},
     )
     out.update(said=len(batch), waiting=eligible - len(batch), titles=titles)
     return out

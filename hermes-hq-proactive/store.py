@@ -14,7 +14,7 @@ import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 try:
     from . import clock, policy
@@ -35,6 +35,32 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     policy = _load("hermes_hq_proactive_policy", "policy.py")
     clock = _load("hermes_hq_proactive_clock", "clock.py")
 
+
+def _taste_module():
+    """Lazily load `taste.py` whether imported as a package or via spec_from_file_location."""
+    try:
+        from . import taste as mod
+        return mod
+    except ImportError:
+        import importlib.util
+        import sys
+
+        mod_name = "hermes_hq_proactive_taste"
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        path = Path(__file__).with_name("taste.py")
+        if not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
 PLUGIN_ID = "hermes-hq-proactive"
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -44,19 +70,22 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "loop_radar_enabled": True,
     "idle_sweep_enabled": True,
     "daily_brief_enabled": True,
+    "morning_checkin": True,
+    "checkin_time": "08:00",
+    "checkin_days": "daily",
+    "midday_checkin": False,
+    "midday_time": "13:00",
     "scout_tools_enabled": True,
-    "pattern_detection_enabled": True,
+    "cli_read_enabled": False,
+    "cli_read_programs": ["gh", "gws", "spark"],
+    "watch_bots": [],
+    "pattern_detection_enabled": False,
     "allow_llm_in_sweep": True,
     "scan_recent_chats": True,
     "scan_lookback_hours": 72,
-    # 0.4.0: where a find goes. "chat": the bot looks into it and messages the person in its own
-    # chat. "ideas": Tasks > Ideas (hermes-hq-push), where Add & Start acts on it. "page": it
-    # stays on the Proactivity page. A place that is not there falls back down that list.
     "finds_go_to": "chat",
-    # In a chat message, may the bot look things up first (reading only)? Off: it only says what is open.
     "chat_lookup": True,
-    "daily_message_budget": 3,
-    # 0.3.0's switch, kept so a saved "off" still means "keep finds on the page" (see get_settings).
+    "daily_message_budget": 1,
     "ideas_inbox": True,
     "daily_offer_budget": 6,
     "daily_interrupt_budget": 2,
@@ -70,7 +99,19 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "disabled_categories": [],
 }
 
-_CONFIG_MIRROR_KEYS = frozenset(k for k in DEFAULT_SETTINGS if k != "disabled_categories")
+_CONFIG_MIRROR_KEYS = frozenset(
+    k for k in DEFAULT_SETTINGS
+    if k not in (
+        "disabled_categories",
+        "watch_bots",
+        "cli_read_programs",
+        "chat_lookup",
+        "ideas_inbox",
+        "loop_radar_enabled",
+        "daily_offer_budget",
+        "daily_interrupt_budget",
+    )
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -186,6 +227,7 @@ CREATE TABLE IF NOT EXISTS calibration (
 CREATE TABLE IF NOT EXISTS scan_marks (
     session_id TEXT PRIMARY KEY,
     last_ts REAL NOT NULL,
+    last_id INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 
@@ -198,11 +240,63 @@ CREATE TABLE IF NOT EXISTS deck_tasks (
     title TEXT NOT NULL,
     pitch TEXT NOT NULL,
     action_prompt TEXT NOT NULL DEFAULT '',
+    topic_key TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    checkin_id TEXT,
+    expires_at TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT NOT NULL,
     answered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_deck_tasks_status ON deck_tasks(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS checkins (
+    id TEXT PRIMARY KEY,
+    slot TEXT NOT NULL,
+    local_date TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'cron',
+    session_id TEXT NOT NULL DEFAULT '',
+    turn_id TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    outcome TEXT NOT NULL DEFAULT '',
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    blocked_calls INTEGER NOT NULL DEFAULT 0,
+    card_ids_json TEXT NOT NULL DEFAULT '[]',
+    packet_chars INTEGER NOT NULL DEFAULT 0,
+    packet_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_checkins_turn ON checkins(turn_id);
+CREATE INDEX IF NOT EXISTS idx_checkins_date ON checkins(local_date, slot);
+
+CREATE TABLE IF NOT EXISTS taste (
+    topic_key TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    shown INTEGER NOT NULL DEFAULT 0,
+    started INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    ignored INTEGER NOT NULL DEFAULT 0,
+    consecutive_hides INTEGER NOT NULL DEFAULT 0,
+    last_shown_at TEXT,
+    last_started_at TEXT,
+    last_hidden_at TEXT,
+    suppressed_until TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hand_offs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    context TEXT NOT NULL,
+    delivery_id TEXT NOT NULL DEFAULT '',
+    turn_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    used_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_hand_offs_turn ON hand_offs(turn_id);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
@@ -224,12 +318,19 @@ CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at DESC);
 _ADDED_COLUMNS = (
     ("offers", "idea_id", "TEXT"),
     ("offers", "delivered_to", "TEXT NOT NULL DEFAULT ''"),
-    # 0.4.0: when a find was handed to the bot's chat, and the hand-off it rode in.
     ("offers", "said_at", "TEXT"),
     ("offers", "chat_delivery_id", "TEXT"),
     ("loops", "resolved_by", "TEXT NOT NULL DEFAULT ''"),
-    # 1 when the value was also written to config.yaml. Rows from 0.2.0 were, so they default to 1.
+    ("loops", "tasks_match_id", "TEXT"),
     ("settings", "mirrored", "INTEGER NOT NULL DEFAULT 1"),
+    ("scan_marks", "last_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("deck_tasks", "topic_key", "TEXT NOT NULL DEFAULT ''"),
+    ("deck_tasks", "source", "TEXT NOT NULL DEFAULT ''"),
+    ("deck_tasks", "checkin_id", "TEXT"),
+    ("deck_tasks", "expires_at", "TEXT"),
+    ("hand_offs", "tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("hand_offs", "blocked_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("hand_offs", "deck_calls", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _DB_LOCKS: Dict[str, threading.RLock] = {}
@@ -301,7 +402,10 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             "loop_radar_enabled",
             "idle_sweep_enabled",
             "daily_brief_enabled",
+            "morning_checkin",
+            "midday_checkin",
             "scout_tools_enabled",
+            "cli_read_enabled",
             "pattern_detection_enabled",
             "allow_llm_in_sweep",
             "scan_recent_chats",
@@ -309,13 +413,31 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             "chat_lookup",
         ):
             clean[key] = bool(val)
+        elif key == "checkin_days":
+            days = str(val or "daily").strip().lower()
+            if days not in policy.CHECKIN_DAYS:
+                raise ValueError(f"checkin_days must be one of {', '.join(policy.CHECKIN_DAYS)}")
+            clean[key] = days
+        elif key in ("checkin_time", "midday_time"):
+            hh, mm = policy.parse_hhmm(str(val), (-1, -1))
+            if hh < 0:
+                raise ValueError(f"{key} must be HH:MM (24-hour)")
+            clean[key] = f"{hh:02d}:{mm:02d}"
+        elif key == "watch_bots":
+            if not isinstance(val, list):
+                raise ValueError("watch_bots must be a list")
+            clean[key] = [str(b).strip()[:60] for b in val if str(b).strip()][:12]
+        elif key == "cli_read_programs":
+            if not isinstance(val, list):
+                raise ValueError("cli_read_programs must be a list")
+            clean[key] = sorted({str(p).strip().lower() for p in val if str(p).strip().lower() in ("gh", "gws", "spark")})
         elif key == "finds_go_to":
             place = str(val or "").strip().lower()
             if place not in policy.FIND_PLACES:
                 raise ValueError(f"finds_go_to must be one of {', '.join(policy.FIND_PLACES)}")
             clean[key] = place
         elif key == "daily_message_budget":
-            clean[key] = max(1, min(10, int(val)))
+            clean[key] = max(0, min(10, int(val)))
         elif key == "scan_lookback_hours":
             clean[key] = max(1, min(336, int(val)))
         elif key == "autonomy_mode":
@@ -354,7 +476,16 @@ _SETTING_WORDS = {
     "in_turn_enabled": "going one step further in chats",
     "loop_radar_enabled": "keeping track of what is left open",
     "idle_sweep_enabled": "the hourly check",
-    "daily_brief_enabled": "the morning brief",
+    "daily_brief_enabled": "the morning check-in",
+    "morning_checkin": "the morning check-in",
+    "checkin_time": "morning check-in time",
+    "checkin_days": "morning check-in days",
+    "midday_checkin": "the midday check-in",
+    "midday_time": "midday check-in time",
+    "scout_tools_enabled": "reading connected apps during check-ins",
+    "cli_read_enabled": "read-only CLI lookups",
+    "cli_read_programs": "allowed read-only CLI tools",
+    "watch_bots": "watched teammate bots",
     "pattern_detection_enabled": "noticing repeated requests",
     "allow_llm_in_sweep": "letting the check use a model",
     "scan_recent_chats": "reading your recent chats",
@@ -464,11 +595,67 @@ class ProactiveStore:
         if fresh or key not in _SCHEMA_READY:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA_SQL)
-            for table, column, definition in _ADDED_COLUMNS:
-                have = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-                if column not in have:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-            conn.commit()
+            # Acquire SQLite RESERVED write lock BEFORE inspecting columns or migration flag
+            # so concurrent processes never race on ALTER TABLE or double-count taste backfill.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for table, column, definition in _ADDED_COLUMNS:
+                    have = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                    if column not in have:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                # One-time 0.6 migration: backfill taste from deck_tasks and retire zombie offers/cards.
+                mig = conn.execute("SELECT value FROM meta WHERE key='migrated_0_6'").fetchone()
+                if mig is None:
+                    now_iso = policy.iso_utc()
+                    conn.execute(
+                        "UPDATE offers SET status='expired', answered_at=? "
+                        "WHERE status='pending' AND delivered_to IN ('', 'deck')",
+                        (now_iso,),
+                    )
+                    cutoff_72 = policy.iso_utc(policy.utc_now() - timedelta(hours=72))
+                    conn.execute(
+                        "UPDATE deck_tasks SET status='expired', answered_at=? "
+                        "WHERE status='pending' AND created_at < ?",
+                        (now_iso, cutoff_72),
+                    )
+                    taste_mod = _taste_module()
+                    prior_cards = conn.execute(
+                        "SELECT title, category, status, answered_at, created_at FROM deck_tasks "
+                        "WHERE status IN ('started', 'hidden') AND TRIM(title) <> ''"
+                    ).fetchall()
+                    for card in prior_cards:
+                        if taste_mod is not None:
+                            tkey = taste_mod.topic_key(str(card["title"] or ""), category=str(card["category"] or ""))
+                        else:
+                            toks = sorted(policy.significant_tokens(str(card["title"] or "")))
+                            tkey = "|".join(toks[:4]) if toks else f"cat:{card['category'] or 'general'}:legacy"
+                        st_val = str(card["status"])
+                        ts_val = str(card["answered_at"] or card["created_at"] or now_iso)
+                        if st_val == "started":
+                            conn.execute(
+                                "INSERT INTO taste(topic_key, label, category, shown, started, hidden, ignored, "
+                                "consecutive_hides, last_started_at, updated_at) VALUES (?, ?, ?, 1, 1, 0, 0, 0, ?, ?) "
+                                "ON CONFLICT(topic_key) DO UPDATE SET started=taste.started+1, consecutive_hides=0, "
+                                "last_started_at=excluded.last_started_at, suppressed_until=NULL, updated_at=excluded.updated_at",
+                                (tkey[:120], str(card["title"])[:100], str(card["category"] or "")[:40], ts_val, now_iso),
+                            )
+                        else:
+                            sup_until = policy.iso_utc(policy.utc_now() + timedelta(days=7))
+                            conn.execute(
+                                "INSERT INTO taste(topic_key, label, category, shown, started, hidden, ignored, "
+                                "consecutive_hides, last_hidden_at, suppressed_until, updated_at) VALUES (?, ?, ?, 1, 0, 1, 0, 1, ?, ?, ?) "
+                                "ON CONFLICT(topic_key) DO UPDATE SET hidden=taste.hidden+1, consecutive_hides=taste.consecutive_hides+1, "
+                                "last_hidden_at=excluded.last_hidden_at, suppressed_until=excluded.suppressed_until, updated_at=excluded.updated_at",
+                                (tkey[:120], str(card["title"])[:100], str(card["category"] or "")[:40], ts_val, sup_until, now_iso),
+                            )
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('migrated_0_6', '1') "
+                        "ON CONFLICT(key) DO UPDATE SET value='1'"
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             _SCHEMA_READY.add(key)
         return conn
 
@@ -511,6 +698,16 @@ class ProactiveStore:
         # That still holds until they pick a place themselves.
         if "finds_go_to" not in chosen and merged.get("ideas_inbox") is False:
             merged["finds_go_to"] = "page"
+        # Keep 0.6 morning_checkin/checkin_time aliases aligned with 0.5 daily_brief_enabled/brief_hour.
+        if "morning_checkin" in chosen and "daily_brief_enabled" not in chosen:
+            merged["daily_brief_enabled"] = bool(merged["morning_checkin"])
+        elif "daily_brief_enabled" in chosen and "morning_checkin" not in chosen:
+            merged["morning_checkin"] = bool(merged["daily_brief_enabled"])
+        if "checkin_time" in chosen and "brief_hour" not in chosen:
+            hh, _ = policy.parse_hhmm(str(merged["checkin_time"]), (8, 0))
+            merged["brief_hour"] = hh
+        elif "brief_hour" in chosen and "checkin_time" not in chosen:
+            merged["checkin_time"] = f"{max(0, min(23, int(merged['brief_hour']))):02d}:00"
         return merged
 
     def is_enabled(self) -> bool:
@@ -520,13 +717,29 @@ class ProactiveStore:
         clean = _sanitize_settings_patch(patch)
         if not clean:
             return self.get_settings()
+        # Keep paired aliases mirrored cleanly when one side is patched.
+        if "morning_checkin" in clean and "daily_brief_enabled" not in clean:
+            clean["daily_brief_enabled"] = clean["morning_checkin"]
+        elif "daily_brief_enabled" in clean and "morning_checkin" not in clean:
+            clean["morning_checkin"] = clean["daily_brief_enabled"]
+        if "checkin_time" in clean and "brief_hour" not in clean:
+            hh, _ = policy.parse_hhmm(str(clean["checkin_time"]), (8, 0))
+            clean["brief_hour"] = hh
+        elif "brief_hour" in clean and "checkin_time" not in clean:
+            clean["checkin_time"] = f"{max(0, min(23, int(clean['brief_hour']))):02d}:00"
+        # Diff against current persisted settings so saving one field doesn't rewrite/log all 25.
+        current = self.get_settings()
+        has_db = self.db_path.exists()
+        changed = {k: v for k, v in clean.items() if (not has_db) or current.get(k) != v}
+        if not changed:
+            return current
         now = policy.iso_utc()
         mirrored = {
-            key: bool(self._sync_hermes_config and _write_hermes_plugin_setting(key, val)) for key, val in clean.items()
+            key: bool(self._sync_hermes_config and _write_hermes_plugin_setting(key, val)) for key, val in changed.items()
         }
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
-                for key, val in clean.items():
+                for key, val in changed.items():
                     conn.execute(
                         "INSERT INTO settings(key, value_json, updated_at, mirrored) VALUES (?, ?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
@@ -537,9 +750,9 @@ class ProactiveStore:
         self.log_audit(
             event_type="settings_updated",
             trigger=actor,
-            summary="Changed: " + "; ".join(_setting_words(k, clean[k]) for k in sorted(clean)) + ".",
+            summary="Changed: " + "; ".join(_setting_words(k, changed[k]) for k in sorted(changed)) + ".",
             outcome="saved",
-            details=clean,
+            details=changed,
         )
         return self.get_settings()
 
@@ -748,6 +961,18 @@ class ProactiveStore:
                 row = conn.execute("SELECT * FROM loops WHERE id=?", (loop_id,)).fetchone()
                 return dict(row) if row else None
 
+    def set_loop_task_match(self, loop_id: str, task_id: str) -> None:
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                conn.execute(
+                    "UPDATE loops SET tasks_match_id=? WHERE id=?",
+                    ((task_id or "").strip()[:120] or None, loop_id),
+                )
+                conn.commit()
+
     def wake_due_snoozed_loops(self, *, now: Optional[datetime] = None) -> int:
         now_iso = policy.iso_utc(now)
         with _lock_for(self.db_path):
@@ -813,8 +1038,13 @@ class ProactiveStore:
                 with closing(conn):
                     if category:
                         conn.execute("DELETE FROM calibration WHERE category=?", (category,))
+                        conn.execute(
+                            "UPDATE taste SET suppressed_until=NULL, consecutive_hides=0 WHERE category=?",
+                            (category,),
+                        )
                     else:
                         conn.execute("DELETE FROM calibration")
+                        conn.execute("UPDATE taste SET suppressed_until=NULL, consecutive_hides=0")
                     conn.commit()
         self.log_audit(
             event_type="calibration_reset",
@@ -1407,6 +1637,58 @@ class ProactiveStore:
                 ).fetchall()
                 return {str(r["loop_id"]) for r in rows}
 
+    def list_offers_for_checkin(self, *, limit: int = 10) -> List[Dict[str, Any]]:
+        """Non-urgent sweep findings queued to ride along in the next Chief-of-Staff check-in."""
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return []
+            with closing(conn):
+                rows = conn.execute(
+                    "SELECT * FROM offers WHERE status='pending' AND delivered_to='checkin' AND said_at IS NULL "
+                    "ORDER BY tier DESC, created_at DESC LIMIT ?",
+                    (max(1, min(50, int(limit))),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+    def mark_checkin_offers_consumed(self, offer_ids: Sequence[str], *, now: Optional[datetime] = None) -> int:
+        """Mark queued check-in findings as surfaced so they do not repeat across later check-ins."""
+        ids = [str(i) for i in offer_ids if str(i).strip()]
+        if not ids:
+            return 0
+        now_iso = policy.iso_utc(now)
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return 0
+            with closing(conn):
+                placeholders = ", ".join("?" for _ in ids)
+                cur = conn.execute(
+                    f"UPDATE offers SET status='surfaced', said_at=?, answered_at=? "
+                    f"WHERE id IN ({placeholders}) AND status='pending' AND delivered_to='checkin'",
+                    [now_iso, now_iso, *ids],
+                )
+                conn.commit()
+                return cur.rowcount
+
+    def expire_zombie_offers(self, *, now: Optional[datetime] = None, max_age_hours: float = 24.0) -> int:
+        """Close pending legacy offers with empty or 'deck' delivery that would otherwise sit as zombies."""
+        now_dt = now or policy.utc_now()
+        now_iso = policy.iso_utc(now_dt)
+        cutoff = policy.iso_utc(now_dt - timedelta(hours=max(1.0, float(max_age_hours))))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return 0
+            with closing(conn):
+                cur = conn.execute(
+                    "UPDATE offers SET status='expired', answered_at=? "
+                    "WHERE status='pending' AND (delivered_to='deck' OR (delivered_to='' AND created_at <= ?))",
+                    (now_iso, cutoff),
+                )
+                conn.commit()
+                return cur.rowcount
+
     # ── Chat bookmarks ─────────────────────────────────────────────────────────
 
     def get_scan_marks(self) -> Dict[str, float]:
@@ -1416,22 +1698,47 @@ class ProactiveStore:
             if conn is None:
                 return {}
             with closing(conn):
-                return {str(r["session_id"]): float(r["last_ts"]) for r in conn.execute("SELECT * FROM scan_marks")}
+                return {str(r["session_id"]): float(r["last_ts"]) for r in conn.execute("SELECT session_id, last_ts FROM scan_marks")}
 
-    def save_scan_marks(self, marks: Mapping[str, float], *, now: Optional[datetime] = None) -> None:
+    def get_scan_id_marks(self) -> Dict[str, int]:
+        """Chat id -> the integer messages.id read up to (0 if only timestamp is known)."""
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return {}
+            with closing(conn):
+                return {
+                    str(r["session_id"]): int(r["last_id"] or 0)
+                    for r in conn.execute("SELECT session_id, last_id FROM scan_marks")
+                    if int(r["last_id"] or 0) > 0
+                }
+
+    def save_scan_marks(
+        self,
+        marks: Mapping[str, float],
+        *,
+        id_marks: Optional[Mapping[str, int]] = None,
+        now: Optional[datetime] = None,
+    ) -> None:
         """Move bookmarks forward (never back), and forget chats untouched for 30 days."""
-        if not marks:
+        if not marks and not id_marks:
             return
         now_dt = now or policy.utc_now()
         now_iso = policy.iso_utc(now_dt)
+        ids = dict(id_marks or {})
+        all_sids = set(marks.keys()) | set(ids.keys())
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
-                for sid, ts in marks.items():
+                for sid in all_sids:
+                    ts_val = float(marks.get(sid, 0.0))
+                    id_val = int(ids.get(sid, 0))
                     conn.execute(
-                        "INSERT INTO scan_marks(session_id, last_ts, updated_at) VALUES (?, ?, ?) "
-                        "ON CONFLICT(session_id) DO UPDATE SET last_ts=MAX(last_ts, excluded.last_ts), "
+                        "INSERT INTO scan_marks(session_id, last_ts, last_id, updated_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(session_id) DO UPDATE SET "
+                        "last_ts=MAX(last_ts, excluded.last_ts), "
+                        "last_id=MAX(last_id, excluded.last_id), "
                         "updated_at=excluded.updated_at",
-                        (str(sid), float(ts), now_iso),
+                        (str(sid), ts_val, id_val, now_iso),
                     )
                 conn.execute(
                     "DELETE FROM scan_marks WHERE updated_at < ?", (policy.iso_utc(now_dt - timedelta(days=30)),)
@@ -1663,7 +1970,7 @@ class ProactiveStore:
                 )
                 # Keep the audit table compact (latest 300 entries).
                 conn.execute(
-                    "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY at DESC LIMIT 300)"
+                    "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY at DESC, rowid DESC LIMIT 300)"
                 )
                 conn.commit()
 
@@ -1674,7 +1981,7 @@ class ProactiveStore:
                 return []
             with closing(conn):
                 rows = conn.execute(
-                    "SELECT * FROM audit_log ORDER BY at DESC LIMIT ?",
+                    "SELECT * FROM audit_log ORDER BY at DESC, rowid DESC LIMIT ?",
                     (max(1, min(200, int(limit))),),
                 ).fetchall()
                 out = []
@@ -1754,12 +2061,532 @@ class ProactiveStore:
             "last_auto_check_at": self.get_meta("last_auto_check_at"),
             "inbox": dict(inbox) if inbox is not None else None,
             "brief_job": self.get_meta("brief_job_state") or "",
+            "midday_job": self.get_meta("midday_job_state") or "",
             "deckCards": True,
             "deckCardsShown": self.deck_cards_enabled(),
             "settings": settings,
         }
 
-    # ── Task Deck Cards (0.5.0) ────────────────────────────────────────────────
+    def get_turn_snapshot(self, *, hours: int = 48, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Single-connection lightweight read for `pre_llm_call` on ordinary user turns."""
+        settings = self.get_settings()
+        if not settings.get("enabled"):
+            return {"settings": settings, "open_loops": [], "pending_offers": [], "said_offers": [], "calibration": []}
+        cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(hours=hours))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return {"settings": settings, "open_loops": [], "pending_offers": [], "said_offers": [], "calibration": []}
+            with closing(conn):
+                open_loops = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM loops WHERE status='open' ORDER BY priority ASC, COALESCE(due_at, '9999') ASC, updated_at DESC LIMIT 30"
+                    ).fetchall()
+                ]
+                pending_offers = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM offers WHERE status='pending' ORDER BY tier DESC, created_at DESC LIMIT 12"
+                    ).fetchall()
+                ]
+                said_offers = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM offers WHERE status='pending' AND said_at IS NOT NULL AND said_at >= ? ORDER BY said_at DESC LIMIT 6",
+                        (cutoff,),
+                    ).fetchall()
+                ]
+        return {
+            "settings": settings,
+            "open_loops": open_loops,
+            "pending_offers": pending_offers,
+            "said_offers": said_offers,
+            "calibration": [],
+        }
+
+    # ── Check-ins & Hand-offs (0.6.0) ──────────────────────────────────────────
+
+    def open_checkin(
+        self,
+        *,
+        slot: str,
+        local_date: str,
+        trigger: str = "cron",
+        session_id: str = "",
+        turn_id: str = "",
+        packet_chars: int = 0,
+        packet_summary: Optional[Mapping[str, Any]] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        ck_id = f"ck_{uuid.uuid4().hex[:12]}"
+        now_iso = policy.iso_utc(now)
+        with _lock_for(self.db_path):
+            with closing(self._connect(create=True)) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO checkins(
+                        id, slot, local_date, trigger, session_id, turn_id, started_at,
+                        finished_at, outcome, tool_calls, blocked_calls, card_ids_json,
+                        packet_chars, packet_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'running', 0, 0, '[]', ?, ?)
+                    """,
+                    (
+                        ck_id,
+                        (slot or "morning")[:24],
+                        (local_date or "")[:16],
+                        (trigger or "cron")[:32],
+                        (session_id or "")[:120],
+                        (turn_id or "")[:120],
+                        now_iso,
+                        max(0, int(packet_chars)),
+                        json.dumps(dict(packet_summary or {}))[:4000],
+                    ),
+                )
+                conn.commit()
+                return self._decode_checkin(dict(conn.execute("SELECT * FROM checkins WHERE id=?", (ck_id,)).fetchone()))
+
+    def increment_checkin_calls(self, checkin_id: str, *, allowed: bool) -> None:
+        if not checkin_id:
+            return
+        col = "tool_calls" if allowed else "blocked_calls"
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                conn.execute(f"UPDATE checkins SET {col} = {col} + 1 WHERE id=?", (checkin_id,))
+                conn.commit()
+
+    def attach_checkin_cards(self, checkin_id: str, card_ids: Sequence[str]) -> None:
+        if not checkin_id or not card_ids:
+            return
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                row = conn.execute("SELECT card_ids_json FROM checkins WHERE id=?", (checkin_id,)).fetchone()
+                if row is None:
+                    return
+                try:
+                    existing = json.loads(row["card_ids_json"] or "[]")
+                except ValueError:
+                    existing = []
+                merged = list(existing)
+                for cid in card_ids:
+                    if cid not in merged:
+                        merged.append(cid)
+                conn.execute("UPDATE checkins SET card_ids_json=? WHERE id=?", (json.dumps(merged), checkin_id))
+                conn.commit()
+
+    def finish_checkin(
+        self,
+        checkin_id: str,
+        *,
+        outcome: str,
+        tool_calls: Optional[int] = None,
+        blocked_calls: Optional[int] = None,
+        card_ids: Optional[Sequence[str]] = None,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not checkin_id:
+            return None
+        now_iso = policy.iso_utc(now)
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                row = conn.execute("SELECT * FROM checkins WHERE id=?", (checkin_id,)).fetchone()
+                if row is None:
+                    return None
+                tc = int(row["tool_calls"] or 0) if tool_calls is None else max(int(row["tool_calls"] or 0), int(tool_calls))
+                bc = int(row["blocked_calls"] or 0) if blocked_calls is None else max(int(row["blocked_calls"] or 0), int(blocked_calls))
+                cjson = row["card_ids_json"]
+                if card_ids is not None:
+                    cjson = json.dumps(list(card_ids))
+                conn.execute(
+                    "UPDATE checkins SET finished_at=?, outcome=?, tool_calls=?, blocked_calls=?, card_ids_json=? WHERE id=?",
+                    (now_iso, (outcome or "said")[:32], tc, bc, cjson, checkin_id),
+                )
+                conn.commit()
+                return self._decode_checkin(dict(conn.execute("SELECT * FROM checkins WHERE id=?", (checkin_id,)).fetchone()))
+
+    def get_last_finished_checkin(self) -> Optional[Dict[str, Any]]:
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                row = conn.execute(
+                    "SELECT * FROM checkins WHERE finished_at IS NOT NULL ORDER BY finished_at DESC, rowid DESC LIMIT 1"
+                ).fetchone()
+                return self._decode_checkin(dict(row)) if row else None
+
+    def list_checkins(self, *, limit: int = 20) -> List[Dict[str, Any]]:
+        stale_cutoff = policy.iso_utc(policy.utc_now() - timedelta(minutes=30))
+        now_iso = policy.iso_utc()
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return []
+            with closing(conn):
+                # Auto-reap abandoned 'running' checkins whose post_llm_call never fired.
+                conn.execute(
+                    "UPDATE checkins SET finished_at=?, outcome='timed_out' "
+                    "WHERE finished_at IS NULL AND outcome='running' AND started_at < ?",
+                    (now_iso, stale_cutoff),
+                )
+                conn.commit()
+                rows = conn.execute(
+                    "SELECT * FROM checkins ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                    (max(1, min(100, int(limit))),),
+                ).fetchall()
+                return [self._decode_checkin(dict(r)) for r in rows]
+
+    @staticmethod
+    def _decode_checkin(row: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            row["card_ids"] = json.loads(row.pop("card_ids_json", "[]") or "[]")
+        except ValueError:
+            row["card_ids"] = []
+        try:
+            row["packet"] = json.loads(row.pop("packet_json", "{}") or "{}")
+        except ValueError:
+            row["packet"] = {}
+        return row
+
+    def save_hand_off(
+        self,
+        *,
+        kind: str,
+        context: str,
+        delivery_id: str = "",
+        hand_off_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        hid = (hand_off_id or f"n_{uuid.uuid4().hex[:10]}")[:36]
+        now_iso = policy.iso_utc(now)
+        with _lock_for(self.db_path):
+            with closing(self._connect(create=True)) as conn:
+                conn.execute(
+                    "INSERT INTO hand_offs(id, kind, context, delivery_id, turn_id, session_id, created_at, used_at, finished_at) "
+                    "VALUES (?, ?, ?, ?, '', '', ?, NULL, NULL) "
+                    "ON CONFLICT(id) DO UPDATE SET context=excluded.context, delivery_id=excluded.delivery_id",
+                    (hid, (kind or "nudge")[:24], str(context or "")[:9000], (delivery_id or "")[:80], now_iso),
+                )
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM hand_offs WHERE id=?", (hid,)).fetchone())
+
+    def get_hand_off(self, hand_off_id: str) -> Optional[Dict[str, Any]]:
+        if not hand_off_id:
+            return None
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                row = conn.execute("SELECT * FROM hand_offs WHERE id=?", (hand_off_id,)).fetchone()
+                return dict(row) if row else None
+
+    def bind_hand_off_turn(self, hand_off_id: str, *, turn_id: str, session_id: str = "", now: Optional[datetime] = None) -> None:
+        if not hand_off_id:
+            return
+        now_iso = policy.iso_utc(now)
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                conn.execute(
+                    "UPDATE hand_offs SET turn_id=?, session_id=?, used_at=? WHERE id=?",
+                    ((turn_id or "")[:120], (session_id or "")[:120], now_iso, hand_off_id),
+                )
+                conn.commit()
+
+    def update_checkin_packet(
+        self,
+        checkin_id: str,
+        *,
+        packet_chars: int = 0,
+        packet_summary: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        if not checkin_id:
+            return
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                conn.execute(
+                    "UPDATE checkins SET packet_chars=?, packet_json=? WHERE id=?",
+                    (max(0, int(packet_chars)), json.dumps(dict(packet_summary or {}))[:4000], checkin_id),
+                )
+                conn.commit()
+
+    def increment_hand_off_calls(self, hand_off_id: str, *, allowed: bool, is_deck: bool = False) -> None:
+        if not hand_off_id:
+            return
+        col = "tool_calls" if allowed else "blocked_calls"
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                if allowed and is_deck:
+                    conn.execute(
+                        f"UPDATE hand_offs SET {col} = {col} + 1, deck_calls = deck_calls + 1 WHERE id=?",
+                        (hand_off_id,),
+                    )
+                else:
+                    conn.execute(f"UPDATE hand_offs SET {col} = {col} + 1 WHERE id=?", (hand_off_id,))
+                conn.commit()
+
+    def finish_hand_off(self, hand_off_id: str, *, now: Optional[datetime] = None) -> None:
+        if not hand_off_id:
+            return
+        now_iso = policy.iso_utc(now)
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                conn.execute("UPDATE hand_offs SET finished_at=? WHERE id=?", (now_iso, hand_off_id))
+                conn.commit()
+
+    def find_active_fence_by_turn(self, turn_id: str) -> Optional[Dict[str, Any]]:
+        """Persisted lookup for an in-flight fenced turn (survives process splits/restarts)."""
+        tid = (turn_id or "").strip()
+        if not tid:
+            return None
+        cutoff = policy.iso_utc(policy.utc_now() - timedelta(minutes=120))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                ck = conn.execute(
+                    "SELECT id, session_id, tool_calls, blocked_calls, card_ids_json FROM checkins "
+                    "WHERE turn_id=? AND finished_at IS NULL AND started_at >= ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    (tid, cutoff),
+                ).fetchone()
+                if ck is not None:
+                    try:
+                        cids = json.loads(ck["card_ids_json"] or "[]")
+                    except ValueError:
+                        cids = []
+                    return {
+                        "kind": "checkin",
+                        "ref": str(ck["id"]),
+                        "turn_id": tid,
+                        "session_id": str(ck["session_id"] or ""),
+                        "tool_calls": int(ck["tool_calls"] or 0),
+                        "blocked_calls": int(ck["blocked_calls"] or 0),
+                        "deck_calls": 1 if cids else 0,
+                    }
+                ho = conn.execute(
+                    "SELECT id, session_id, tool_calls, blocked_calls, deck_calls FROM hand_offs "
+                    "WHERE turn_id=? AND finished_at IS NULL AND COALESCE(used_at, created_at) >= ? "
+                    "ORDER BY COALESCE(used_at, created_at) DESC, rowid DESC LIMIT 1",
+                    (tid, cutoff),
+                ).fetchone()
+                if ho is not None:
+                    return {
+                        "kind": "nudge",
+                        "ref": str(ho["id"]),
+                        "turn_id": tid,
+                        "session_id": str(ho["session_id"] or ""),
+                        "tool_calls": int(ho["tool_calls"] or 0),
+                        "blocked_calls": int(ho["blocked_calls"] or 0),
+                        "deck_calls": int(ho["deck_calls"] or 0),
+                    }
+                return None
+
+    def find_active_fence_by_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Fallback lookup for hosts/handlers that omit `turn_id`."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        cutoff = policy.iso_utc(policy.utc_now() - timedelta(minutes=60))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                ck = conn.execute(
+                    "SELECT id, turn_id, session_id, tool_calls, blocked_calls, card_ids_json FROM checkins "
+                    "WHERE session_id=? AND finished_at IS NULL AND started_at >= ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    (sid, cutoff),
+                ).fetchone()
+                if ck is not None:
+                    try:
+                        cids = json.loads(ck["card_ids_json"] or "[]")
+                    except ValueError:
+                        cids = []
+                    return {
+                        "kind": "checkin",
+                        "ref": str(ck["id"]),
+                        "turn_id": str(ck["turn_id"] or ""),
+                        "session_id": sid,
+                        "tool_calls": int(ck["tool_calls"] or 0),
+                        "blocked_calls": int(ck["blocked_calls"] or 0),
+                        "deck_calls": 1 if cids else 0,
+                    }
+                ho = conn.execute(
+                    "SELECT id, turn_id, session_id, tool_calls, blocked_calls, deck_calls FROM hand_offs "
+                    "WHERE session_id=? AND finished_at IS NULL AND COALESCE(used_at, created_at) >= ? "
+                    "ORDER BY COALESCE(used_at, created_at) DESC, rowid DESC LIMIT 1",
+                    (sid, cutoff),
+                ).fetchone()
+                if ho is not None:
+                    return {
+                        "kind": "nudge",
+                        "ref": str(ho["id"]),
+                        "turn_id": str(ho["turn_id"] or ""),
+                        "session_id": sid,
+                        "tool_calls": int(ho["tool_calls"] or 0),
+                        "blocked_calls": int(ho["blocked_calls"] or 0),
+                        "deck_calls": int(ho["deck_calls"] or 0),
+                    }
+                return None
+
+    def find_latest_running_checkin(self, *, max_age_minutes: int = 15) -> Optional[Dict[str, Any]]:
+        """Most recent unfinished check-in (keeps deck attribution intact after session-ID rotation)."""
+        cutoff = policy.iso_utc(policy.utc_now() - timedelta(minutes=max(1, int(max_age_minutes))))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                row = conn.execute(
+                    "SELECT * FROM checkins WHERE finished_at IS NULL AND started_at >= ? "
+                    "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                    (cutoff,),
+                ).fetchone()
+                return self._decode_checkin(dict(row)) if row else None
+
+    # ── Taste Memory (0.6.0) ───────────────────────────────────────────────────
+
+    def get_taste(self, topic_key: str) -> Optional[Dict[str, Any]]:
+        if not topic_key:
+            return None
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                row = conn.execute("SELECT * FROM taste WHERE topic_key=?", (topic_key,)).fetchone()
+                return dict(row) if row else None
+
+    def upsert_taste(
+        self,
+        *,
+        topic_key: str,
+        label: str,
+        category: str,
+        shown: int,
+        started: int,
+        hidden: int,
+        ignored: int,
+        consecutive_hides: int,
+        last_shown_at: Optional[str],
+        last_started_at: Optional[str],
+        last_hidden_at: Optional[str],
+        suppressed_until: Optional[str],
+        updated_at: str,
+    ) -> Dict[str, Any]:
+        with _lock_for(self.db_path):
+            with closing(self._connect(create=True)) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO taste(
+                        topic_key, label, category, shown, started, hidden, ignored,
+                        consecutive_hides, last_shown_at, last_started_at, last_hidden_at,
+                        suppressed_until, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(topic_key) DO UPDATE SET
+                        label=excluded.label,
+                        category=CASE WHEN excluded.category != '' THEN excluded.category ELSE taste.category END,
+                        shown=excluded.shown,
+                        started=excluded.started,
+                        hidden=excluded.hidden,
+                        ignored=excluded.ignored,
+                        consecutive_hides=excluded.consecutive_hides,
+                        last_shown_at=excluded.last_shown_at,
+                        last_started_at=excluded.last_started_at,
+                        last_hidden_at=excluded.last_hidden_at,
+                        suppressed_until=excluded.suppressed_until,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        topic_key[:120], label[:100], category[:40],
+                        int(shown), int(started), int(hidden), int(ignored), int(consecutive_hides),
+                        last_shown_at, last_started_at, last_hidden_at, suppressed_until, updated_at,
+                    ),
+                )
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM taste WHERE topic_key=?", (topic_key[:120],)).fetchone())
+
+    def list_taste(self, *, limit: int = 100) -> List[Dict[str, Any]]:
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return []
+            with closing(conn):
+                rows = conn.execute(
+                    "SELECT * FROM taste ORDER BY updated_at DESC LIMIT ?",
+                    (max(1, min(300, int(limit))),),
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+    def delete_taste(self, topic_key: str) -> bool:
+        """Delete a topic from taste AND clear matching suppressed siblings + hidden cards so Allow Again works immediately."""
+        taste_mod = _taste_module()
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return False
+            with closing(conn):
+                target_row = conn.execute("SELECT * FROM taste WHERE topic_key=?", (topic_key,)).fetchone()
+                target_dict = dict(target_row) if target_row is not None else {}
+                cur = conn.execute("DELETE FROM taste WHERE topic_key=?", (topic_key,))
+                removed = cur.rowcount > 0
+                if removed and taste_mod is not None:
+                    base_toks = (
+                        set(topic_key.split("|"))
+                        if "|" in topic_key and not topic_key.startswith("cat:")
+                        else taste_mod.topic_tokens(str(target_dict.get("label") or topic_key))
+                    )
+                    if base_toks:
+                        # Clear suppression on any near-duplicate taste rows.
+                        for sibling in conn.execute("SELECT topic_key, label FROM taste WHERE suppressed_until IS NOT NULL").fetchall():
+                            skey = str(sibling["topic_key"] or "")
+                            stoks = set(skey.split("|")) if "|" in skey and not skey.startswith("cat:") else taste_mod.topic_tokens(str(sibling["label"] or ""))
+                            inter = base_toks & stoks
+                            if base_toks == stoks or (len(inter) >= 2 and taste_mod._jaccard(base_toks, stoks) >= taste_mod.SUPPRESSION_JACCARD):
+                                conn.execute("UPDATE taste SET suppressed_until=NULL, consecutive_hides=0 WHERE topic_key=?", (skey,))
+                        # Expire matching recent hidden cards so 7-day recent-card dedupe doesn't keep blocking the topic.
+                        for card in conn.execute("SELECT card_id, topic_key, title FROM deck_tasks WHERE status='hidden'").fetchall():
+                            ctoks = taste_mod.topic_tokens(str(card["title"] or ""))
+                            if str(card["topic_key"] or "") == topic_key or (
+                                ctoks and (base_toks == ctoks or (len(base_toks & ctoks) >= 2 and taste_mod._jaccard(base_toks, ctoks) >= taste_mod.SUPPRESSION_JACCARD))
+                            ):
+                                conn.execute("UPDATE deck_tasks SET status='expired' WHERE card_id=?", (card["card_id"],))
+                conn.commit()
+                return removed
+
+    def clear_taste_suppression(self) -> int:
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return 0
+            with closing(conn):
+                cur = conn.execute("UPDATE taste SET suppressed_until=NULL, consecutive_hides=0")
+                conn.commit()
+                return cur.rowcount
+
+    # ── Task Deck Cards (0.5.0 / 0.6.0) ────────────────────────────────────────
 
     def deck_cards_enabled(self) -> bool:
         """True once a native Hermes HQ client has announced support for ``proactive_task_deck``."""
@@ -1779,20 +2606,39 @@ class ProactiveStore:
         category: str = "prepared_draft",
         offer_id: Optional[str] = None,
         loop_id: Optional[str] = None,
+        topic_key: str = "",
+        source: str = "",
+        checkin_id: Optional[str] = None,
+        ttl_hours: float = 72.0,
+        now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        now = policy.iso_utc()
+        now_dt = now or policy.utc_now()
+        now_iso = policy.iso_utc(now_dt)
+        expires = policy.iso_utc(now_dt + timedelta(hours=max(6.0, float(ttl_hours))))
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
                 conn.execute(
                     """
                     INSERT INTO deck_tasks(
                         card_id, offer_id, loop_id, category, icon, title, pitch,
-                        action_prompt, status, created_at, answered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+                        action_prompt, topic_key, source, checkin_id, expires_at,
+                        status, created_at, answered_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
                     ON CONFLICT(card_id) DO UPDATE SET
                         offer_id=COALESCE(excluded.offer_id, deck_tasks.offer_id),
                         loop_id=COALESCE(excluded.loop_id, deck_tasks.loop_id),
-                        action_prompt=CASE WHEN excluded.action_prompt != '' THEN excluded.action_prompt ELSE deck_tasks.action_prompt END
+                        category=excluded.category,
+                        icon=excluded.icon,
+                        title=excluded.title,
+                        pitch=excluded.pitch,
+                        action_prompt=CASE WHEN excluded.action_prompt != '' THEN excluded.action_prompt ELSE deck_tasks.action_prompt END,
+                        topic_key=CASE WHEN excluded.topic_key != '' THEN excluded.topic_key ELSE deck_tasks.topic_key END,
+                        source=CASE WHEN excluded.source != '' THEN excluded.source ELSE deck_tasks.source END,
+                        checkin_id=COALESCE(excluded.checkin_id, deck_tasks.checkin_id),
+                        expires_at=excluded.expires_at,
+                        status='pending',
+                        created_at=excluded.created_at,
+                        answered_at=NULL
                     """,
                     (
                         card_id[:32],
@@ -1803,7 +2649,11 @@ class ProactiveStore:
                         title[:120],
                         pitch[:360],
                         action_prompt[:2000],
-                        now,
+                        topic_key[:120],
+                        source[:100],
+                        checkin_id,
+                        expires,
+                        now_iso,
                     ),
                 )
                 conn.commit()
@@ -1821,7 +2671,79 @@ class ProactiveStore:
                 row = conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (card_id[:32],)).fetchone()
                 return dict(row) if row else None
 
-    def get_deck_task_states(self, *, limit: int = 200) -> Dict[str, str]:
+    def list_recent_deck_tasks(
+        self,
+        *,
+        days: int = 7,
+        limit: int = 40,
+        now: Optional[datetime] = None,
+        exclude_expired: bool = False,
+    ) -> List[Dict[str, Any]]:
+        cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(days=max(1, int(days))))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return []
+            with closing(conn):
+                if exclude_expired:
+                    rows = conn.execute(
+                        "SELECT * FROM deck_tasks WHERE created_at >= ? AND status <> 'expired' "
+                        "ORDER BY created_at DESC LIMIT ?",
+                        (cutoff, max(1, min(200, int(limit)))),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM deck_tasks WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
+                        (cutoff, max(1, min(200, int(limit)))),
+                    ).fetchall()
+                return [dict(r) for r in rows]
+
+    def expire_stale_deck_tasks(
+        self,
+        *,
+        before_checkin_id: Optional[str] = None,
+        max_age_hours: float = 72.0,
+        min_age_hours_for_prior: float = 18.0,
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Mark stale pending deck cards as `expired` and return the expired rows.
+
+        Cards from an earlier check-in are only expired once they are at least
+        *min_age_hours_for_prior* old (default 18h), so a midday check-in never
+        expires morning's fresh cards 5 hours after they were shown.
+        """
+        now_dt = now or policy.utc_now()
+        now_iso = policy.iso_utc(now_dt)
+        cutoff = policy.iso_utc(now_dt - timedelta(hours=max(1.0, float(max_age_hours))))
+        prior_cutoff = policy.iso_utc(now_dt - timedelta(hours=max(0.0, float(min_age_hours_for_prior))))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return []
+            with closing(conn):
+                if before_checkin_id:
+                    rows = conn.execute(
+                        "SELECT * FROM deck_tasks WHERE status='pending' AND ("
+                        "(checkin_id IS NOT NULL AND checkin_id <> ? AND created_at <= ?) "
+                        "OR created_at <= ? OR (expires_at IS NOT NULL AND expires_at <= ?))",
+                        (before_checkin_id, prior_cutoff, cutoff, now_iso),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM deck_tasks WHERE status='pending' AND ("
+                        "created_at <= ? OR (expires_at IS NOT NULL AND expires_at <= ?))",
+                        (cutoff, now_iso),
+                    ).fetchall()
+                expired = [dict(r) for r in rows]
+                for r in expired:
+                    conn.execute(
+                        "UPDATE deck_tasks SET status='expired', answered_at=? WHERE card_id=? AND status='pending'",
+                        (now_iso, r["card_id"]),
+                    )
+                conn.commit()
+                return expired
+
+    def get_deck_task_states(self, *, limit: int = 500) -> Dict[str, str]:
         """Return ``{card_id: 'started' | 'hidden'}`` for cross-device deck sync."""
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
@@ -1831,12 +2753,20 @@ class ProactiveStore:
                 rows = conn.execute(
                     "SELECT card_id, status FROM deck_tasks WHERE status IN ('started', 'hidden') "
                     "ORDER BY COALESCE(answered_at, created_at) DESC LIMIT ?",
-                    (max(1, min(500, int(limit))),),
+                    (max(1, min(1000, int(limit))),),
                 ).fetchall()
                 return {str(r["card_id"]): str(r["status"]) for r in rows}
 
-    def respond_deck_task(self, card_id: str, action: str, *, actor: str = "chat") -> Dict[str, Any]:
-        """Mark a deck task ``started`` or ``hidden`` and feed the outcome into adaptive calibration."""
+    def _apply_deck_task_response(
+        self,
+        card_id: str,
+        action: str,
+        *,
+        actor: str = "chat",
+        now: Optional[datetime] = None,
+        require_existing: bool = False,
+    ) -> tuple[Optional[Dict[str, Any]], bool]:
+        """Atomically transition a deck task and update taste in ONE SQLite `BEGIN IMMEDIATE` txn."""
         act = (action or "").strip().lower()
         if act in ("start", "started", "accept"):
             new_status = "started"
@@ -1847,31 +2777,108 @@ class ProactiveStore:
         else:
             raise ValueError("action must be start or hide")
 
-        now = policy.iso_utc()
+        now_dt = now or policy.utc_now()
+        now_iso = policy.iso_utc(now_dt)
         cid = (card_id or "").strip()[:32]
         if not cid:
             raise ValueError("card_id is required")
 
-        existing = self.get_deck_task(cid)
-        already = existing is not None and existing.get("status") == new_status
+        changed = False
+        taste_mod = _taste_module()
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
-                if existing is not None:
-                    conn.execute(
-                        "UPDATE deck_tasks SET status=?, answered_at=? WHERE card_id=?",
-                        (new_status, now, cid),
-                    )
-                else:
-                    # Record even if the card came from a synced/older transcript so Hide syncs across devices.
-                    conn.execute(
-                        "INSERT INTO deck_tasks(card_id, title, pitch, status, created_at, answered_at) "
-                        "VALUES (?, '', '', ?, ?, ?)",
-                        (cid, new_status, now, now),
-                    )
-                conn.commit()
-                updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    existing_row = conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone()
+                    existing = dict(existing_row) if existing_row is not None else None
+                    cur_status = str(existing.get("status") or "") if existing else ""
 
-        if not already:
+                    if existing is None:
+                        if require_existing:
+                            conn.rollback()
+                            return None, False
+                        conn.execute(
+                            "INSERT INTO deck_tasks(card_id, title, pitch, status, created_at, answered_at) "
+                            "VALUES (?, '', '', ?, ?, ?)",
+                            (cid, new_status, now_iso, now_iso),
+                        )
+                        updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
+                        changed = True
+                    elif cur_status == new_status or (cur_status == "started" and new_status == "hidden"):
+                        updated = existing
+                    else:
+                        # Conditional SQL guard prevents stale cross-process `hide` from overwriting `started`.
+                        if new_status == "hidden":
+                            cur = conn.execute(
+                                "UPDATE deck_tasks SET status=?, answered_at=? WHERE card_id=? AND status <> 'started'",
+                                (new_status, now_iso, cid),
+                            )
+                        else:
+                            cur = conn.execute(
+                                "UPDATE deck_tasks SET status=?, answered_at=? WHERE card_id=? AND status <> 'started'",
+                                (new_status, now_iso, cid),
+                            )
+                        updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
+                        changed = cur.rowcount == 1
+
+                    if changed and taste_mod is not None and (updated.get("topic_key") or updated.get("title")):
+                        tkey = str(updated.get("topic_key") or "") or taste_mod.topic_key(
+                            str(updated.get("title") or ""),
+                            category=str(updated.get("category") or ""),
+                        )
+                        lbl = taste_mod.topic_label(str(updated.get("title") or tkey))
+                        cat = str(updated.get("category") or "")[:40]
+                        trow = conn.execute("SELECT * FROM taste WHERE topic_key=?", (tkey[:120],)).fetchone()
+                        cur_t = dict(trow) if trow is not None else {}
+                        shown = int(cur_t.get("shown") or 0)
+                        started = int(cur_t.get("started") or 0)
+                        hidden = int(cur_t.get("hidden") or 0)
+                        ignored = int(cur_t.get("ignored") or 0)
+                        consec = int(cur_t.get("consecutive_hides") or 0)
+                        last_shown = cur_t.get("last_shown_at")
+                        last_started = cur_t.get("last_started_at")
+                        last_hidden = cur_t.get("last_hidden_at")
+                        sup_until = cur_t.get("suppressed_until")
+                        if new_status == "started":
+                            started += 1
+                            consec = 0
+                            last_started = now_iso
+                            sup_until = None
+                        else:
+                            hidden += 1
+                            consec += 1
+                            last_hidden = now_iso
+                            if consec == 1:
+                                sup_until = policy.iso_utc(now_dt + timedelta(days=taste_mod.HIDE_FIRST_DAYS))
+                            elif consec == 2:
+                                sup_until = policy.iso_utc(now_dt + timedelta(days=taste_mod.HIDE_SECOND_DAYS))
+                            else:
+                                sup_until = taste_mod.PERMANENT_UNTIL
+                        conn.execute(
+                            """
+                            INSERT INTO taste(
+                                topic_key, label, category, shown, started, hidden, ignored,
+                                consecutive_hides, last_shown_at, last_started_at, last_hidden_at,
+                                suppressed_until, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(topic_key) DO UPDATE SET
+                                label=excluded.label, category=excluded.category, shown=excluded.shown,
+                                started=excluded.started, hidden=excluded.hidden, ignored=excluded.ignored,
+                                consecutive_hides=excluded.consecutive_hides, last_shown_at=excluded.last_shown_at,
+                                last_started_at=excluded.last_started_at, last_hidden_at=excluded.last_hidden_at,
+                                suppressed_until=excluded.suppressed_until, updated_at=excluded.updated_at
+                            """,
+                            (
+                                tkey[:120], lbl, cat, shown, started, hidden, ignored,
+                                consec, last_shown, last_started, last_hidden, sup_until, now_iso,
+                            ),
+                        )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+
+        if changed and updated is not None:
             offer_id = updated.get("offer_id")
             if offer_id:
                 try:
@@ -1884,29 +2891,7 @@ class ProactiveStore:
                     )
                 except Exception:
                     pass
-            elif updated.get("category"):
-                # Update calibration directly even when the card wasn't linked to a legacy offer row.
-                cal = self.get_calibration(str(updated["category"]))
-                nxt = policy.update_calibration(cal, "accepted" if new_status == "started" else "dismissed")
-                with _lock_for(self.db_path):
-                    with closing(self._connect(create=True)) as conn:
-                        conn.execute(
-                            "INSERT INTO calibration(category, accepted, edited, snoozed, dismissed, ignored, "
-                            "consecutive_dismissals, threshold, cooldown_multiplier, auto_paused_until, last_reason, updated_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                            "ON CONFLICT(category) DO UPDATE SET accepted=excluded.accepted, edited=excluded.edited, "
-                            "snoozed=excluded.snoozed, dismissed=excluded.dismissed, ignored=excluded.ignored, "
-                            "consecutive_dismissals=excluded.consecutive_dismissals, threshold=excluded.threshold, "
-                            "cooldown_multiplier=excluded.cooldown_multiplier, auto_paused_until=excluded.auto_paused_until, "
-                            "last_reason=excluded.last_reason, updated_at=excluded.updated_at",
-                            (
-                                str(updated["category"]),
-                                nxt.accepted, nxt.edited, nxt.snoozed, nxt.dismissed, nxt.ignored,
-                                nxt.consecutive_dismissals, nxt.threshold, nxt.cooldown_multiplier,
-                                nxt.auto_paused_until, nxt.last_reason, now,
-                            ),
-                        )
-                        conn.commit()
+
             title = updated.get("title") or cid
             self.log_audit(
                 event_type="deck_task_started" if new_status == "started" else "deck_task_hidden",
@@ -1916,6 +2901,36 @@ class ProactiveStore:
                 outcome=new_status,
                 details={"card_id": cid, "offer_id": offer_id},
             )
+        return updated, changed
+
+    def claim_deck_task_start(
+        self,
+        card_id: str,
+        *,
+        actor: str = "chat",
+        now: Optional[datetime] = None,
+    ) -> tuple[Optional[Dict[str, Any]], bool]:
+        """Atomically claim a stored deck task for Start. Returns ``(task_row, claimed)``.
+
+        Returns ``(None, False)`` for unknown/forged card IDs and ``(row, False)`` if already started.
+        """
+        return self._apply_deck_task_response(card_id, "start", actor=actor, now=now, require_existing=True)
+
+    def respond_deck_task(
+        self,
+        card_id: str,
+        action: str,
+        *,
+        actor: str = "chat",
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically mark a deck task ``started`` or ``hidden`` and update taste memory.
+
+        Terminal precedence: once a card is ``started``, a concurrent or stale ``hide`` cannot
+        overwrite it (prevents multi-device race divergence).
+        """
+        updated, _ = self._apply_deck_task_response(card_id, action, actor=actor, now=now, require_existing=False)
+        assert updated is not None
         return updated
 
     def get_overview(self, *, inbox: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -1923,6 +2938,9 @@ class ProactiveStore:
         return {
             "status": status,
             "brief": self.get_latest_brief(),
+            "checkins": self.list_checkins(limit=15),
+            "deck_tasks": self.list_recent_deck_tasks(days=7, limit=25),
+            "taste": self.list_taste(limit=40),
             "pending_offers": self.list_offers(status="pending", limit=40),
             "recent_offers": self.list_offers(status="all", limit=25),
             "loops": self.list_loops(status="all", limit=100),

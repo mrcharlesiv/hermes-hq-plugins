@@ -130,6 +130,15 @@ function overviewOn() {
   const data = overviewOff();
   data.status.enabled = true;
   data.status.settings.enabled = true;
+  data.status.settings.morning_checkin = true;
+  data.status.settings.checkin_time = "08:00";
+  data.status.settings.checkin_days = "daily";
+  data.status.settings.midday_checkin = false;
+  data.status.settings.midday_time = "13:00";
+  data.status.settings.scout_tools_enabled = true;
+  data.status.settings.cli_read_enabled = false;
+  data.status.settings.cli_read_programs = ["gh", "gws", "spark"];
+  data.status.settings.watch_bots = [];
   data.status.brief_job = "on";
   data.status.counts = { pending_offers: 2, open_loops: 2, snoozed_loops: 0, active_watches: 1 };
   data.status.last_check = { at: "2026-03-04T19:00:00Z", summary: "Checked: read 4 new messages in 1 chat, made 1 suggestion (sent to Tasks › Ideas)." };
@@ -137,6 +146,15 @@ function overviewOn() {
     brief_date: "2026-03-04", summary: "2 suggestions waiting and 1 open item. First: Send the signed lease back.",
     highlights: [{ kind: "offer", id: "of_1", title: "Send the signed lease back", note: "Due in about 5 h.", tier: 1, where: "ideas" }],
   };
+  data.checkins = [
+    { id: "ck_1", slot: "morning", local_date: "2026-03-04", trigger: "cron", started_at: "2026-03-04T14:00:00Z",
+      finished_at: "2026-03-04T14:00:22Z", outcome: "said", tool_calls: 3, blocked_calls: 0, card_ids: ["pt-1111111111"] },
+  ];
+  data.deck_tasks = [
+    { card_id: "pt-1111111111", title: "Draft Tuesday standup notes", pitch: "Three open items overlap Tuesday's agenda.",
+      source: "Calendar · Tue 09:00", status: "pending", created_at: "2026-03-04T14:00:15Z" },
+  ];
+  data.taste = [];
   data.pending_offers = [
     { id: "of_1", category: "prepared_draft", tier: 1, title: "Send the signed lease back", summary: "Due in about 5 h.",
       draft_content: "", delivered_to: "ideas", idea_id: "idea1", confidence: 0.82, created_at: "2026-03-04T12:00:00Z" },
@@ -184,19 +202,25 @@ test("on: every tab renders in plain words", () => {
     pages[tab] = text(ui.render(overviewOn(), tab));
     for (const word of JARGON) assert.doesNotMatch(pages[tab], word, `${tab}: ${word}`);
   }
-  // Today: where finds go, the brief, the last check, and an honest label on each button.
+  const settingsAdv = text(ui.render(overviewOn(), "settings", [overviewOn().status.settings, true]));
+  for (const word of JARGON) assert.doesNotMatch(settingsAdv, word, `settings-advanced: ${word}`);
+
+  // Today: check-ins, recent task cards, where finds go, and plain buttons.
   assert.match(pages.today, /The bot looks into what it finds and messages you in its chat/);
   assert.match(pages.today, /Said in the bot's chat/);
   assert.match(pages.today, /Next message/);
   assert.match(pages.today, /Messages in 24 hours\s*1 of 3/);
   assert.match(pages.today, /Finds waiting\s*2\s*The bot messages you/);
-  assert.match(pages.today, /posted in this bot's chat at 8:00/);
+  assert.match(pages.today, /Morning check-in is posted in this bot's chat at 08:00/);
+  assert.match(pages.today, /Preview Context/);
+  assert.match(pages.today, /Recent Task Cards \(1\)/);
+  assert.match(pages.today, /Calendar · Tue 09:00/);
   assert.match(pages.today, /Last check just now: Checked: read 4 new messages/);
   assert.match(pages.today, /In Tasks › Ideas/);
   assert.match(pages.today, /Time-sensitive/);
   assert.match(pages.today, /Marking it done only records your answer/);
   assert.match(pages.today, /Check Now/);
-  assert.match(pages.today, /Today's brief · \w{3}, \w{3} 4/);        // "Wed, Mar 4", not 2026-03-04
+  assert.match(pages.today, /Today's check-in · \w{3}, \w{3} 4/);
   assert.doesNotMatch(pages.today, /2026-03-04/);
   assert.match(pages.today, /Your limit is \d+ a day/);
   // Open items: all five filters with counts, who said it, and no Dropped item hiding.
@@ -207,16 +231,54 @@ test("on: every tab renders in plain words", () => {
   // History: what it learned in words, and what a check cost.
   assert.match(pages.history, /Suggested less often, because you turned some down/);
   assert.match(pages.history, /Never looked at: 4/);
-  assert.match(pages.history, /Nothing yet for: /);                    // kinds with no answers are one line
-  assert.doesNotMatch(pages.loops, /Said I would\s*The bot said it would/);   // one badge for whose it is
+  assert.match(pages.history, /Nothing yet for: /);
+  assert.doesNotMatch(pages.loops, /Said I would\s*The bot said it would/);
   assert.match(pages.history, /used 140 tokens/);
-  // Settings: the clock it uses, where finds go, and the limit on messages.
+  // Settings (Basic + Advanced): clock, check-in schedule, connected tools, and advanced options.
   assert.match(pages.settings, /America\/Chicago/);
-  assert.match(pages.settings, /When it finds something\s*The bot messages me in its chat\s*Make it a card in Tasks › Ideas\s*Keep it on this page/);
   assert.match(pages.settings, /Most messages a day/);
-  assert.match(pages.settings, /Look into it before messaging me/);
   assert.match(pages.settings, /Morning check-in in the bot's chat/);
+  assert.match(pages.settings, /Midday check-in \(weekdays\)/);
   assert.match(pages.settings, /Read connected tools during check-ins/);
+  assert.match(pages.settings, /Show Advanced Settings/);
+  assert.match(settingsAdv, /When it finds something\s*The bot messages me in its chat\s*Make it a card in Tasks › Ideas\s*Keep it on this page/);
+  assert.match(settingsAdv, /Look into it before messaging me/);
+  assert.match(settingsAdv, /Allow read-only CLI lookups during check-ins/);
+});
+
+test("History shows topic taste rows with one-tap Allow Again", async () => {
+  const ui = harness();
+  const data = overviewOn();
+  data.taste = [
+    { topic_key: "vendor|quote", label: "Vendor quote follow-up", started: 0, hidden: 2, ignored: 0,
+      consecutive_hides: 2, suppressed_until: "2099-01-01T00:00:00Z" },
+    { topic_key: "standup|notes", label: "Tuesday standup notes", started: 3, hidden: 0, ignored: 0,
+      consecutive_hides: 0, suppressed_until: null },
+  ];
+  const tree = ui.render(data, "history");
+  const page = text(tree);
+  for (const word of JARGON) assert.doesNotMatch(page, word, `taste: ${word}`);
+  assert.match(page, /Vendor quote follow-up/);
+  assert.match(page, /Tuesday standup notes/);
+  assert.match(page, /Helpful/);
+  assert.match(page, /Allow Again/);
+  button(tree, "Allow Again").props.onClick();
+  await settle();
+  const deleted = ui.calls.filter((c) => c.method === "DELETE");
+  assert.equal(deleted.length, 1);
+  assert.match(deleted[0].url, /\/taste\/vendor%7Cquote$/);
+});
+
+test("Run Check-In posts to /checkin and Preview Context fetches /packet/preview", async () => {
+  const ui = harness();
+  const tree = ui.render(overviewOn(), "today");
+  button(tree, "Run Check-In").props.onClick();
+  await settle();
+  assert.ok(ui.calls.some((c) => c.method === "POST" && c.url.endsWith("/checkin")));
+
+  button(tree, "Preview Context").props.onClick();
+  await settle();
+  assert.ok(ui.calls.some((c) => c.method === "GET" && c.url.endsWith("/packet/preview")));
 });
 
 test("a suggestion in Tasks › Ideas can only be dismissed here; one on the page can be answered", () => {

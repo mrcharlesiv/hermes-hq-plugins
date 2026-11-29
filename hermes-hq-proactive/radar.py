@@ -430,16 +430,16 @@ def build_pre_llm_context(
                 prep_tag = " [draft ready]" if lp.get("prep_artifact") else ""
                 lines.append(f"  * {lp['title']}{due_tag}{prep_tag} [id={lp['id']}]")
 
-    # What the bot brought up on its own and nobody has answered: the one place the person's
-    # reaction can be learned from, now that it is a chat message and not a card with buttons.
+    # Recent nudges the bot brought up on its own that have not yet been closed.
     said_ids = {str(of.get("id")) for of in said_offers}
     if said_offers:
         lines.append(
-            "You brought these up with the user on your own (Proactivity). If this message shows whether one "
-            "was welcome, call proactive_feedback for it once; otherwise leave it be:"
+            "You recently nudged the user about these items (if they say one is done or no longer wanted, "
+            "close its open item with proactive_loop_resolve):"
         )
         for of in list(said_offers)[:4]:
-            lines.append(f"  * {of['title']} [id={of['id']}]")
+            lid = f" [loop={of['loop_id']}]" if of.get("loop_id") else ""
+            lines.append(f"  * {of['title']}{lid}")
 
     # Mention at most 1 relevant pending offer if the user's message clearly relates to it.
     msg_tokens = policy.significant_tokens(user_message or "")

@@ -108,6 +108,19 @@ Upgraded Proactivity to Chief-of-Staff depth and interactive in-chat action card
 - **Native swipeable task deck (`proactive_task_deck`)**: After a crisp 1–3 sentence human check-in, the bot presents 1–4 concrete, pre-researched tasks rendered as a swipeable **Start / Hide** card stack right inside Hermes HQ's chat (enabled once Hermes HQ announces card support via `PUT /cards`).
 - **One-tap Start & silent Hide**: Tapping or swiping **Start** kicks off the full pre-researched execution plan immediately in chat (queuing seamlessly if you start multiple cards); **Hide** dismisses silently without chat clutter and feeds adaptive calibration across devices.
 
+## What changed in 0.6.0
+
+Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
+
+- **Single-turn Chief-of-Staff check-ins (`no_agent=True` cron)**: Morning (and optional weekday midday) check-ins now run via a tiny trigger script delivered straight to Bot Chat instead of an isolated cron agent turn. That removes the double-LLM-turn relay bug, makes `proactive_task_deck` render natively on scheduled runs, keeps Hermes's durable delivery / busy-chat FIFO queueing intact, and removes the 1,500-char bracketed prompt header that broke cron-card collapsing.
+- **Pre-fetched local context packet**: Before the model makes any tool calls during a check-in, `pre_llm_call` assembles a bounded (`<= 7,000` chars, secrets masked) local snapshot of recent Bot Chat & private chats, open Tasks from `hermes-hq-push/tasks.db`, open promises, queued check-in finds, optional watched teammate bot digests, and learned topic taste.
+- **Fail-closed read-only fence (`fence.py` + persistent `turns.py`)**: Enforces strict read-only tool filtering across built-ins, MCP connectors, and Composio `COMPOSIO_MULTI_EXECUTE_TOOL` batches (inspecting every inner `tool_slug`), blocks `memory` mutations, caps read calls per turn, persists fence state by `turn_id` across restarts/compaction, and adds an opt-in read-only CLI wrapper (`proactive_cli_read` for `gh`, `gws`, `spark`).
+- **Reads real Bot Chat & fixes scan starvation (`session_scan.py`)**: Includes canonical `Bot Chat` (`hidden=1` in Bot Mode) and its continuation lineage, ignores relayed system/cron notices and `display_kind` automation rows when computing idle settle time, and tracks integer message watermarks.
+- **Topic-level taste memory (`taste.py`) & `tasks.db` reconciliation (`tasks_link.py`)**: Replaces blind category auto-pausing with per-topic Start/Hide memory (7d -> 30d -> permanent hide, 3d soft cooldown on unanswered cards, one-tap "Allow Again" in History), reconciles against open/completed Tasks and `Tasks › Ideas` so Proactivity never duplicates your existing task list, and fixes `ambiguous` delivery retry receipts and Start-vs-Hide concurrency races.
+- **Lean tool surface**: Reduced from 8 registered tools to 2 core tools (`proactive_task_deck`, `proactive_loop_resolve`) plus opt-in `proactive_cli_read`, keeping normal chat prompts clean.
+
+> **How Proactivity differs from `Tasks › Ideas` (`hermes-hq-push`):** `Tasks › Ideas` is the lightweight swipe queue for quick reminders/ideas; Proactivity is your Chief-of-Staff check-in in Bot Chat that synthesizes calendar, docs, chats, and open work into concrete Start/Hide action cards. Proactivity reads `tasks.db` strictly read-only so it never re-pitches items already on your task list or in Ideas.
+
 ## Testing
 
 ```bash
