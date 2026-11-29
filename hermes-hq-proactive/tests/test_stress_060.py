@@ -192,7 +192,7 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
 
         # Reconcile migrates the legacy job in place to no_agent=True + script.
         states = checkin.reconcile(st, home=fake_home)
-        assert states == {"morning": "on", "midday": "off"}
+        assert states == {"morning": "on", "midday": "off", "radar": "off"}
 
         script_path = fake_home / "scripts" / checkin.SCRIPT_NAME
         assert script_path.is_file()
@@ -225,13 +225,13 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
         assert session_scan._is_relayed_notice(delivered_morning)
 
         # Repeated reconcile is idempotent (no duplicate jobs).
-        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "off"}
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "off", "radar": "off"}
         with real_cron_jobs.use_cron_store(fake_home):
             assert len(real_cron_jobs.list_jobs(include_disabled=True)) == 1
 
         # Enabling midday creates a second weekday no_agent job.
         st.update_settings({"midday_checkin": True, "midday_time": "13:15"})
-        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "on"}
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "on", "radar": "off"}
         with real_cron_jobs.use_cron_store(fake_home):
             jobs_by_name = {j["name"]: j for j in real_cron_jobs.list_jobs(include_disabled=True)}
             assert set(jobs_by_name) == {"Proactivity", "Proactivity midday"}
@@ -242,9 +242,23 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
             assert m_mid is not None and m_mid.kind == "checkin" and m_mid.slot == "midday"
             assert SWIFT_CRON_HEADER_RE.match(delivered_mid).group(3) == "Proactivity midday"
 
-        # Turning off removes both jobs AND deletes our unmodified script.
+        # Enabling daytime live radar creates a silent `deliver="local"`, `no_agent=False` job avoiding morning/midday/quiet.
+        st.update_settings({"live_radar_hours": 3})
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "on", "radar": "on"}
+        with real_cron_jobs.use_cron_store(fake_home):
+            jobs_by_name = {j["name"]: j for j in real_cron_jobs.list_jobs(include_disabled=True)}
+            assert set(jobs_by_name) == {"Proactivity", "Proactivity midday", "Proactivity live radar"}
+            rad = jobs_by_name["Proactivity live radar"]
+            assert rad["no_agent"] is False
+            assert rad["deliver"] == "local"
+            assert rad["catch_up"] is False
+            assert turns.RADAR_MARK in rad["prompt"]
+            # Morning at 08:30 (hour 8), midday at 13:15 (skips 12,13,14), quiet 22..08 -> 11,17,20!
+            assert rad["schedule"]["expr"] == "0 11,17,20 * * 1-5"
+
+        # Turning off removes all three jobs AND deletes our unmodified script.
         st.update_settings({"enabled": False})
-        assert checkin.reconcile(st, home=fake_home) == {"morning": "off", "midday": "off"}
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "off", "midday": "off", "radar": "off"}
         with real_cron_jobs.use_cron_store(fake_home):
             assert real_cron_jobs.list_jobs(include_disabled=True) == []
         assert not script_path.exists()
@@ -1245,6 +1259,141 @@ def test_swift_rest_start_before_chat_start_and_forged_stub_defense(tmp_path: Pa
         assert st_resp.status_code == 200
         states = st_resp.json()["states"]
         assert states.get("pt-aaaa111111") == "started" and states.get("pt-bbbb222222") == "started"
+
+
+def test_silent_daytime_live_radar_end_to_end_and_security(tmp_path: Path):
+    """Comprehensive stress & security test for silent daytime live radar (`live_radar_hours`):
+    - Waking-hour cron calculation respects quiet hours and avoids morning/midday collisions.
+    - Non-cron platforms CANNOT spoof `[hermes-hq-proactive:radar]`.
+    - Quiet hours & exhausted daily_message_budget install a `deny_all` fence blocking ALL tools.
+    - Quiet radar run allows read-only tools (<=6), blocks writes & `proactive_task_deck`, ends `quiet` with 0 messages.
+    - Urgent radar run escalates ONCE via `proactive_radar_alert` with neutral delivery envelope + full context in
+      `hand_offs`, blocks a second alert, respects taste suppression / safety / dedup / `/handoff` group privacy,
+      and does NOT clip the morning check-in's chat delta window.
+    """
+    import unittest.mock as mock
+
+    # 1. Schedule calculation edge cases.
+    assert checkin.radar_schedule({"live_radar_hours": 3, "checkin_time": "08:00", "quiet_start": "22:00", "quiet_end": "08:00", "morning_checkin": True, "midday_checkin": False, "checkin_days": "daily"}) == "0 11,14,17,20 * * *"
+    assert checkin.radar_schedule({"live_radar_hours": 2, "checkin_time": "08:00", "quiet_start": "22:00", "quiet_end": "08:00", "morning_checkin": True, "midday_checkin": False, "checkin_days": "weekdays"}) == "0 10,12,14,16,18,20 * * 1-5"
+    assert checkin.radar_schedule({"live_radar_hours": 3, "checkin_time": "08:00", "quiet_start": "22:00", "quiet_end": "08:00", "morning_checkin": True, "midday_checkin": True, "midday_time": "13:00", "checkin_days": "daily"}) == "0 11,17,20 * * *"
+
+    data_dir = tmp_path / "radar_e2e"
+    db = tmp_path / "state.db"
+    conn = _make_state_db(db)
+    conn.execute("INSERT INTO sessions(id, source, title, hidden, archived, started_at) VALUES ('bc_priv', 'desktop', 'Bot Chat', 1, 0, 1000)")
+    conn.commit()
+    conn.close()
+
+    ctx = _FakeCtx(data_dir)
+    pkg.register(ctx)
+    st = ProactiveStore(data_dir=data_dir, sync_hermes_config=False, state_db_path=db)
+    st.update_settings({"enabled": True, "live_radar_hours": 3, "daily_message_budget": 2, "quiet_start": "22:00", "quiet_end": "07:00"})
+    st.set_deck_cards_enabled(True)
+
+    pre_llm = ctx.hooks["pre_llm_call"][0]
+    pre_tool = ctx.hooks["pre_tool_call"][0]
+    post_llm = ctx.hooks["post_llm_call"][0]
+    radar_alert_fn = ctx.tools["proactive_radar_alert"]["handler"]
+
+    # 2. Spoofing defense: non-cron platform MUST ignore radar marker completely.
+    assert pre_llm(user_message=turns.radar_prompt(), session_id="bc_priv", turn_id="t_spoof", platform="desktop") is None
+    assert pre_llm(user_message=turns.radar_prompt(), session_id="grp_1", turn_id="t_spoof2", platform="telegram") is None
+    # Calling proactive_radar_alert outside an active radar turn is refused.
+    outside = json.loads(radar_alert_fn({"title": "Urgent alert", "summary": "Something broke right now.", "source": "Gmail · 11:00"}, session_id="bc_priv"))
+    assert outside["ok"] is False
+
+    # Fixed midday local time (11:00 AM local -> outside quiet hours).
+    midday_utc = datetime(2026, 6, 10, 16, 0, tzinfo=timezone.utc)
+    night_utc = datetime(2026, 6, 10, 4, 30, tzinfo=timezone.utc)
+
+    with mock.patch.object(policy, "utc_now", lambda: midday_utc), \
+         mock.patch.object(ProactiveStore, "resolve_state_db_path", lambda self: db):
+        # 3. Quiet radar run: read-only tools allowed, writes & proactive_task_deck blocked, ends `quiet`.
+        ctx_r1 = pre_llm(user_message=turns.radar_prompt(), session_id="cron_rad_1", turn_id="t_rad_1", platform="cron")
+        assert ctx_r1 is not None and "SILENT background radar check" in ctx_r1["context"]
+        assert pre_tool(tool_name="mcp__calendar__list_events", args={}, session_id="cron_rad_1", turn_id="t_rad_1") is None
+        assert pre_tool(tool_name="gmail_send_email", args={}, session_id="cron_rad_1", turn_id="t_rad_1")["action"] == "block"
+        assert pre_tool(tool_name="proactive_task_deck", args={}, session_id="cron_rad_1", turn_id="t_rad_1")["action"] == "block"
+        post_llm(user_message=turns.radar_prompt(), session_id="cron_rad_1", assistant_response="SILENT", turn_id="t_rad_1")
+        ck1 = st.list_checkins(limit=1)[0]
+        assert ck1["slot"] == "radar" and ck1["outcome"] == "quiet" and ck1["tool_calls"] == 1 and ck1["blocked_calls"] == 2
+
+        # 4. Urgent radar run: escalates ONCE via neutral envelope, blocks 2nd alert & suppressed/unsafe inputs!
+        sent_envelopes: List[str] = []
+
+        def _fake_say(self, text, *, key, state_db_path=None, even_if_busy=False):
+            sent_envelopes.append(text)
+            return {"said": True, "delivery_id": f"del_{len(sent_envelopes)}"}
+
+        # Pre-hide a topic so taste suppression is verified.
+        taste.record(st, "newsletter-digest", "Newsletter digest", "hidden", now=midday_utc)
+
+        ctx_r2 = pre_llm(user_message=turns.radar_prompt(), session_id="cron_rad_2", turn_id="t_rad_2", platform="cron")
+        assert ctx_r2 is not None
+        with mock.patch.object(chat.Door, "say", _fake_say):
+            # Missing source rejected.
+            bad_src = json.loads(radar_alert_fn({"title": "Board call moved", "summary": "Moved from 2pm to 12:30pm.", "source": ""}, session_id="cron_rad_2"))
+            assert bad_src["ok"] is False
+            # Hidden topic rejected.
+            sup = json.loads(radar_alert_fn({"title": "Newsletter digest arrived", "summary": "Weekly newsletter digest is out.", "source": "Gmail · 11:02", "topic": "newsletter digest"}, session_id="cron_rad_2"))
+            assert sup["ok"] is False and "suppressed" in sup["error"].lower()
+            # Unsafe auto-send text rejected.
+            unsafe = json.loads(radar_alert_fn({"title": "Auto-send reply to vendor", "summary": "I will send the email automatically without asking.", "source": "Gmail · 11:03"}, session_id="cron_rad_2"))
+            assert unsafe["ok"] is False
+
+            # Real urgent alert succeeds!
+            assert pre_tool(tool_name="proactive_radar_alert", args={}, session_id="cron_rad_2", turn_id="t_rad_2") is None
+            ok_res = json.loads(radar_alert_fn({
+                "title": "Board call moved to 12:30 PM",
+                "summary": "Organizer moved today's board call up by 90 minutes (confidential Q3 memo attached).",
+                "source": "Calendar · Today 12:30 PM",
+                "topic": "board call reschedule",
+                "action_prompt": "Summarize the Q3 memo updates ahead of the 12:30 PM call.",
+                "icon": "calendar",
+            }, session_id="cron_rad_2"))
+            assert ok_res["ok"] is True and ok_res["alerted"] is True
+            assert len(sent_envelopes) == 1
+            # Neutral delivery envelope MUST NOT leak sensitive summary text into raw delivery queue!
+            assert "confidential Q3 memo" not in sent_envelopes[0]
+            m_nudge = turns.parse_marker(sent_envelopes[0])
+            assert m_nudge is not None and m_nudge.kind == "nudge"
+
+            # Second alert in the same radar run is blocked by BOTH fence and handler!
+            assert pre_tool(tool_name="proactive_radar_alert", args={}, session_id="cron_rad_2", turn_id="t_rad_2")["action"] == "block"
+            dup_res = json.loads(radar_alert_fn({
+                "title": "Second urgent thing",
+                "summary": "Another urgent update right after.",
+                "source": "Slack · 11:05",
+            }, session_id="cron_rad_2"))
+            assert dup_res["ok"] is False
+
+        post_llm(user_message=turns.radar_prompt(), session_id="cron_rad_2", assistant_response="ALERTED", turn_id="t_rad_2")
+        ck2 = st.list_checkins(limit=1)[0]
+        assert ck2["slot"] == "radar" and ck2["outcome"] == "alerted"
+        assert st.count_chat_messages(hours=24, now=midday_utc) == 1
+
+        # Hand-off delivered into private Bot Chat injects the full urgent update & card hint!
+        bot_ctx = pre_llm(user_message=sent_envelopes[0], session_id="bc_priv", turn_id="t_bc_nudge", platform="desktop")
+        assert bot_ctx is not None
+        assert "Board call moved to 12:30 PM" in bot_ctx["context"]
+        assert "Calendar · Today 12:30 PM" in bot_ctx["context"]
+        assert "proactive_task_deck" in bot_ctx["context"]
+        post_llm(user_message=sent_envelopes[0], session_id="bc_priv", assistant_response="Heads up!", turn_id="t_bc_nudge")
+
+        # 5. Morning check-in delta ignores `radar` rows so radar doesn't clip morning chat coverage!
+        assert st.get_last_finished_checkin(slots=("morning", "midday", "manual")) is None
+        assert st.get_last_finished_checkin() is not None and st.get_last_finished_checkin()["slot"] == "radar"
+
+    # 6. Quiet hours install a `deny_all` radar fence blocking even read-only tools!
+    with mock.patch.object(policy, "utc_now", lambda: night_utc), \
+         mock.patch.object(ProactiveStore, "resolve_state_db_path", lambda self: db):
+        ctx_quiet = pre_llm(user_message=turns.radar_prompt(), session_id="cron_rad_night", turn_id="t_rad_night", platform="cron")
+        assert ctx_quiet is not None and "Quiet hours" in ctx_quiet["context"]
+        assert pre_tool(tool_name="mcp__calendar__list_events", args={}, session_id="cron_rad_night", turn_id="t_rad_night")["action"] == "block"
+        assert pre_tool(tool_name="proactive_radar_alert", args={}, session_id="cron_rad_night", turn_id="t_rad_night")["action"] == "block"
+        post_llm(user_message=turns.radar_prompt(), session_id="cron_rad_night", assistant_response="SILENT", turn_id="t_rad_night")
+
 
 
 

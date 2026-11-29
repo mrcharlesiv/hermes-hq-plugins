@@ -363,3 +363,27 @@ test("Check Now starts the check and does not wait for it", async () => {
   assert.equal(posted.length, 1);
   assert.match(posted[0].url, /\/sweep$/);
 });
+
+test("Daytime live radar renders cleanly and saves numeric interval", async () => {
+  const ui = harness();
+  const data = overviewOn();
+  data.status.settings.live_radar_hours = 3;
+  data.checkins = [
+    { id: "ck_rad1", slot: "radar", outcome: "quiet", started_at: "2026-06-10T16:00:00Z", tool_calls: 3, blocked_calls: 0, card_ids: [] },
+  ];
+  const todayTree = ui.render(data, "today");
+  assert.match(text(todayTree), /Silent daytime live radar runs every 3 hours/);
+  assert.match(text(todayTree), /Live radar/);
+  assert.match(text(todayTree), /Quiet/);
+  for (const bad of JARGON) assert.doesNotMatch(text(todayTree), bad);
+
+  const settingsDraft = Object.assign({}, data.status.settings, { live_radar_hours: "2" });
+  const settingsTree = ui.render(data, "settings", [settingsDraft]);
+  assert.match(text(settingsTree), /Daytime live radar \(silent unless urgent\)/);
+  for (const bad of JARGON) assert.doesNotMatch(text(settingsTree), bad);
+  button(settingsTree, "Save").props.onClick();
+  await settle();
+  const saved = ui.calls.filter((c) => c.method === "PATCH");
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].body.live_radar_hours, 2);
+});

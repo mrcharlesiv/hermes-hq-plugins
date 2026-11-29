@@ -178,6 +178,28 @@ _TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         },
     },
     "proactive_cli_read": cli_read.tool_schema(),
+    "proactive_radar_alert": {
+        "name": "proactive_radar_alert",
+        "description": (
+            "Interrupt the user's private Bot Chat ONCE during a silent daytime live-radar check when a genuinely "
+            "urgent, time-sensitive external update arrived (moved/canceled meeting today, urgent email/DM/approval "
+            "blocking someone, outage, or near deadline). Only callable during silent live-radar runs; never call "
+            "for routine FYIs, newsletters, hidden topics, or already-known tasks."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Crisp urgent headline (<=90 chars)."},
+                "summary": {"type": "string", "description": "1-2 sentences explaining what changed and why it needs attention now (<=320 chars)."},
+                "source": {"type": "string", "description": "Concrete source citation, e.g. 'Gmail · 10:42 AM' or 'Calendar · Today 12:15 PM'."},
+                "topic": {"type": "string", "description": "2-5 word topic label for taste memory and dedup."},
+                "action_prompt": {"type": "string", "description": "Optional self-contained plan to run if the user taps Start on the follow-up card."},
+                "icon": {"type": "string", "enum": list(deck.ICONS), "default": "lightbulb"},
+                "category": {"type": "string", "enum": list(policy.OFFER_CATEGORIES), "default": "pre_event"},
+            },
+            "required": ["title", "summary", "source"],
+        },
+    },
 }
 
 
@@ -366,6 +388,80 @@ def register(ctx) -> None:
                 pass
             return {"context": rendered_ctx}
 
+        # 2b. Silent daytime live radar (isolated `platform="cron"`, `deliver="local"`) -> FAIL-CLOSED!
+        if marker is not None and marker.kind == "radar":
+            # Only trusted cron execution may enter live-radar mode (never spoofable from any chat).
+            if str(kwargs.get("platform") or "").strip().lower() != "cron":
+                return None
+            turn_fence.open(turn_id=turn_id, session_id=sid, kind="radar", ref="")
+            settings = store.get_settings()
+            now_utc = policy.utc_now()
+            now_local = clock.to_local(now_utc)
+            ck = store.open_checkin(
+                slot="radar",
+                local_date=now_local.strftime("%Y-%m-%d"),
+                trigger="cron",
+                session_id=sid,
+                turn_id=turn_id,
+                packet_chars=0,
+                packet_summary={},
+                now=now_utc,
+            )
+            skip_reason = ""
+            if not settings.get("enabled"):
+                skip_reason = "Proactivity is off"
+            elif str(settings.get("autonomy_mode") or "prep").lower() == "observe":
+                skip_reason = "Observe-only mode"
+            elif not settings.get("scout_tools_enabled", True):
+                skip_reason = "Connected app reading is off"
+            elif policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"]):
+                skip_reason = "Quiet hours are active"
+            else:
+                msg_limit = max(0, int(settings.get("daily_message_budget", 1)))
+                if msg_limit <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= msg_limit:
+                    skip_reason = "Daily urgent-message limit reached"
+
+            if skip_reason:
+                turn_fence.open(turn_id=turn_id, session_id=sid, kind="radar", ref=ck["id"], deny_all=True)
+                try:
+                    store.update_checkin_packet(
+                        ck["id"],
+                        packet_chars=0,
+                        packet_summary={"deny_all": True, "skip_reason": skip_reason},
+                    )
+                except Exception:
+                    pass
+                return {
+                    "context": (
+                        f"[Proactivity Silent Daytime Live Radar]\n"
+                        f"Skipped ({skip_reason}). Call NO tools and reply with exactly: SILENT"
+                    )
+                }
+
+            turn_fence.open(turn_id=turn_id, session_id=sid, kind="radar", ref=ck["id"])
+            try:
+                tasks_link.reconcile_loops(store, profile, now_utc=now_utc)
+            except Exception:
+                pass
+            pkt = packet.build(
+                store,
+                slot="radar",
+                now_utc=now_utc,
+                home=home,
+                profile=profile,
+                settings=settings,
+            )
+            rendered_ctx = packet.render_radar_context(pkt, settings=settings, max_calls=6)
+            try:
+                store.update_checkin_packet(
+                    ck["id"],
+                    packet_chars=len(rendered_ctx),
+                    packet_summary=pkt.to_summary_dict(),
+                )
+            except Exception:
+                pass
+            return {"context": rendered_ctx}
+
         # 3. Urgent nudge turn (short bracket-safe header; instructions stored in hand_offs.context).
         if marker is not None and marker.kind == "nudge":
             turn_fence.open(turn_id=turn_id, session_id=sid, kind="nudge", ref=marker.ref)
@@ -445,6 +541,15 @@ def register(ctx) -> None:
                             store.mark_checkin_offers_consumed(q_ids)
                         except Exception:
                             pass
+            elif closed.kind == "radar" and closed.ref:
+                ck_row = store.get_checkin(closed.ref) if hasattr(store, "get_checkin") else None
+                alerted = closed.deck_calls > 0 or bool((ck_row or {}).get("card_ids"))
+                store.finish_checkin(
+                    closed.ref,
+                    outcome="alerted" if alerted else "quiet",
+                    tool_calls=closed.allowed_calls,
+                    blocked_calls=closed.blocked_calls,
+                )
             elif closed.kind == "nudge" and closed.ref and closed.ref != "legacy":
                 store.finish_hand_off(closed.ref)
             return
@@ -535,13 +640,17 @@ def register(ctx) -> None:
         ft = turn_fence.lookup(turn_id=turn, session_id=sid)
         if ft is not None:
             settings = store.get_settings()
+            is_radar = ft.kind == "radar"
             cfg = fence.FenceConfig(
                 kind=ft.kind,
-                cli_read=bool(settings.get("cli_read_enabled", False)),
-                max_calls=10,
+                cli_read=bool(settings.get("cli_read_enabled", False)) and not ft.deny_all,
+                max_calls=6 if is_radar else 10,
                 max_blocked=3,
-                allow_deck=store.deck_cards_enabled(),
-                allow_resolve=True,
+                allow_deck=False if is_radar else store.deck_cards_enabled(),
+                allow_resolve=not is_radar,
+                allow_radar_alert=is_radar and not ft.deny_all,
+                max_radar_alerts=1,
+                deny_all=ft.deny_all,
                 mcp_read_only_lookup=_mcp_read_only_lookup,
             )
             verdict = fence.check(
@@ -552,7 +661,11 @@ def register(ctx) -> None:
                 blocked=ft.blocked_calls,
                 deck_calls=ft.deck_calls,
             )
-            turn_fence.note_call(ft, allowed=verdict.allowed, is_deck=(name == deck.TOOL_NAME))
+            turn_fence.note_call(
+                ft,
+                allowed=verdict.allowed,
+                is_deck=(name in (deck.TOOL_NAME, "proactive_radar_alert")),
+            )
             if verdict.allowed:
                 return None
             reason = verdict.reason + (
@@ -639,7 +752,7 @@ def register(ctx) -> None:
         active_ck_id = ft.ref if (ft is not None and ft.kind == "checkin" and ft.ref) else None
         if active_ck_id is None and hasattr(store, "find_latest_running_checkin"):
             # Hermes omits `turn_id` from tool handler kwargs; recover check-in after session compaction.
-            running_ck = store.find_latest_running_checkin(max_age_minutes=15)
+            running_ck = store.find_latest_running_checkin(exclude_slots=("radar",), max_age_minutes=15)
             if running_ck is not None:
                 active_ck_id = str(running_ck["id"])
 
@@ -756,13 +869,159 @@ def register(ctx) -> None:
         )
         return _json(res)
 
+    def _handle_radar_alert(args: Dict[str, Any], session_id: str = "", **kwargs) -> str:
+        if not _enabled():
+            return _disabled_reply()
+        now_utc = policy.utc_now()
+        now_local = clock.to_local(now_utc)
+        turn_id = str(kwargs.get("turn_id") or "")
+        sid = str(session_id or "")
+
+        # Strictly require an active silent live-radar run (never callable from ordinary chats).
+        ft = turn_fence.lookup(turn_id=turn_id, session_id=sid)
+        active_radar_id: Optional[str] = None
+        if ft is not None:
+            if ft.kind != "radar" or ft.deny_all:
+                return _json({"ok": False, "alerted": False, "error": "proactive_radar_alert is only available during silent daytime live-radar checks."})
+            active_radar_id = ft.ref
+        elif hasattr(store, "find_latest_running_checkin"):
+            running_radar = store.find_latest_running_checkin(slot="radar", max_age_minutes=15)
+            if running_radar is not None and not (running_radar.get("packet") or {}).get("deny_all"):
+                active_radar_id = str(running_radar["id"])
+        if not active_radar_id:
+            return _json({"ok": False, "alerted": False, "error": "proactive_radar_alert requires an active daytime live-radar run."})
+
+        ck_row = store.get_checkin(active_radar_id) if hasattr(store, "get_checkin") else None
+        if ck_row is not None and ck_row.get("card_ids"):
+            return _json({"ok": False, "alerted": False, "error": "An urgent alert was already sent for this radar run."})
+
+        settings = store.get_settings()
+        if str(settings.get("autonomy_mode") or "prep").lower() == "observe":
+            return _json({"ok": False, "alerted": False, "error": "Proactivity is in observe-only mode."})
+        if policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"]):
+            return _json({"ok": False, "alerted": False, "error": "Quiet hours are active."})
+        msg_limit = max(0, int(settings.get("daily_message_budget", 1)))
+        if msg_limit <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= msg_limit:
+            return _json({"ok": False, "alerted": False, "error": "Daily urgent-message limit reached."})
+
+        title = policy.mask_secrets(" ".join(str(args.get("title") or "").split()))[:90].strip()
+        summary = policy.mask_secrets(" ".join(str(args.get("summary") or "").split()))[:320].strip()
+        source = policy.mask_secrets(" ".join(str(args.get("source") or "").split()))[:80].strip()
+        topic = policy.mask_secrets(" ".join(str(args.get("topic") or "").split()))[:80].strip()
+        action_prompt = policy.mask_secrets(str(args.get("action_prompt") or "").strip())[:1600].strip()
+        icon = str(args.get("icon") or "lightbulb").strip().lower()
+        if icon not in deck.ICONS:
+            icon = "lightbulb"
+        category = str(args.get("category") or "pre_event").strip().lower()
+        if category not in policy.OFFER_CATEGORIES:
+            category = "pre_event"
+
+        if len(title) < 4 or len(summary) < 8:
+            return _json({"ok": False, "alerted": False, "error": "title (>=4 chars) and summary (>=8 chars) are required."})
+        if len(source) < 3:
+            return _json({"ok": False, "alerted": False, "error": "A concrete source citation is required."})
+
+        ok_safe, why_unsafe = policy.validate_offer_safety(title, summary, action_prompt)
+        if not ok_safe:
+            return _json({"ok": False, "alerted": False, "error": why_unsafe})
+
+        tkey = taste.topic_key(title, topic=topic, category=category)
+        sup_reason = taste.suppressed(store, tkey, title, topic=topic, now=now_utc)
+        if sup_reason:
+            return _json({"ok": False, "alerted": False, "error": f"Topic suppressed: {sup_reason}."})
+
+        cand_blob = f"{title} {summary}"
+        recent_cards = store.list_recent_deck_tasks(days=7, limit=60, now=now_utc, exclude_expired=True)
+        if any(policy.token_similarity(cand_blob, f"{c.get('title', '')} {c.get('pitch', '')}") >= 0.6 for c in recent_cards):
+            return _json({"ok": False, "alerted": False, "error": "Similar card was already shown recently."})
+        open_t = tasks_link.open_tasks(profile, limit=120, now_utc=now_utc)
+        if tasks_link.match(title, open_t, threshold=0.6) is not None:
+            return _json({"ok": False, "alerted": False, "error": "Already on the user's open task list."})
+        ideas = tasks_link.new_ideas(limit=60)
+        if tasks_link.match_title_strings(title, ideas, threshold=0.6) is not None:
+            return _json({"ok": False, "alerted": False, "error": "Already waiting in Tasks › Ideas."})
+
+        created = store.create_offer(
+            category=category,
+            title=title,
+            summary=summary,
+            why=f"Detected by live radar ({source}).",
+            suggested_action=action_prompt or summary,
+            tier=2,
+            confidence=0.85,
+            source_session=sid,
+            trigger="live_radar",
+            now_utc=now_utc,
+            now_local=now_local,
+        )
+        if not created.get("ok"):
+            return _json({"ok": False, "alerted": False, "error": str(created.get("reason") or "Alert blocked by policy.")})
+
+        offer = created["offer"]
+        offer_id = str(offer["id"])
+        deck_on = store.deck_cards_enabled()
+        card_hint = (
+            f" If there is a concrete next step you can do with one tap, call `proactive_task_deck` ONCE with 1 card "
+            f"(source='{source}', icon='{icon}', category='{category}', topic='{topic or title[:40]}', "
+            f"action_prompt={json.dumps(action_prompt or f'{title}. Context: {summary}')})."
+            if deck_on
+            else ""
+        )
+        ho_ctx = (
+            "[Proactivity Live Radar Urgent Update]\n"
+            f"Source: {source}\n"
+            f"Headline: {title}\n"
+            f"Detail: {summary}\n"
+            "Write a crisp 2-3 sentence heads-up for the user in Bot Chat explaining what just changed and why it "
+            "needs attention now. Do NOT repeat unnecessary read-only lookups and do NOT take external actions."
+            f"{card_hint}"
+        )
+        ho = store.save_hand_off(kind="nudge", context=ho_ctx, now=now_utc)
+        # Keep private external detail strictly in `hand_offs.context` (never in the raw delivery envelope).
+        envelope = f"{turns.nudge_head(ho['id'])}\n\nProactivity live radar flagged an urgent update.\n"
+        res = chat_door.say(
+            envelope,
+            key=f"radar:{offer_id}",
+            state_db_path=store.resolve_state_db_path(),
+        )
+        if res.get("said"):
+            delivery_id = str(res.get("delivery_id") or f"radar:{offer_id}")
+            store.mark_offer_delivered(offer_id, delivered_to="chat")
+            store.mark_offers_said([offer_id], delivery_id=delivery_id, now=now_utc)
+            store.attach_checkin_cards(active_radar_id, [offer_id])
+            store.log_audit(
+                event_type="live_radar_alert",
+                category=category,
+                trigger="live_radar",
+                summary=f"Live radar alerted Bot Chat: {title}",
+                outcome="said",
+                details={"offer_id": offer_id, "source": source, "delivery_id": delivery_id},
+            )
+            return _json({"ok": True, "alerted": True, "offer_id": offer_id, "delivery_id": delivery_id})
+
+        why = str(res.get("why") or "unavailable")
+        if why in ("shared_chat", "ambiguous"):
+            store.mark_offer_delivered(offer_id, delivered_to="page")
+        else:
+            store.mark_offer_delivered(offer_id, delivered_to="checkin")
+        return _json({"ok": False, "alerted": False, "why": why, "offer_id": offer_id})
+
     def _cli_read_enabled() -> bool:
         return _enabled() and bool(store.get_settings().get("cli_read_enabled", False))
+
+    def _radar_alert_enabled() -> bool:
+        if not _enabled():
+            return False
+        try:
+            return int(store.get_settings().get("live_radar_hours") or 0) in (2, 3, 4)
+        except (TypeError, ValueError):
+            return False
 
     tool_specs = (
         ("proactive_task_deck", _handle_task_deck, "🃏", lambda: _enabled() and store.deck_cards_enabled()),
         ("proactive_loop_resolve", _handle_loop_resolve, "✅", _enabled),
         ("proactive_cli_read", _handle_cli_read, "🔎", _cli_read_enabled),
+        ("proactive_radar_alert", _handle_radar_alert, "📡", _radar_alert_enabled),
     )
     for name, fn, emoji, check in tool_specs:
         schema = _TOOL_SCHEMAS[name]

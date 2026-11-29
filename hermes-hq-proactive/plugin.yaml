@@ -49,6 +49,12 @@ config_schema:
     default: "13:00"
     label: "Midday check-in time (HH:MM)"
     description: "Local time for the optional weekday midday check-in."
+  live_radar_hours:
+    type: int
+    default: 0
+    choices: [0, 2, 3, 4]
+    label: "Daytime live radar (hours)"
+    description: "Silent background read-only check across your connected apps every 2, 3, or 4 waking hours (0 = off). Stays completely quiet unless something urgent arrived."
   scout_tools_enabled:
     type: bool
     default: true

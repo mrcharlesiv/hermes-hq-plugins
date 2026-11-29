@@ -83,6 +83,13 @@
     weekdays: "Weekdays only",
   };
 
+  const LIVE_RADAR_LABELS = {
+    "0": "Off",
+    "2": "Every 2 hours",
+    "3": "Every 3 hours",
+    "4": "Every 4 hours",
+  };
+
   const CLI_PROGRAM_LABELS = {
     gh: "GitHub (gh)",
     gws: "Google Workspace (gws)",
@@ -93,10 +100,13 @@
     morning: "Morning check-in",
     midday: "Midday check-in",
     manual: "Manual check-in",
+    radar: "Live radar",
   };
 
   const CHECKIN_OUTCOME_LABELS = {
     said: { label: "Posted", tone: "default" },
+    alerted: { label: "Alerted", tone: "default" },
+    quiet: { label: "Quiet", tone: "secondary" },
     silent: { label: "Quiet", tone: "secondary" },
     running: { label: "Running", tone: "warning" },
     timed_out: { label: "Timed out", tone: "secondary" },
@@ -114,6 +124,7 @@
     loop_closed_by_scan: "Closed",
     offer_created: "Found",
     said_in_chat: "Messaged",
+    live_radar_alert: "Live alert",
     offer_answered: "Answered",
     offer_closed: "Closed",
     offer_suppressed: "Held back",
@@ -237,6 +248,10 @@
     }
     if (middayOn) {
       parts.push("Midday check-in at " + (cfg.midday_time || "13:00") + " on weekdays.");
+    }
+    const radarHours = Number(cfg.live_radar_hours || 0);
+    if (radarHours > 0) {
+      parts.push("Silent daytime live radar runs every " + radarHours + " hours and only messages you if something urgent comes up.");
     }
     return parts.join(" ");
   }
@@ -1241,6 +1256,10 @@
           next.brief_hour = Math.max(0, Math.min(23, Math.round(bh)));
         }
       }
+      if (next.live_radar_hours !== undefined && next.live_radar_hours !== null) {
+        const rh = Number(String(next.live_radar_hours).trim());
+        next.live_radar_hours = [0, 2, 3, 4].includes(rh) ? rh : 0;
+      }
       onSave(next);
     };
 
@@ -1345,6 +1364,21 @@
                 placeholder: "13:00",
                 onChange: function (e) { setField("midday_time", e.target.value); },
               })
+            ),
+            h(
+              "div",
+              { className: "hq-pro-field" },
+              h(Label, null, "Daytime live radar (silent unless urgent)"),
+              h(
+                Select,
+                {
+                  value: String(draft.live_radar_hours || 0),
+                  onValueChange: function (v) { setField("live_radar_hours", Number(v) || 0); },
+                },
+                Object.keys(LIVE_RADAR_LABELS).map(function (k) {
+                  return h(SelectOption, { key: k, value: k }, LIVE_RADAR_LABELS[k]);
+                })
+              )
             ),
             BASIC_NUMBER_FIELDS.map(function (field) {
               return h(

@@ -301,7 +301,7 @@ def test_off_by_default_does_nothing_at_all(tmp_path):
     ctx = _FakeCtx(tmp_path / "p1")
     pkg.register(ctx)
 
-    assert set(ctx.tools) == {"proactive_task_deck", "proactive_loop_resolve", "proactive_cli_read"}
+    assert set(ctx.tools) == {"proactive_task_deck", "proactive_loop_resolve", "proactive_cli_read", "proactive_radar_alert"}
     for spec in ctx.tools.values():
         assert spec["check_fn"]() is False
         res = json.loads(spec["handler"]({"title": "Test", "summary": "Test"}))

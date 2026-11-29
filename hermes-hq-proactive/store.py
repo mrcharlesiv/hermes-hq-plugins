@@ -75,6 +75,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "checkin_days": "daily",
     "midday_checkin": False,
     "midday_time": "13:00",
+    "live_radar_hours": 0,
     "scout_tools_enabled": True,
     "cli_read_enabled": False,
     "cli_read_programs": ["gh", "gws", "spark"],
@@ -453,6 +454,11 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             clean[key] = max(0, min(10, int(val)))
         elif key == "brief_hour":
             clean[key] = max(0, min(23, int(val)))
+        elif key == "live_radar_hours":
+            hrs = int(val)
+            if hrs not in (0, 2, 3, 4):
+                raise ValueError("live_radar_hours must be 0, 2, 3, or 4")
+            clean[key] = hrs
         elif key == "stale_waiting_days":
             clean[key] = max(1, min(30, int(val)))
         elif key == "max_context_loops":
@@ -484,6 +490,7 @@ _SETTING_WORDS = {
     "checkin_days": "morning check-in days",
     "midday_checkin": "the midday check-in",
     "midday_time": "midday check-in time",
+    "live_radar_hours": "daytime live radar",
     "scout_tools_enabled": "reading connected apps during check-ins",
     "cli_read_enabled": "read-only CLI lookups",
     "cli_read_programs": "allowed read-only CLI tools",
@@ -519,6 +526,8 @@ def _setting_words(key: str, value: Any) -> str:
         return f"{name}: {_MODE_WORDS.get(str(value), str(value))}"
     if key == "finds_go_to":
         return f"{name}: {_PLACE_WORDS.get(str(value), str(value))}"
+    if key == "live_radar_hours":
+        return f"{name} off" if int(value or 0) == 0 else f"{name} every {int(value)} hours"
     if key in ("focus_note", "skip_note"):
         return f"{name} {'set' if str(value).strip() else 'cleared'}"
     return f"{name} {value}"
@@ -2064,6 +2073,7 @@ class ProactiveStore:
             "inbox": dict(inbox) if inbox is not None else None,
             "brief_job": self.get_meta("brief_job_state") or "",
             "midday_job": self.get_meta("midday_job_state") or "",
+            "radar_job": self.get_meta("radar_job_state") or "",
             "deckCards": True,
             "deckCardsShown": self.deck_cards_enabled(),
             "settings": settings,
@@ -2215,15 +2225,35 @@ class ProactiveStore:
                 conn.commit()
                 return self._decode_checkin(dict(conn.execute("SELECT * FROM checkins WHERE id=?", (checkin_id,)).fetchone()))
 
-    def get_last_finished_checkin(self) -> Optional[Dict[str, Any]]:
+    def get_checkin(self, checkin_id: str) -> Optional[Dict[str, Any]]:
+        if not checkin_id:
+            return None
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return None
             with closing(conn):
-                row = conn.execute(
-                    "SELECT * FROM checkins WHERE finished_at IS NOT NULL ORDER BY finished_at DESC, rowid DESC LIMIT 1"
-                ).fetchone()
+                row = conn.execute("SELECT * FROM checkins WHERE id=?", (checkin_id,)).fetchone()
+                return self._decode_checkin(dict(row)) if row else None
+
+    def get_last_finished_checkin(self, *, slots: Optional[Sequence[str]] = None) -> Optional[Dict[str, Any]]:
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None
+            with closing(conn):
+                clean_slots = [str(s).strip() for s in (slots or ()) if str(s).strip()]
+                if clean_slots:
+                    ph = ",".join("?" for _ in clean_slots)
+                    row = conn.execute(
+                        f"SELECT * FROM checkins WHERE finished_at IS NOT NULL AND slot IN ({ph}) "
+                        "ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+                        tuple(clean_slots),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT * FROM checkins WHERE finished_at IS NOT NULL ORDER BY finished_at DESC, rowid DESC LIMIT 1"
+                    ).fetchone()
                 return self._decode_checkin(dict(row)) if row else None
 
     def list_checkins(self, *, limit: int = 20) -> List[Dict[str, Any]]:
@@ -2369,7 +2399,7 @@ class ProactiveStore:
                 return None
             with closing(conn):
                 ck = conn.execute(
-                    "SELECT id, session_id, tool_calls, blocked_calls, card_ids_json FROM checkins "
+                    "SELECT id, slot, session_id, tool_calls, blocked_calls, card_ids_json, packet_json FROM checkins "
                     "WHERE turn_id=? AND finished_at IS NULL AND started_at >= ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
                     (tid, cutoff),
                 ).fetchone()
@@ -2378,14 +2408,19 @@ class ProactiveStore:
                         cids = json.loads(ck["card_ids_json"] or "[]")
                     except ValueError:
                         cids = []
+                    try:
+                        pkt_meta = json.loads(ck["packet_json"] or "{}")
+                    except ValueError:
+                        pkt_meta = {}
                     return {
-                        "kind": "checkin",
+                        "kind": "radar" if str(ck["slot"] or "") == "radar" else "checkin",
                         "ref": str(ck["id"]),
                         "turn_id": tid,
                         "session_id": str(ck["session_id"] or ""),
                         "tool_calls": int(ck["tool_calls"] or 0),
                         "blocked_calls": int(ck["blocked_calls"] or 0),
                         "deck_calls": 1 if cids else 0,
+                        "deny_all": bool(pkt_meta.get("deny_all")) if isinstance(pkt_meta, dict) else False,
                     }
                 ho = conn.execute(
                     "SELECT id, session_id, tool_calls, blocked_calls, deck_calls FROM hand_offs "
@@ -2417,7 +2452,7 @@ class ProactiveStore:
                 return None
             with closing(conn):
                 ck = conn.execute(
-                    "SELECT id, turn_id, session_id, tool_calls, blocked_calls, card_ids_json FROM checkins "
+                    "SELECT id, slot, turn_id, session_id, tool_calls, blocked_calls, card_ids_json, packet_json FROM checkins "
                     "WHERE session_id=? AND finished_at IS NULL AND started_at >= ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
                     (sid, cutoff),
                 ).fetchone()
@@ -2426,14 +2461,19 @@ class ProactiveStore:
                         cids = json.loads(ck["card_ids_json"] or "[]")
                     except ValueError:
                         cids = []
+                    try:
+                        pkt_meta = json.loads(ck["packet_json"] or "{}")
+                    except ValueError:
+                        pkt_meta = {}
                     return {
-                        "kind": "checkin",
+                        "kind": "radar" if str(ck["slot"] or "") == "radar" else "checkin",
                         "ref": str(ck["id"]),
                         "turn_id": str(ck["turn_id"] or ""),
                         "session_id": sid,
                         "tool_calls": int(ck["tool_calls"] or 0),
                         "blocked_calls": int(ck["blocked_calls"] or 0),
                         "deck_calls": 1 if cids else 0,
+                        "deny_all": bool(pkt_meta.get("deny_all")) if isinstance(pkt_meta, dict) else False,
                     }
                 ho = conn.execute(
                     "SELECT id, turn_id, session_id, tool_calls, blocked_calls, deck_calls FROM hand_offs "
@@ -2453,18 +2493,34 @@ class ProactiveStore:
                     }
                 return None
 
-    def find_latest_running_checkin(self, *, max_age_minutes: int = 15) -> Optional[Dict[str, Any]]:
-        """Most recent unfinished check-in (keeps deck attribution intact after session-ID rotation)."""
+    def find_latest_running_checkin(
+        self,
+        *,
+        slot: Optional[str] = None,
+        exclude_slots: Optional[Sequence[str]] = None,
+        max_age_minutes: int = 15,
+    ) -> Optional[Dict[str, Any]]:
+        """Most recent unfinished check-in (keeps deck/radar attribution intact after session-ID rotation)."""
         cutoff = policy.iso_utc(policy.utc_now() - timedelta(minutes=max(1, int(max_age_minutes))))
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return None
             with closing(conn):
+                clauses = ["finished_at IS NULL", "started_at >= ?"]
+                params: List[Any] = [cutoff]
+                if slot:
+                    clauses.append("slot = ?")
+                    params.append(str(slot))
+                clean_ex = [str(s).strip() for s in (exclude_slots or ()) if str(s).strip()]
+                if clean_ex:
+                    ph = ",".join("?" for _ in clean_ex)
+                    clauses.append(f"slot NOT IN ({ph})")
+                    params.extend(clean_ex)
                 row = conn.execute(
-                    "SELECT * FROM checkins WHERE finished_at IS NULL AND started_at >= ? "
+                    f"SELECT * FROM checkins WHERE {' AND '.join(clauses)} "
                     "ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                    (cutoff,),
+                    tuple(params),
                 ).fetchone()
                 return self._decode_checkin(dict(row)) if row else None
 

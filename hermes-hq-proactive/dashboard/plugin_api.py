@@ -201,6 +201,7 @@ class SettingsPatch(BaseModel):
     checkin_days: Optional[str] = None
     midday_checkin: Optional[bool] = None
     midday_time: Optional[str] = None
+    live_radar_hours: Optional[int] = None
     scout_tools_enabled: Optional[bool] = None
     cli_read_enabled: Optional[bool] = None
     cli_read_programs: Optional[List[str]] = None
@@ -300,6 +301,7 @@ def patch_settings(body: SettingsPatch) -> Dict[str, Any]:
     schedule_keys = {
         "enabled", "autonomy_mode", "daily_brief_enabled", "morning_checkin",
         "checkin_time", "checkin_days", "brief_hour", "midday_checkin", "midday_time",
+        "live_radar_hours", "scout_tools_enabled", "quiet_start", "quiet_end",
     }
     if schedule_keys & set(patch):
         chk = _checkin()

@@ -35,12 +35,15 @@ class Verdict:
 
 @dataclass(frozen=True)
 class FenceConfig:
-    kind: str = "checkin"  # "checkin" | "nudge" | "brief"
+    kind: str = "checkin"  # "checkin" | "radar" | "nudge" | "brief"
     cli_read: bool = False
     max_calls: int = MAX_CALLS_DEFAULT
     max_blocked: int = MAX_BLOCKED_DEFAULT
     allow_deck: bool = True
     allow_resolve: bool = True
+    allow_radar_alert: bool = False
+    max_radar_alerts: int = 1
+    deny_all: bool = False
     also_allowed: frozenset[str] = frozenset()
     not_allowed: frozenset[str] = frozenset()
     # Optional runtime lookup `(server, tool) -> Optional[bool]` from Hermes MCP readOnlyHint metadata.
@@ -271,6 +274,8 @@ def _check_composio(name: str, args: Optional[Mapping[str, Any]], run: str) -> V
 def _run_label(cfg: FenceConfig) -> str:
     if cfg.kind == "checkin":
         return "this Proactivity check-in"
+    if cfg.kind == "radar":
+        return "this Proactivity live-radar check"
     if cfg.kind == "nudge":
         return "this Proactivity look-up"
     return "the Proactivity brief run"
@@ -293,19 +298,22 @@ def check(
     if not name:
         return Verdict(False, f"A tool with no name is not allowed in {run}.")
 
-    # 1. Per-turn call & block budgets (exempt proactive_task_deck so the bot can still emit cards).
-    if name != "proactive_task_deck":
+    if cfg.deny_all:
+        return Verdict(False, f"Tools are disabled in {run} (quiet hours or daily limit reached). Reply SILENT.")
+
+    # 1. Per-turn call & block budgets (exempt final card/alert emission so the bot can still report).
+    if name not in ("proactive_task_deck", "proactive_radar_alert"):
         if cfg.max_calls > 0 and calls >= cfg.max_calls:
             return Verdict(
                 False,
                 f"Tool budget reached ({calls}/{cfg.max_calls}) in {run}. "
-                "Write the check-in now with what you have and call proactive_task_deck if appropriate.",
+                "Finish now with what you have.",
             )
         if cfg.max_blocked > 0 and blocked >= cfg.max_blocked:
             return Verdict(
                 False,
                 f"Too many blocked tool attempts ({blocked}/{cfg.max_blocked}) in {run}. "
-                "Write the check-in now with what you have.",
+                "Finish now with what you have.",
             )
 
     # 2. Explicit per-config overrides and our own plugin tools.
@@ -318,6 +326,12 @@ def check(
                 return Verdict(False, f"'{name}' is not enabled in {run}.")
             if deck_calls >= 1:
                 return Verdict(False, "proactive_task_deck was already shown in this check-in. Finish your reply now.")
+            return Verdict(True)
+        if name == "proactive_radar_alert":
+            if not cfg.allow_radar_alert:
+                return Verdict(False, f"'{name}' is only allowed during silent daytime live-radar checks.")
+            if deck_calls >= max(1, int(cfg.max_radar_alerts)):
+                return Verdict(False, "proactive_radar_alert was already sent in this radar run. Finish now.")
             return Verdict(True)
         if name == "proactive_loop_resolve":
             if cfg.allow_resolve:

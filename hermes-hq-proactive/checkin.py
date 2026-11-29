@@ -57,16 +57,20 @@ SCRIPT_BODY = f"{SCRIPT_HEADER_1}\n{SCRIPT_HEADER_2}\necho 'Check-in'\n"
 
 JOB_MARK = "[hermes-hq-proactive:checkin]"
 LEGACY_JOB_MARK = "[hermes-hq-proactive:brief]"
+RADAR_MARK = turns.RADAR_MARK
 SLOTS: Dict[str, str] = {
     "morning": turns.CHECKIN_JOB_MORNING,
     "midday": turns.CHECKIN_JOB_MIDDAY,
+    "radar": turns.RADAR_JOB_NAME,
 }
 META_JOB_ID: Dict[str, str] = {
     "morning": "brief_job_id",      # reuses 0.5 key so existing job migrates cleanly in place
     "midday": "midday_job_id",
+    "radar": "radar_job_id",
 }
 META_JOB_STATE = "brief_job_state"
 META_MIDDAY_STATE = "midday_job_state"
+META_RADAR_STATE = "radar_job_state"
 SILENT = "[SILENT]"
 
 _RUN_ID = re.compile(r"^cron_(.+)_\d{8}_\d{6}$")
@@ -167,6 +171,68 @@ def schedule_for(hhmm: str, days: str = "daily") -> str:
     return f"{mm} {hh} * * {dow}"
 
 
+def radar_schedule(settings: Mapping[str, Any]) -> str:
+    """Compute a waking-hours 5-field cron expression for silent daytime live radar."""
+    try:
+        interval = int(settings.get("live_radar_hours") or 0)
+    except (TypeError, ValueError):
+        interval = 0
+    if interval not in (2, 3, 4):
+        interval = 3
+
+    qs_h, _ = policy.parse_hhmm(str(settings.get("quiet_start") or "22:00"), (22, 0))
+    qe_h, qe_m = policy.parse_hhmm(str(settings.get("quiet_end") or "08:00"), (8, 0))
+    wake_h = (qe_h + (1 if qe_m > 0 else 0)) % 24
+    if qs_h == qe_h:
+        waking = list(range(8, 22))
+    elif wake_h < qs_h:
+        waking = list(range(wake_h, qs_h))
+    else:
+        waking = [h for h in range(24) if h >= wake_h or h < qs_h]
+    if not waking:
+        waking = list(range(9, 21))
+
+    morning_on = bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True)))
+    checkin_time = str(settings.get("checkin_time") or "").strip()
+    if checkin_time:
+        m_h, _ = policy.parse_hhmm(checkin_time, (8, 0))
+    else:
+        m_h = max(0, min(23, int(settings.get("brief_hour", 8))))
+
+    midday_on = bool(settings.get("midday_checkin", False))
+    mid_h, _ = policy.parse_hhmm(str(settings.get("midday_time") or "13:00"), (13, 0))
+
+    waking_set = set(waking)
+    # Start one interval after morning check-in when morning is on, else at first waking hour.
+    start_h = (m_h + interval) % 24 if morning_on else waking[0]
+    hours: list[int] = []
+    if start_h in waking_set:
+        idx = waking.index(start_h)
+        hours = waking[idx::interval]
+    else:
+        # Walk waking hours in order, keeping entries spaced by `interval` and not colliding with morning.
+        for h in waking:
+            if morning_on and h == m_h:
+                continue
+            if not hours or (h - hours[-1]) % 24 >= interval:
+                hours.append(h)
+
+    if morning_on:
+        hours = [h for h in hours if h != m_h]
+    if midday_on:
+        filtered = [h for h in hours if abs(h - mid_h) > 1]
+        if filtered:
+            hours = filtered
+
+    if not hours:
+        fallback = [h for h in waking if not (morning_on and h == m_h)] or waking
+        hours = [fallback[len(fallback) // 2]]
+
+    hours = sorted(set(hours))
+    dow = "1-5" if str(settings.get("checkin_days") or "daily").strip().lower() == "weekdays" else "*"
+    return f"0 {','.join(str(h) for h in hours)} * * {dow}"
+
+
 def _slot_wanted(settings: Mapping[str, Any], slot: str) -> bool:
     if not settings.get("enabled"):
         return False
@@ -176,10 +242,18 @@ def _slot_wanted(settings: Mapping[str, Any], slot: str) -> bool:
         return bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True)))
     if slot == "midday":
         return bool(settings.get("midday_checkin", False))
+    if slot == "radar":
+        try:
+            hours = int(settings.get("live_radar_hours") or 0)
+        except (TypeError, ValueError):
+            hours = 0
+        return hours in (2, 3, 4) and bool(settings.get("scout_tools_enabled", True))
     return False
 
 
 def _slot_schedule(settings: Mapping[str, Any], slot: str) -> str:
+    if slot == "radar":
+        return radar_schedule(settings)
     if slot == "midday":
         return schedule_for(str(settings.get("midday_time") or "13:00"), "weekdays")
     checkin_time = str(settings.get("checkin_time") or "").strip()
@@ -191,6 +265,8 @@ def _slot_schedule(settings: Mapping[str, Any], slot: str) -> str:
 
 
 def _slot_mark(slot: str) -> str:
+    if slot == "radar":
+        return turns.radar_prompt()
     return f"{JOB_MARK}:{slot}"
 
 
@@ -201,14 +277,14 @@ def _find_slot_job(cron_jobs: Any, store: Any, slot: str) -> Optional[Dict[str, 
         job = cron_jobs.get_job(job_id)
         if job is not None:
             return job
-    want_mark = _slot_mark(slot)
+    want_mark = RADAR_MARK if slot == "radar" else _slot_mark(slot)
     want_name = SLOTS[slot]
     for job in cron_jobs.list_jobs(include_disabled=True):
         prompt = str(job.get("prompt") or "")
         if want_mark in prompt:
             store.set_meta(meta_key, str(job["id"]))
             return job
-        if job.get("script") == SCRIPT_NAME and job.get("name") == want_name:
+        if slot != "radar" and job.get("script") == SCRIPT_NAME and job.get("name") == want_name:
             store.set_meta(meta_key, str(job["id"]))
             return job
         if slot == "morning" and (LEGACY_JOB_MARK in prompt or prompt.strip() == JOB_MARK):
@@ -322,14 +398,79 @@ def _update_or_recreate(cron_jobs: Any, job: Dict[str, Any], *, name: str, expr:
         return _create_no_agent_job(cron_jobs, name=name, expr=expr, mark=mark)
 
 
+def _create_radar_job(cron_jobs: Any, *, name: str, expr: str, prompt: str) -> Tuple[Dict[str, Any], bool]:
+    """Create the silent background daytime live-radar cron job (`deliver='local'`, `no_agent=False`)."""
+    fields: Dict[str, Any] = dict(
+        prompt=prompt,
+        schedule=expr,
+        name=name,
+        deliver="local",
+        no_agent=False,
+        catch_up=False,
+    )
+    if getattr(cron_jobs, "__name__", "") != "cron.jobs":
+        try:
+            return cron_jobs.create_job(**fields), True
+        except TypeError:
+            return cron_jobs.create_job(prompt=prompt, schedule=expr, name=name, deliver="local"), True
+    try:
+        from cron.scheduler import create_job_with_scheduler_registration as create
+    except Exception:
+        job = cron_jobs.create_job(**fields)
+        return job, _register_with_scheduler(cron_jobs, job)
+    try:
+        return create(**fields), True
+    except Exception as exc:
+        saved = getattr(exc, "job", None) or (exc.args[0] if exc.args and isinstance(exc.args[0], dict) else None)
+        if isinstance(saved, dict) and saved.get("id"):
+            return saved, False
+        raise
+
+
+def _update_or_recreate_radar(
+    cron_jobs: Any, job: Dict[str, Any], *, name: str, expr: str, prompt: str
+) -> Tuple[Dict[str, Any], bool]:
+    updates: Dict[str, Any] = {}
+    if (job.get("schedule") or {}).get("expr") != expr:
+        updates["schedule"] = expr
+    if job.get("name") != name:
+        updates["name"] = name
+    if job.get("prompt") != prompt:
+        updates["prompt"] = prompt
+    if job.get("deliver") != "local":
+        updates["deliver"] = "local"
+    if job.get("no_agent", False):
+        updates["no_agent"] = False
+    if job.get("script"):
+        updates["script"] = None
+    if job.get("catch_up", False):
+        updates["catch_up"] = False
+    if not job.get("enabled", True):
+        updates.update(enabled=True, state="scheduled")
+    if not updates:
+        return job, _register_with_scheduler(cron_jobs, job)
+    try:
+        updated = cron_jobs.update_job(job["id"], updates)
+        result = updated if isinstance(updated, dict) else job
+        return result, _register_with_scheduler(cron_jobs, result)
+    except Exception:
+        logger.debug("hermes-hq-proactive: migrating radar job %s via recreate", job.get("id"), exc_info=True)
+        try:
+            cron_jobs.remove_job(job["id"])
+        except Exception:
+            pass
+        return _create_radar_job(cron_jobs, name=name, expr=expr, prompt=prompt)
+
+
 def reconcile(store: Any, *, cron_jobs: Any = None, home: Optional[Path] = None) -> Dict[str, str]:
-    """Reconcile both `morning` and `midday` no-agent check-in jobs and `<home>/scripts/` script."""
+    """Reconcile `morning`/`midday` check-in jobs and optional silent daytime `radar` job."""
     try:
         cron_jobs = cron_jobs or _cron_jobs()
     except Exception:
         store.set_meta(META_JOB_STATE, "unavailable")
         store.set_meta(META_MIDDAY_STATE, "unavailable")
-        return {"morning": "unavailable", "midday": "unavailable"}
+        store.set_meta(META_RADAR_STATE, "unavailable")
+        return {"morning": "unavailable", "midday": "unavailable", "radar": "unavailable"}
 
     effective_home = home
     if effective_home is None and getattr(cron_jobs, "__name__", "") == "cron.jobs":
@@ -341,20 +482,21 @@ def reconcile(store: Any, *, cron_jobs: Any = None, home: Optional[Path] = None)
                 return _reconcile_inner(store, cron_jobs, home=effective_home)
     except Exception:
         logger.debug("hermes-hq-proactive: check-in jobs not reconciled", exc_info=True)
-        return {"morning": "unavailable", "midday": "unavailable"}
+        return {"morning": "unavailable", "midday": "unavailable", "radar": "unavailable"}
 
 
 def _reconcile_inner(store: Any, cron_jobs: Any, *, home: Optional[Path]) -> Dict[str, str]:
     settings = store.get_settings()
     want_morning = _slot_wanted(settings, "morning")
     want_midday = _slot_wanted(settings, "midday")
+    want_radar = _slot_wanted(settings, "radar")
     if want_morning or want_midday:
         install_script(home)
     else:
         remove_script(home)
 
     states: Dict[str, str] = {}
-    for slot, want in (("morning", want_morning), ("midday", want_midday)):
+    for slot, want in (("morning", want_morning), ("midday", want_midday), ("radar", want_radar)):
         meta_key = META_JOB_ID[slot]
         job = _find_slot_job(cron_jobs, store, slot)
         if not want:
@@ -367,20 +509,32 @@ def _reconcile_inner(store: Any, cron_jobs: Any, *, home: Optional[Path]) -> Dic
             expr = _slot_schedule(settings, slot)
             name = SLOTS[slot]
             mark = _slot_mark(slot)
-            if job is None:
-                job, reg_ok = _create_no_agent_job(cron_jobs, name=name, expr=expr, mark=mark)
-                store.set_meta(meta_key, str(job["id"]))
-                logger.info("hermes-hq-proactive: %s check-in job created (%s)", slot, expr)
+            if slot == "radar":
+                if job is None:
+                    job, reg_ok = _create_radar_job(cron_jobs, name=name, expr=expr, prompt=mark)
+                    store.set_meta(meta_key, str(job["id"]))
+                    logger.info("hermes-hq-proactive: live radar job created (%s)", expr)
+                else:
+                    migrated, reg_ok = _update_or_recreate_radar(cron_jobs, job, name=name, expr=expr, prompt=mark)
+                    if migrated.get("id") and str(migrated["id"]) != str(job.get("id")):
+                        store.set_meta(meta_key, str(migrated["id"]))
             else:
-                migrated, reg_ok = _update_or_recreate(cron_jobs, job, name=name, expr=expr, mark=mark)
-                if migrated.get("id") and str(migrated["id"]) != str(job.get("id")):
-                    store.set_meta(meta_key, str(migrated["id"]))
+                if job is None:
+                    job, reg_ok = _create_no_agent_job(cron_jobs, name=name, expr=expr, mark=mark)
+                    store.set_meta(meta_key, str(job["id"]))
+                    logger.info("hermes-hq-proactive: %s check-in job created (%s)", slot, expr)
+                else:
+                    migrated, reg_ok = _update_or_recreate(cron_jobs, job, name=name, expr=expr, mark=mark)
+                    if migrated.get("id") and str(migrated["id"]) != str(job.get("id")):
+                        store.set_meta(meta_key, str(migrated["id"]))
             states[slot] = "on" if reg_ok else "degraded"
 
     if store.get_meta(META_JOB_STATE) != states["morning"]:
         store.set_meta(META_JOB_STATE, states["morning"])
     if store.get_meta(META_MIDDAY_STATE) != states["midday"]:
         store.set_meta(META_MIDDAY_STATE, states["midday"])
+    if store.get_meta(META_RADAR_STATE) != states["radar"]:
+        store.set_meta(META_RADAR_STATE, states["radar"])
     return states
 
 

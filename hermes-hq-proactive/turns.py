@@ -13,6 +13,8 @@ from typing import Any, Dict, Literal, Optional, Tuple
 
 CHECKIN_JOB_MORNING = "Proactivity"
 CHECKIN_JOB_MIDDAY = "Proactivity midday"
+RADAR_JOB_NAME = "Proactivity live radar"
+RADAR_MARK = "[hermes-hq-proactive:radar]"
 
 # Match Hermes's cron wrapper OR our direct manual check-in envelope.
 # Neither first line contains an inner `]` or newline, so Swift's `Deliveries.swift` collapses it cleanly.
@@ -21,6 +23,7 @@ _CHECKIN_RE = re.compile(
     r'(?:Proactivity )?Check-in(?:\s*\((morning|midday|manual)\))?\s*$',
     re.I,
 )
+_RADAR_RE = re.compile(r'^\[hermes-hq-proactive:radar\]', re.I)
 _NUDGE_RE = re.compile(
     r'^\[Cronjob "Proactivity" output\b[^\]\n]*From the Proactivity plugin:\s*nudge\s+([a-z0-9_-]{4,40})\.?\]',
     re.I,
@@ -40,8 +43,8 @@ STALE_FENCE_SECONDS = 60 * 60.0
 
 @dataclass(frozen=True)
 class Marker:
-    kind: Literal["checkin", "nudge", "legacy_handoff", "card"]
-    slot: str = ""      # morning | midday | manual
+    kind: Literal["checkin", "radar", "nudge", "legacy_handoff", "card"]
+    slot: str = ""      # morning | midday | manual | radar
     ref: str = ""       # hand_off_id or card_id
     action: str = ""    # start | hide
 
@@ -50,13 +53,14 @@ class Marker:
 class FencedTurn:
     turn_id: str
     session_id: str
-    kind: Literal["checkin", "nudge"]
+    kind: Literal["checkin", "radar", "nudge"]
     ref: str            # checkin_id or hand_off_id
     opened_at: float
     last_active_at: float = 0.0
     allowed_calls: int = 0
     blocked_calls: int = 0
     deck_calls: int = 0
+    deny_all: bool = False
 
 
 def assert_bracket_safe(head: str) -> str:
@@ -86,14 +90,22 @@ def nudge_head(hand_off_id: str) -> str:
     )
 
 
+def radar_prompt() -> str:
+    """Cron prompt for the silent background daytime live-radar agent (`deliver='local'`)."""
+    return f"{RADAR_MARK}\nSilent daytime live-radar check. Follow the Proactivity plugin instructions."
+
+
 def parse_marker(user_message: str) -> Optional[Marker]:
-    """Identify whether *user_message* is a Proactivity check-in, nudge, legacy hand-off, or card tap."""
+    """Identify whether *user_message* is a Proactivity check-in, live radar, nudge, legacy hand-off, or card tap."""
     text = (user_message or "").lstrip()
     if not text:
         return None
     m_card = _CARD_RE.match(text)
     if m_card:
         return Marker(kind="card", ref=m_card.group(1), action=m_card.group(2).lower())
+
+    if _RADAR_RE.match(text):
+        return Marker(kind="radar", slot="radar")
 
     m_chk = _CHECKIN_RE.match(text)
     if m_chk:
@@ -144,13 +156,22 @@ class Fence:
         *,
         turn_id: str,
         session_id: str,
-        kind: Literal["checkin", "nudge"],
+        kind: Literal["checkin", "radar", "nudge"],
         ref: str,
+        deny_all: bool = False,
     ) -> FencedTurn:
         now = time.monotonic()
         tid = (turn_id or "").strip()
         sid = (session_id or "").strip()
-        ft = FencedTurn(turn_id=tid, session_id=sid, kind=kind, ref=ref, opened_at=now, last_active_at=now)
+        ft = FencedTurn(
+            turn_id=tid,
+            session_id=sid,
+            kind=kind,
+            ref=ref,
+            opened_at=now,
+            last_active_at=now,
+            deny_all=deny_all,
+        )
         with self._lock:
             self._prune_locked(now)
             if tid:
@@ -199,16 +220,21 @@ class Fence:
         if tid and hasattr(self._store, "find_active_fence_by_turn"):
             row = self._store.find_active_fence_by_turn(tid)
             if row is not None:
+                raw_kind = str(row.get("kind") or "nudge")
+                restored_kind: Literal["checkin", "radar", "nudge"] = (
+                    "radar" if raw_kind == "radar" else ("checkin" if raw_kind == "checkin" else "nudge")
+                )
                 ft = FencedTurn(
                     turn_id=tid,
                     session_id=str(row.get("session_id") or sid),
-                    kind="checkin" if row.get("kind") == "checkin" else "nudge",
+                    kind=restored_kind,
                     ref=str(row.get("ref") or ""),
                     opened_at=now,
                     last_active_at=now,
                     allowed_calls=int(row.get("tool_calls") or 0),
                     blocked_calls=int(row.get("blocked_calls") or 0),
                     deck_calls=int(row.get("deck_calls") or 0),
+                    deny_all=bool(row.get("deny_all")),
                 )
                 with self._lock:
                     self._by_turn[tid] = ft
@@ -218,16 +244,21 @@ class Fence:
         if not tid and sid and hasattr(self._store, "find_active_fence_by_session"):
             row = self._store.find_active_fence_by_session(sid)
             if row is not None:
+                raw_kind = str(row.get("kind") or "nudge")
+                restored_kind = (
+                    "radar" if raw_kind == "radar" else ("checkin" if raw_kind == "checkin" else "nudge")
+                )
                 ft = FencedTurn(
                     turn_id=str(row.get("turn_id") or ""),
                     session_id=sid,
-                    kind="checkin" if row.get("kind") == "checkin" else "nudge",
+                    kind=restored_kind,
                     ref=str(row.get("ref") or ""),
                     opened_at=now,
                     last_active_at=now,
                     allowed_calls=int(row.get("tool_calls") or 0),
                     blocked_calls=int(row.get("blocked_calls") or 0),
                     deck_calls=int(row.get("deck_calls") or 0),
+                    deny_all=bool(row.get("deny_all")),
                 )
                 with self._lock:
                     if ft.turn_id:
@@ -247,7 +278,7 @@ class Fence:
             else:
                 ft.blocked_calls += 1
             counts = (ft.allowed_calls, ft.blocked_calls, ft.deck_calls)
-        if ft.kind == "checkin" and ft.ref and hasattr(self._store, "increment_checkin_calls"):
+        if ft.kind in ("checkin", "radar") and ft.ref and hasattr(self._store, "increment_checkin_calls"):
             try:
                 self._store.increment_checkin_calls(ft.ref, allowed=allowed)
             except Exception:

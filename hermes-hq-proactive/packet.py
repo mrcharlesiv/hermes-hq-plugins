@@ -329,7 +329,17 @@ def build(
     cfg = dict(settings) if settings is not None else store.get_settings()
 
     # Delta window: since last finished check-in (fallback 24h, capped at 72h).
-    last_ck = store.get_last_finished_checkin() if hasattr(store, "get_last_finished_checkin") else None
+    # Morning/midday ignore silent background `radar` rows so radar doesn't clip chat coverage.
+    if hasattr(store, "get_last_finished_checkin"):
+        try:
+            if slot == "radar":
+                last_ck = store.get_last_finished_checkin()
+            else:
+                last_ck = store.get_last_finished_checkin(slots=("morning", "midday", "manual"))
+        except TypeError:
+            last_ck = store.get_last_finished_checkin()
+    else:
+        last_ck = None
     last_dt = policy.parse_iso((last_ck or {}).get("finished_at") or (last_ck or {}).get("started_at"))
     floor_dt = now_utc - timedelta(hours=72)
     default_since = now_utc - timedelta(hours=24)
@@ -442,3 +452,38 @@ def render_checkin_context(
     )
     body = pkt.render(max_chars=MAX_PACKET_CHARS)
     return f"{instr}\n\n--- Pre-fetched local context ---\n{body}"
+
+
+def render_radar_context(
+    pkt: Packet,
+    *,
+    settings: Mapping[str, Any],
+    max_calls: int = 6,
+) -> str:
+    """Compose the silent daytime live-radar prompt (`deliver='local'`)."""
+    cli_on = bool(settings.get("cli_read_enabled", False))
+    cli_progs = cli_read.available_programs(settings.get("cli_read_programs")) if cli_on else ()
+    src_line = ", ".join(pkt.sources) if pkt.sources else "your connected read-only tools"
+    cli_line = (
+        f" Read-only CLI lookups (`proactive_cli_read`) are also enabled for: {', '.join(cli_progs)}."
+        if (cli_on and cli_progs)
+        else ""
+    )
+    instr = (
+        "[Proactivity Silent Daytime Live Radar]\n"
+        "You are running a SILENT background radar check (read-only). Nothing you write in this reply "
+        "is sent to the user's chat.\n"
+        f"- Tool budget: at most {max_calls} quick read-only checks across {src_line}.{cli_line}\n"
+        "- Look ONLY for genuinely time-sensitive or urgent developments since the last check: a meeting "
+        "moved/canceled/starting soon today, an urgent email/DM/approval blocking someone, an outage, "
+        "or an unexpected deadline.\n"
+        "- DEFAULT IS SILENT. Do NOT alert for newsletters, automated receipts, routine FYI threads, "
+        "topics the user hid, or anything already covered by open tasks / recent cards below.\n"
+        "- Do NOT send, edit, reply, book, pay, post, or delete anything.\n"
+        "- If you find something that truly needs the user's attention NOW, call `proactive_radar_alert` "
+        "ONCE with a crisp title, 1-2 sentence summary, exact source citation (e.g. 'Gmail · 10:40 AM' or "
+        "'Calendar · Today 1:00 PM'), short topic, and optional concrete action_prompt, then reply ALERTED.\n"
+        "- If nothing urgent needs attention right now, call NO alert tool and reply with exactly: SILENT"
+    )
+    body = pkt.render(max_chars=4200)
+    return f"{instr}\n\n--- Known local context (do not repeat) ---\n{body}"
