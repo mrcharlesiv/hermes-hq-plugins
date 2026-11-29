@@ -517,13 +517,13 @@ def announce_deck_cards() -> Dict[str, Any]:
 
 
 @router.get("/tasks/states")
-def get_task_states() -> Dict[str, Any]:
+def get_task_states(limit: int = 500) -> Dict[str, Any]:
     st = _store()
     return {
         "ok": True,
         "deckCards": True,
         "deckCardsShown": st.deck_cards_enabled(),
-        "states": st.get_deck_task_states(limit=500),
+        "states": st.get_deck_task_states(limit=limit),
     }
 
 

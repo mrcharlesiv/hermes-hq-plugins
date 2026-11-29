@@ -246,7 +246,8 @@ CREATE TABLE IF NOT EXISTS deck_tasks (
     expires_at TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT NOT NULL,
-    answered_at TEXT
+    answered_at TEXT,
+    executed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_deck_tasks_status ON deck_tasks(status, created_at DESC);
 
@@ -328,6 +329,7 @@ _ADDED_COLUMNS = (
     ("deck_tasks", "source", "TEXT NOT NULL DEFAULT ''"),
     ("deck_tasks", "checkin_id", "TEXT"),
     ("deck_tasks", "expires_at", "TEXT"),
+    ("deck_tasks", "executed_at", "TEXT"),
     ("hand_offs", "tool_calls", "INTEGER NOT NULL DEFAULT 0"),
     ("hand_offs", "blocked_calls", "INTEGER NOT NULL DEFAULT 0"),
     ("hand_offs", "deck_calls", "INTEGER NOT NULL DEFAULT 0"),
@@ -2622,8 +2624,8 @@ class ProactiveStore:
                     INSERT INTO deck_tasks(
                         card_id, offer_id, loop_id, category, icon, title, pitch,
                         action_prompt, topic_key, source, checkin_id, expires_at,
-                        status, created_at, answered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+                        status, created_at, answered_at, executed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL)
                     ON CONFLICT(card_id) DO UPDATE SET
                         offer_id=COALESCE(excluded.offer_id, deck_tasks.offer_id),
                         loop_id=COALESCE(excluded.loop_id, deck_tasks.loop_id),
@@ -2638,7 +2640,8 @@ class ProactiveStore:
                         expires_at=excluded.expires_at,
                         status='pending',
                         created_at=excluded.created_at,
-                        answered_at=NULL
+                        answered_at=NULL,
+                        executed_at=NULL
                     """,
                     (
                         card_id[:32],
@@ -2765,8 +2768,16 @@ class ProactiveStore:
         actor: str = "chat",
         now: Optional[datetime] = None,
         require_existing: bool = False,
+        claim_execution: bool = False,
     ) -> tuple[Optional[Dict[str, Any]], bool]:
-        """Atomically transition a deck task and update taste in ONE SQLite `BEGIN IMMEDIATE` txn."""
+        """Atomically transition a deck task and update taste in ONE SQLite `BEGIN IMMEDIATE` txn.
+
+        When ``claim_execution=True`` (used by ``pre_llm_call`` before injecting a card's execution
+        plan), the claim tracks one-shot execution via ``executed_at``. This lets a native client's
+        ``POST /tasks/{id}/start`` sync call mark ``status='started'`` before the chat trigger turn
+        arrives without blocking legitimate execution OR double-counting taste, while still rejecting
+        unknown/forged/stub cards and duplicate replays.
+        """
         act = (action or "").strip().lower()
         if act in ("start", "started", "accept"):
             new_status = "started"
@@ -2783,7 +2794,8 @@ class ProactiveStore:
         if not cid:
             raise ValueError("card_id is required")
 
-        changed = False
+        status_changed = False
+        claimed = False
         taste_mod = _taste_module()
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
@@ -2793,7 +2805,23 @@ class ProactiveStore:
                     existing = dict(existing_row) if existing_row is not None else None
                     cur_status = str(existing.get("status") or "") if existing else ""
 
-                    if existing is None:
+                    if claim_execution:
+                        # Reject unknown/forged IDs and empty REST stub rows with no stored card title.
+                        if existing is None or not str(existing.get("title") or "").strip():
+                            conn.rollback()
+                            return None, False
+                        if existing.get("executed_at"):
+                            conn.rollback()
+                            return existing, False
+                        cur = conn.execute(
+                            "UPDATE deck_tasks SET status='started', answered_at=COALESCE(answered_at, ?), "
+                            "executed_at=? WHERE card_id=? AND executed_at IS NULL",
+                            (now_iso, now_iso, cid),
+                        )
+                        updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
+                        claimed = cur.rowcount == 1
+                        status_changed = claimed and (cur_status != "started")
+                    elif existing is None:
                         if require_existing:
                             conn.rollback()
                             return None, False
@@ -2803,25 +2831,21 @@ class ProactiveStore:
                             (cid, new_status, now_iso, now_iso),
                         )
                         updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
-                        changed = True
+                        status_changed = True
+                        claimed = True
                     elif cur_status == new_status or (cur_status == "started" and new_status == "hidden"):
                         updated = existing
                     else:
                         # Conditional SQL guard prevents stale cross-process `hide` from overwriting `started`.
-                        if new_status == "hidden":
-                            cur = conn.execute(
-                                "UPDATE deck_tasks SET status=?, answered_at=? WHERE card_id=? AND status <> 'started'",
-                                (new_status, now_iso, cid),
-                            )
-                        else:
-                            cur = conn.execute(
-                                "UPDATE deck_tasks SET status=?, answered_at=? WHERE card_id=? AND status <> 'started'",
-                                (new_status, now_iso, cid),
-                            )
+                        cur = conn.execute(
+                            "UPDATE deck_tasks SET status=?, answered_at=? WHERE card_id=? AND status <> 'started'",
+                            (new_status, now_iso, cid),
+                        )
                         updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
-                        changed = cur.rowcount == 1
+                        status_changed = cur.rowcount == 1
+                        claimed = status_changed
 
-                    if changed and taste_mod is not None and (updated.get("topic_key") or updated.get("title")):
+                    if status_changed and taste_mod is not None and (updated.get("topic_key") or updated.get("title")):
                         tkey = str(updated.get("topic_key") or "") or taste_mod.topic_key(
                             str(updated.get("title") or ""),
                             category=str(updated.get("category") or ""),
@@ -2878,7 +2902,7 @@ class ProactiveStore:
                     conn.rollback()
                     raise
 
-        if changed and updated is not None:
+        if status_changed and updated is not None:
             offer_id = updated.get("offer_id")
             if offer_id:
                 try:
@@ -2901,7 +2925,7 @@ class ProactiveStore:
                 outcome=new_status,
                 details={"card_id": cid, "offer_id": offer_id},
             )
-        return updated, changed
+        return updated, claimed
 
     def claim_deck_task_start(
         self,
@@ -2910,11 +2934,13 @@ class ProactiveStore:
         actor: str = "chat",
         now: Optional[datetime] = None,
     ) -> tuple[Optional[Dict[str, Any]], bool]:
-        """Atomically claim a stored deck task for Start. Returns ``(task_row, claimed)``.
+        """Atomically claim a stored deck task for one-shot Start execution.
 
-        Returns ``(None, False)`` for unknown/forged card IDs and ``(row, False)`` if already started.
+        Returns ``(None, False)`` for unknown/forged/stub card IDs and ``(row, False)`` if already executed.
         """
-        return self._apply_deck_task_response(card_id, "start", actor=actor, now=now, require_existing=True)
+        return self._apply_deck_task_response(
+            card_id, "start", actor=actor, now=now, require_existing=True, claim_execution=True
+        )
 
     def respond_deck_task(
         self,
