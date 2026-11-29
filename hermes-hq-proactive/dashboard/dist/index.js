@@ -1,6 +1,12 @@
 /* hermes-hq-proactive (Beta): the plugin's page.
  * Uses window.__HERMES_PLUGIN_SDK__ so the same file runs in Hermes Desktop and in the
  * Hermes HQ app (iPhone and Mac) with no build step.
+ *
+ * How the page is laid out (0.6.0-beta.2):
+ *   - One short top row: the name, one line saying what happens next, and the switch.
+ *   - Four tabs as one segmented control that always fits a phone.
+ *   - Every tab is groups of plain rows on one card, the way a settings screen reads.
+ *     No boxes inside boxes; a list comes before the form that adds to it.
  */
 (function () {
   "use strict";
@@ -13,21 +19,7 @@
   const React = SDK.React;
   const h = React.createElement;
   const { useState, useEffect, useCallback, useMemo, useToast } = SDK.hooks;
-  const {
-    Card,
-    CardHeader,
-    CardTitle,
-    CardDescription,
-    CardContent,
-    Badge,
-    Button,
-    Checkbox,
-    Input,
-    Label,
-    Select,
-    SelectOption,
-    Toast,
-  } = SDK.components;
+  const { Badge, Button, Input, Label, Select, SelectOption, Toast } = SDK.components;
   const { isoTimeAgo } = SDK.utils;
 
   // The words the page uses. One name per thing, everywhere.
@@ -53,7 +45,7 @@
     commitment: "Said I would",
   };
 
-  const STATUS_LABELS = { open: "Open", snoozed: "Snoozed", resolved: "Done", dropped: "Dropped", all: "All" };
+  const STATUS_LABELS = { open: "Open", snoozed: "Snoozed", resolved: "Done", dropped: "Dropped" };
 
   const CLOSED_BY = {
     user: "you",
@@ -99,22 +91,22 @@
   const CHECKIN_SLOT_LABELS = {
     morning: "Morning check-in",
     midday: "Midday check-in",
-    manual: "Manual check-in",
-    radar: "Live radar",
+    manual: "Check-in you started",
+    radar: "Daytime radar",
   };
 
   const CHECKIN_OUTCOME_LABELS = {
-    said: { label: "Posted", tone: "default" },
-    alerted: { label: "Alerted", tone: "default" },
-    quiet: { label: "Quiet", tone: "secondary" },
-    silent: { label: "Quiet", tone: "secondary" },
-    running: { label: "Running", tone: "warning" },
+    said: { label: "Posted", tone: "success" },
+    alerted: { label: "Alerted you", tone: "warning" },
+    quiet: { label: "Nothing to say", tone: "secondary" },
+    silent: { label: "Nothing to say", tone: "secondary" },
+    running: { label: "Running", tone: "default" },
     timed_out: { label: "Timed out", tone: "secondary" },
   };
 
   const DECK_STATUS_LABELS = {
-    pending: { label: "Waiting", tone: "default" },
-    started: { label: "Started", tone: "default" },
+    pending: { label: "Waiting on you", tone: "default" },
+    started: { label: "Started", tone: "success" },
     hidden: { label: "Hidden", tone: "secondary" },
     expired: { label: "Expired", tone: "secondary" },
   };
@@ -135,7 +127,7 @@
     taste_reset: "Reset",
     sweep_completed: "Check",
     sweep_quiet: "Check",
-    deck_offered: "Task deck",
+    deck_offered: "Task cards",
     deck_task_started: "Started",
     deck_task_hidden: "Hidden",
     scout_started: "Check-in",
@@ -168,14 +160,9 @@
     ["pattern_detection_enabled", "Notice requests you repeat", "After the same multi-step request three times, suggests making it a skill or a scheduled job."],
   ];
 
-  // Where finds go right now, in the few words a stat tile has room for.
-  function whereWords(inbox) {
-    if (inbox && inbox.to_chat) return "The bot messages you";
-    if (inbox && inbox.to_ideas) return "Shown in Tasks › Ideas";
-    return "Shown on this page";
-  }
+  const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-  // What the 24-hour tile counts: messages when finds are said in the chat, finds otherwise.
+  // What the 24-hour row counts: messages when finds are said in the chat, finds otherwise.
   function usageFor(st) {
     const b = st.budgets || {};
     if (st.inbox && st.inbox.to_chat && b.messages_limit_24h !== undefined) {
@@ -215,6 +202,34 @@
     }
   }
 
+  // "08:00" as the person's own clock writes it: "8:00 AM" or "08:00".
+  function clockWords(hm) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(hm || "").trim());
+    if (!m) return String(hm || "");
+    try {
+      return new Date(2000, 0, 1, Number(m[1]), Number(m[2])).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    } catch (_err) {
+      return String(hm);
+    }
+  }
+
+  // "Today", "Yesterday", or "Thu, Nov 26": the heading over one day of activity.
+  function dayHeading(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const day = function (x) { return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(); };
+    const diff = Math.round((day(new Date()) - day(d)) / 86400000);
+    if (diff === 0) return "Today";
+    if (diff === 1) return "Yesterday";
+    return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  }
+
+  function timeOfDay(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  }
+
   // Resolves true only when the text really reached the clipboard.
   function copyText(text) {
     try {
@@ -230,30 +245,73 @@
     return Promise.resolve(false);
   }
 
-  function briefJobLine(st) {
+  function morningTime(cfg) {
+    return cfg.checkin_time || (String(cfg.brief_hour !== undefined ? cfg.brief_hour : 8).padStart(2, "0") + ":00");
+  }
+
+  function morningOn(cfg) {
+    return cfg.morning_checkin !== undefined ? !!cfg.morning_checkin : !!cfg.daily_brief_enabled;
+  }
+
+  // The weekday on the Hermes clock, 0 = Sunday. The phone may be in another time zone.
+  function hermesWeekday(timezone) {
+    try {
+      const name = new Date().toLocaleDateString("en-US", { weekday: "long", timeZone: timezone || undefined });
+      const idx = WEEKDAYS.indexOf(name);
+      if (idx !== -1) return idx;
+    } catch (_err) {
+      /* fall through */
+    }
+    return new Date().getDay();
+  }
+
+  // The next scheduled check-in in words: { when: "Tomorrow, 8:00 AM", what: "Morning check-in" }.
+  function nextCheckin(st) {
     const cfg = st.settings || {};
-    const morningOn = cfg.morning_checkin !== undefined ? !!cfg.morning_checkin : !!cfg.daily_brief_enabled;
-    const middayOn = !!cfg.midday_checkin;
-    const time = cfg.checkin_time || (String(cfg.brief_hour !== undefined ? cfg.brief_hour : 8) + ":00");
-    const days = cfg.checkin_days === "weekdays" ? " on weekdays" : "";
-    const parts = [];
-    if (!morningOn) {
-      parts.push("The morning check-in is off.");
-    } else if (st.brief_job === "unavailable") {
-      parts.push("The morning check-in could not be scheduled on this Hermes, so it is only shown here.");
-    } else if (st.brief_job === "on") {
-      parts.push("Morning check-in is posted in this bot's chat at " + time + days + ".");
-    } else {
-      parts.push("Morning check-in will be posted in this bot's chat at " + time + days + ".");
+    const slots = [];
+    if (morningOn(cfg) && st.brief_job !== "unavailable") {
+      slots.push({ time: morningTime(cfg), weekdaysOnly: cfg.checkin_days === "weekdays", what: "Morning check-in" });
     }
-    if (middayOn) {
-      parts.push("Midday check-in at " + (cfg.midday_time || "13:00") + " on weekdays.");
+    if (cfg.midday_checkin) {
+      slots.push({ time: cfg.midday_time || "13:00", weekdaysOnly: true, what: "Midday check-in" });
     }
-    const radarHours = Number(cfg.live_radar_hours || 0);
-    if (radarHours > 0) {
-      parts.push("Silent daytime live radar runs every " + radarHours + " hours and only messages you if something urgent comes up.");
+    if (slots.length === 0) return null;
+    const pad = function (hm) { return String(hm).length === 4 ? "0" + hm : String(hm); };
+    slots.sort(function (a, b) { return pad(a.time) < pad(b.time) ? -1 : 1; });
+    const now = pad(st.local_time || "00:00");
+    const today = hermesWeekday(st.timezone);
+    for (let offset = 0; offset < 8; offset += 1) {
+      const weekday = (today + offset) % 7;
+      for (let i = 0; i < slots.length; i += 1) {
+        const slot = slots[i];
+        if (slot.weekdaysOnly && (weekday === 0 || weekday === 6)) continue;
+        if (offset === 0 && pad(slot.time) <= now) continue;
+        const dayName = offset === 0 ? "Today" : offset === 1 ? "Tomorrow" : WEEKDAYS[weekday];
+        return { when: dayName + ", " + clockWords(slot.time), what: slot.what };
+      }
     }
-    return parts.join(" ");
+    return null;
+  }
+
+  // The one line under the name: what happens next.
+  function headLine(st) {
+    if (!st.enabled) return "Off. Nothing is read, noted or sent.";
+    const next = nextCheckin(st);
+    if (st.quiet_hours_active) {
+      return next ? "Quiet hours now. Next check-in " + lowerFirst(next.when) + "." : "Quiet hours now.";
+    }
+    if (next) return "Next check-in " + lowerFirst(next.when) + ", in this bot's chat.";
+    return "On. No check-in is scheduled.";
+  }
+
+  function lowerFirst(text) {
+    return /^(Today|Tomorrow)/.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text;
+  }
+
+  // "Checked: read 4 new messages…" reads better after "Last check 7m ago." without its first word.
+  function checkWords(summary) {
+    const text = String(summary || "").replace(/^Checked:\s*/i, "");
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
   }
 
   function checkLine(result) {
@@ -262,133 +320,250 @@
     return result.summary || "Checked.";
   }
 
-  function ToggleSwitch({ checked, disabled, label, onToggle }) {
+  // ---- Small pieces every tab is built from ------------------------------------------------
+
+  function Chevron({ open }) {
+    return h(
+      "svg",
+      { className: "hq-pro-chevron" + (open ? " is-open" : ""), viewBox: "0 0 12 12", "aria-hidden": "true" },
+      h("path", { d: "M4.5 2.5 8 6l-3.5 3.5" })
+    );
+  }
+
+  // A switch that reads and moves like the system's.
+  function Switch({ checked, disabled, label, onChange }) {
     return h(
       "button",
       {
         type: "button",
         role: "switch",
         "aria-checked": !!checked,
+        "aria-label": label,
         disabled: !!disabled,
-        className: "hq-pro-switch",
-        onClick: onToggle,
+        className: "hq-pro-switch" + (checked ? " is-on" : ""),
+        onClick: function () { onChange(!checked); },
       },
-      h(
-        "span",
-        { className: "hq-pro-track" + (checked ? " is-on" : "") },
-        h("span", { className: "hq-pro-thumb" })
-      ),
-      h("span", null, label || (checked ? "On" : "Off"))
+      h("span", { className: "hq-pro-thumb" })
     );
   }
 
-  function OffExplainer({ saving, onEnable }) {
+  // One row of choices that always fits the width: the page's tabs, and a list's filter.
+  function Segmented({ options, value, onChange, label, small }) {
     return h(
-      Card,
-      null,
-      h(
-        CardHeader,
-        null,
-        h(CardTitle, null, "Proactivity is off"),
-        h(
-          CardDescription,
-          null,
-          "While it is off, nothing is added to your chats, the bot has none of these tools, and no checks run."
-        )
-      ),
-      h(
-        CardContent,
-        { className: "hq-pro-off-card" },
-        h(
-          "div",
-          { className: "hq-pro-tier-list" },
-          h(
+      "div",
+      { className: "hq-pro-seg" + (small ? " is-small" : ""), role: "tablist", "aria-label": label },
+      options.map(function (opt) {
+        const active = value === opt[0];
+        return h(
+          "button",
+          {
+            key: opt[0],
+            type: "button",
+            role: "tab",
+            "aria-selected": active,
+            className: "hq-pro-seg-item" + (active ? " is-active" : ""),
+            onClick: function () { onChange(opt[0]); },
+          },
+          opt[1],
+          opt[2] !== undefined ? h("span", { className: "hq-pro-seg-count" }, " " + opt[2]) : null
+        );
+      })
+    );
+  }
+
+  // A titled group: a small heading, one card of rows, and an optional quiet line under it.
+  function Group({ title, count, action, foot, children }) {
+    return h(
+      "section",
+      { className: "hq-pro-group" },
+      title || action
+        ? h(
             "div",
-            { className: "hq-pro-tier-box" },
-            h("strong", null, "Keeps track"),
-            h("p", null, "Notes what is left open in your own chats with this bot: what you said you would do, what you are waiting on, and what the bot said it would come back to. It closes them when the chat shows they got done.")
-          ),
-          h(
-            "div",
-            { className: "hq-pro-tier-box" },
-            h("strong", null, "Suggests"),
-            h("p", null, "When something is due or has gone quiet, the bot looks into it and messages you in its chat with what it found. A short brief is posted there each morning.")
-          ),
-          h(
-            "div",
-            { className: "hq-pro-tier-box" },
-            h("strong", null, "Only reads and suggests"),
-            h("p", null, "Nothing is sent, booked, paid, posted or deleted without you. What you keep turning down is suggested less.")
+            { className: "hq-pro-group-head" },
+            h(
+              "h2",
+              { className: "hq-pro-group-title" },
+              title,
+              count !== undefined && count !== null ? h("span", { className: "hq-pro-count" }, " " + count) : null
+            ),
+            action || null
           )
-        ),
+        : null,
+      children,
+      foot ? h("p", { className: "hq-pro-foot" }, foot) : null
+    );
+  }
+
+  function CardBox({ className, children }) {
+    return h("div", { className: "hq-pro-card" + (className ? " " + className : "") }, children);
+  }
+
+  // A fact or a setting: words on the left, a value or a control on the right.
+  function Row({ title, sub, children, stacked, indent }) {
+    return h(
+      "div",
+      { className: "hq-pro-row" + (stacked ? " is-stacked" : "") + (indent ? " is-indent" : "") },
+      h(
+        "div",
+        { className: "hq-pro-row-copy" },
+        h("div", { className: "hq-pro-row-title" }, title),
+        sub ? h("div", { className: "hq-pro-row-sub" }, sub) : null
+      ),
+      children !== undefined && children !== null ? h("div", { className: "hq-pro-row-ctl" }, children) : null
+    );
+  }
+
+  // A short list of choices that sits at the end of a row.
+  function Pick({ value, options, onChange, label }) {
+    return h(
+      "span",
+      { className: "hq-pro-pick" },
+      h(
+        "select",
+        { value: String(value), "aria-label": label, onChange: function (e) { onChange(e.target.value); } },
+        options.map(function (opt) {
+          return h("option", { key: opt[0], value: opt[0] }, opt[1]);
+        })
+      ),
+      h("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" }, h("path", { d: "M3 4.5 6 7.5l3-3" }))
+    );
+  }
+
+  function TimeField({ value, label, onChange }) {
+    return h("input", {
+      type: "time",
+      className: "hq-pro-time",
+      "aria-label": label,
+      value: value || "",
+      onChange: function (e) { onChange(e.target.value); },
+    });
+  }
+
+  function NumberField({ value, min, max, label, onChange }) {
+    return h("input", {
+      type: "number",
+      inputMode: "numeric",
+      className: "hq-pro-num",
+      "aria-label": label,
+      min: min,
+      max: max,
+      value: value === undefined || value === null ? "" : String(value),
+      onChange: function (e) { onChange(e.target.value); },
+    });
+  }
+
+  // The small line under a title: tags first, then plain facts as one run of text, so a
+  // long line wraps like a sentence and never leaves a lone dot at the start of a row.
+  function Meta({ tags, facts }) {
+    const words = (facts || []).filter(Boolean).join(" · ");
+    return h(
+      "div",
+      { className: "hq-pro-meta" },
+      tags || null,
+      words ? h("span", null, words) : null
+    );
+  }
+
+  function Empty({ children }) {
+    return h("p", { className: "hq-pro-empty" }, children);
+  }
+
+  // ---- Off ---------------------------------------------------------------------------------
+
+  function OffExplainer({ saving, onEnable }) {
+    const points = [
+      ["Keeps track", "Notes what is left open in your own chats with this bot: what you said you would do, what you are waiting on, and what the bot said it would come back to. It closes them when the chat shows they got done."],
+      ["Speaks up", "When something is due or has gone quiet, the bot looks into it and messages you in its chat with what it found. A short check-in is posted there each morning."],
+      ["Only reads and suggests", "Nothing is sent, booked, paid, posted or deleted without you. What you keep turning down is suggested less."],
+    ];
+    return h(
+      Group,
+      {
+        title: "What it does when it is on",
+        foot: "While it is off, nothing is added to your chats, the bot has none of these tools, and no checks run.",
+      },
+      h(
+        CardBox,
+        null,
+        points.map(function (point, idx) {
+          return h(
+            "div",
+            { key: idx, className: "hq-pro-point" },
+            h("span", { className: "hq-pro-point-mark", "aria-hidden": "true" }, String(idx + 1)),
+            h(
+              "div",
+              { className: "hq-pro-row-copy" },
+              h("div", { className: "hq-pro-row-title" }, point[0]),
+              h("div", { className: "hq-pro-row-sub" }, point[1])
+            )
+          );
+        }),
         h(
           "div",
-          { className: "hq-pro-actions" },
-          h(Button, { disabled: saving, onClick: onEnable }, saving ? "Turning on…" : "Turn On Proactivity (Beta)")
+          { className: "hq-pro-card-actions" },
+          h(Button, { className: "hq-pro-wide", disabled: saving, onClick: onEnable }, saving ? "Turning on…" : "Turn On Proactivity (Beta)")
         )
       )
     );
   }
 
-  function SuggestionCard({ offer, busy, onRespond, onCopied }) {
-    const inIdeas = offer.delivered_to === "ideas";
+  // ---- Today -------------------------------------------------------------------------------
+
+  // Where a find stands, in the one tag it gets.
+  function findState(offer) {
+    if (offer.delivered_to === "ideas") return { label: "In Tasks › Ideas", tone: "default" };
+    if (offer.delivered_to === "chat") return { label: offer.said_at ? "Said in the bot's chat" : "Next message", tone: "default" };
+    if (offer.delivered_to === "checkin") return { label: "Next check-in", tone: "default" };
+    return null;
+  }
+
+  function findNote(offer) {
+    if (offer.delivered_to === "ideas") {
+      return "Open Tasks › Ideas in the app to act on this. Add puts it on your list; Add & Start has the bot do it.";
+    }
+    if (offer.delivered_to === "checkin") return "Saved for the next check-in in the bot's chat.";
+    if (offer.delivered_to === "chat" && offer.said_at) {
+      return "The bot messaged you about this " + ago(offer.said_at) + ". Saying whether it helped makes this kind come up more or less often.";
+    }
+    if (offer.delivered_to === "chat") return "The bot will look into this and message you at the next check.";
+    return "Marking it done only records your answer. Nothing is sent or changed.";
+  }
+
+  function FindItem({ offer, busy, onRespond, onCopied }) {
     const inChat = offer.delivered_to === "chat";
-    const inCheckin = offer.delivered_to === "checkin";
     const said = inChat && !!offer.said_at;
-    const elsewhere = inIdeas || inChat || inCheckin;   // acted on somewhere else, so this page only reports it
+    const elsewhere = inChat || offer.delivered_to === "ideas" || offer.delivered_to === "checkin";   // acted on somewhere else, so this page only reports it
+    const state = findState(offer);
     return h(
       "div",
       { className: "hq-pro-item" },
-      h(
-        "div",
-        { className: "hq-pro-item-head" },
-        h("span", { className: "hq-pro-item-title" }, offer.title),
-        h(
-          "div",
-          { className: "hq-pro-meta" },
-          inIdeas ? h(Badge, { tone: "default" }, "In Tasks › Ideas") : null,
-          inChat ? h(Badge, { tone: "default" }, said ? "Said in the bot's chat" : "Next message") : null,
-          inCheckin ? h(Badge, { tone: "secondary" }, "Next check-in") : null,
-          offer.tier >= 2 ? h(Badge, { tone: "warning" }, "Time-sensitive") : null,
-          offer.tier === 0 ? h(Badge, { tone: "secondary" }, "Kept for the brief") : null,
-          h(Badge, { tone: "secondary" }, CATEGORY_LABELS[offer.category] || offer.category),
-          h("span", null, ago(offer.created_at))
-        )
-      ),
-      h("p", { className: "hq-pro-text" }, offer.summary),
-      offer.why ? h("div", { className: "hq-pro-meta" }, "Why now: " + offer.why) : null,
+      h("div", { className: "hq-pro-item-title" }, offer.title),
+      h(Meta, {
+        tags: [
+          state ? h(Badge, { key: "state", tone: state.tone }, state.label) : null,
+          offer.tier >= 2 ? h(Badge, { key: "tier", tone: "warning" }, "Time-sensitive") : null,
+          offer.tier === 0 ? h(Badge, { key: "kept", tone: "secondary" }, "Kept for the check-in") : null,
+        ],
+        facts: [CATEGORY_LABELS[offer.category] || offer.category, ago(offer.created_at)],
+      }),
+      offer.summary ? h("p", { className: "hq-pro-text" }, offer.summary) : null,
       offer.draft_content ? h("pre", { className: "hq-pro-draft" }, offer.draft_content) : null,
-      offer.suggested_action ? h("div", { className: "hq-pro-meta" }, "Next: " + offer.suggested_action) : null,
-      inIdeas
-        ? h(
-            "div",
-            { className: "hq-pro-note" },
-            "Open Tasks › Ideas in the app to act on this. Add puts it on your list; Add & Start has the bot do it."
-          )
-        : inCheckin
-          ? h("div", { className: "hq-pro-note" }, "Saved for the next Chief-of-Staff check-in in the bot's chat.")
-          : said
-            ? h(
-                "div",
-                { className: "hq-pro-note" },
-                "The bot messaged you about this " + ago(offer.said_at) + ". Saying whether it helped makes this kind come up more or less often."
-              )
-            : inChat
-              ? h("div", { className: "hq-pro-note" }, "The bot will look into this and message you at the next check.")
-              : h("div", { className: "hq-pro-note" }, "Marking it done only records your answer. Nothing is sent or changed."),
+      offer.suggested_action ? h("p", { className: "hq-pro-note" }, "Next: " + offer.suggested_action) : null,
+      h("p", { className: "hq-pro-note" }, (offer.why ? "Why now: " + offer.why + " " : "") + findNote(offer)),
       h(
         "div",
         { className: "hq-pro-actions" },
         said
-          ? h(Button, { disabled: busy, onClick: function () { onRespond(offer.id, "accept"); } }, "It Helped")
+          ? h(Button, { size: "sm", disabled: busy, onClick: function () { onRespond(offer.id, "accept"); } }, "It Helped")
           : null,
         elsewhere
           ? null
-          : h(Button, { disabled: busy, onClick: function () { onRespond(offer.id, "accept"); } }, "Mark Done"),
+          : h(Button, { size: "sm", disabled: busy, onClick: function () { onRespond(offer.id, "accept"); } }, "Mark Done"),
         !elsewhere && offer.draft_content
           ? h(
               Button,
               {
+                size: "sm",
                 outlined: true,
                 disabled: busy,
                 onClick: function () {
@@ -406,12 +581,19 @@
           ? null
           : h(
               Button,
-              { outlined: true, disabled: busy, onClick: function () { onRespond(offer.id, "snooze", 24); } },
+              { size: "sm", outlined: true, disabled: busy, onClick: function () { onRespond(offer.id, "snooze", 24); } },
               "Snooze a Day"
             ),
         h(
           Button,
-          { ghost: true, destructive: true, disabled: busy, onClick: function () { onRespond(offer.id, "dismiss"); } },
+          {
+            size: "sm",
+            outlined: true,
+            destructive: true,
+            className: "hq-pro-soft",
+            disabled: busy,
+            onClick: function () { onRespond(offer.id, "dismiss"); },
+          },
           said ? "Not Helpful" : "Dismiss"
         )
       )
@@ -422,12 +604,15 @@
     const [preview, setPreview] = useState(null);
     const [previewLoading, setPreviewLoading] = useState(false);
 
-    const brief = overview.brief;
     const st = overview.status;
+    const cfg = st.settings || {};
     const pending = overview.pending_offers || [];
     const checkins = overview.checkins || [];
     const deckTasks = overview.deck_tasks || [];
     const lastCheck = st.last_check;
+    const next = nextCheckin(st);
+    const usage = usageFor(st);
+    const radarHours = Number(cfg.live_radar_hours || 0);
 
     const togglePreview = function () {
       if (preview !== null) {
@@ -441,153 +626,133 @@
       });
     };
 
+    const nextSub = !next
+      ? st.brief_job === "unavailable" && morningOn(cfg)
+        ? "The morning check-in could not be scheduled on this Hermes."
+        : "Turn one on in Settings."
+      : next.what + ", posted in this bot's chat." + (st.brief_job === "on" || next.what !== "Morning check-in" ? "" : " It is scheduled the next time Hermes starts.");
+
     return h(
       "div",
-      { className: "hq-pro-section" },
+      { className: "hq-pro-tab" },
       h(
-        Card,
-        null,
+        Group,
+        {
+          foot: checking
+            ? "Checking now. This can take a minute; you can leave this page."
+            : lastCheck && lastCheck.summary
+              ? "Last check " + ago(lastCheck.at) + ". " + checkWords(lastCheck.summary)
+              : "No check has run yet.",
+        },
         h(
-          CardHeader,
+          CardBox,
           null,
           h(
+            Row,
+            { title: "Next check-in", sub: nextSub },
+            h("span", { className: "hq-pro-value" }, next ? next.when : "None")
+          ),
+          radarHours > 0
+            ? h(
+                Row,
+                { title: "Daytime radar", sub: "Looks quietly and only messages you if something urgent comes up." },
+                h("span", { className: "hq-pro-value" }, "Every " + radarHours + " hours")
+              )
+            : null,
+          h(
+            Row,
+            { title: usage.label, sub: "Your limit is " + usage.limit + " a day." },
+            h("span", { className: "hq-pro-value" }, usage.used + " of " + usage.limit)
+          ),
+          h(
+            Row,
+            { title: "Quiet hours", sub: st.quiet_hours_active ? "On now: the bot does not message you." : null },
+            h("span", { className: "hq-pro-value" }, clockWords(cfg.quiet_start) + " – " + clockWords(cfg.quiet_end))
+          ),
+          h(
             "div",
-            { className: "hq-pro-item-head" },
-            h(
-              "div",
-              null,
-              h(CardTitle, null, brief && dayWords(brief.brief_date) ? "Today's check-in · " + dayWords(brief.brief_date) : "Today's check-in"),
-              h(CardDescription, null, briefJobLine(st))
-            ),
-            h(
-              "div",
-              { className: "hq-pro-actions" },
-              h(Button, { disabled: busy || checking, onClick: onScout }, "Run Check-In"),
-              h(Button, { outlined: true, disabled: busy || previewLoading, onClick: togglePreview }, preview !== null ? "Hide Context" : previewLoading ? "Loading…" : "Preview Context"),
-              h(Button, { outlined: true, disabled: busy || checking, onClick: onCheck }, checking ? "Checking…" : "Check Now")
-            )
-          )
-        ),
-        h(
-          CardContent,
-          { className: "hq-pro-section" },
+            { className: "hq-pro-card-actions" },
+            h(Button, { disabled: busy || checking, onClick: onScout }, "Check In Now"),
+            h(Button, { outlined: true, disabled: busy || checking, onClick: onCheck }, checking ? "Checking…" : "Find New Items")
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "hq-pro-disclose",
+              "aria-expanded": preview !== null,
+              disabled: previewLoading,
+              onClick: togglePreview,
+            },
+            h("span", null, previewLoading ? "Loading…" : "What the next check-in will see"),
+            h(Chevron, { open: preview !== null })
+          ),
           preview !== null
             ? h(
                 "div",
-                { className: "hq-pro-item" },
-                h(
-                  "div",
-                  { className: "hq-pro-item-head" },
-                  h("strong", { className: "hq-pro-strong" }, "What the next check-in will see"),
-                  h("span", { className: "hq-pro-meta" }, String(preview.chars || 0) + " characters · local read-only snapshot")
-                ),
+                { className: "hq-pro-reveal" },
+                h("p", { className: "hq-pro-note" }, String(preview.chars || 0) + " characters, gathered on this Hermes. Nothing is sent by looking."),
                 h("pre", { className: "hq-pro-draft hq-pro-preview" }, preview.text || preview.rendered || "Nothing queued right now.")
               )
-            : null,
-          brief
-            ? h(
-                "div",
-                { className: "hq-pro-section" },
-                h("p", { className: "hq-pro-text" }, brief.summary),
-                (brief.highlights || []).map(function (item, idx) {
-                  return h(
-                    "div",
-                    { key: item.id || idx, className: "hq-pro-row" },
-                    h(
-                      "div",
-                      null,
-                      h("strong", { className: "hq-pro-strong" }, item.title),
-                      h(
-                        "div",
-                        { className: "hq-pro-meta" },
-                        (item.kind === "offer" ? "Found" : "Open") + (item.note ? " · " + item.note : "") +
-                          (item.where === "ideas" ? " · in Tasks › Ideas" : item.where === "chat" ? " · in the bot's chat" : "")
-                      )
-                    )
-                  );
-                })
-              )
-            : checkins.length === 0
-              ? h("p", { className: "hq-pro-empty" }, "No check-in yet. Tap Run Check-In or wait for the scheduled time.")
-              : null,
-          checkins.length > 0
-            ? h(
-                "div",
-                { className: "hq-pro-section" },
-                h("div", { className: "hq-pro-meta" }, "Recent check-ins"),
-                checkins.slice(0, 5).map(function (ck) {
-                  const badge = CHECKIN_OUTCOME_LABELS[ck.outcome] || { label: ck.outcome || "Done", tone: "secondary" };
-                  const cardCount = (ck.card_ids || []).length;
-                  return h(
-                    "div",
-                    { key: ck.id, className: "hq-pro-row" },
-                    h(
-                      "div",
-                      null,
-                      h("strong", { className: "hq-pro-strong" }, CHECKIN_SLOT_LABELS[ck.slot] || "Check-in"),
-                      h(
-                        "div",
-                        { className: "hq-pro-meta" },
-                        ago(ck.started_at) +
-                          (cardCount > 0 ? " · " + cardCount + (cardCount === 1 ? " task card" : " task cards") : "") +
-                          (Number(ck.tool_calls || 0) > 0 ? " · " + ck.tool_calls + " read calls" : "") +
-                          (Number(ck.blocked_calls || 0) > 0 ? " · " + ck.blocked_calls + " blocked" : "")
-                      )
-                    ),
-                    h(Badge, { tone: badge.tone }, badge.label)
-                  );
-                })
-              )
-            : null,
-          h(
-            "div",
-            { className: "hq-pro-note" },
-            checking
-              ? "Checking now. This can take a minute; you can leave this page."
-              : lastCheck && lastCheck.summary
-                ? "Last check " + ago(lastCheck.at) + ": " + lastCheck.summary
-                : "No check has run yet."
-          )
+            : null
+        )
+      ),
+      h(
+        Group,
+        {
+          title: "What it found",
+          count: pending.length,
+          foot: st.inbox && st.inbox.note ? st.inbox.note : "What it finds is listed here.",
+        },
+        h(
+          CardBox,
+          null,
+          pending.length === 0
+            ? h(Empty, null, "Nothing is waiting on you.")
+            : pending.map(function (offer) {
+                return h(FindItem, { key: offer.id, offer: offer, busy: busy, onRespond: onRespond, onCopied: onCopied });
+              })
         )
       ),
       deckTasks.length > 0
         ? h(
-            Card,
-            null,
+            Group,
+            {
+              title: "Task cards",
+              count: deckTasks.length,
+              foot: "Ready-to-start suggestions offered during check-ins. Start runs them in chat; Hide teaches the bot to skip that topic.",
+            },
             h(
-              CardHeader,
+              CardBox,
               null,
-              h(CardTitle, null, "Recent Task Cards (" + deckTasks.length + ")"),
-              h(CardDescription, null, "Ready-to-start suggestions offered during check-ins. Start runs them in chat; Hide teaches the bot to skip that topic.")
-            ),
-            h(
-              CardContent,
-              { className: "hq-pro-section" },
               deckTasks.slice(0, 10).map(function (card) {
-                const stBadge = DECK_STATUS_LABELS[card.status] || { label: card.status, tone: "secondary" };
-                const isPending = card.status === "pending";
+                const badge = DECK_STATUS_LABELS[card.status] || { label: card.status, tone: "secondary" };
                 return h(
                   "div",
                   { key: card.card_id, className: "hq-pro-item" },
-                  h(
-                    "div",
-                    { className: "hq-pro-item-head" },
-                    h("span", { className: "hq-pro-item-title" }, card.title || card.card_id),
-                    h(
-                      "div",
-                      { className: "hq-pro-meta" },
-                      card.source ? h(Badge, { tone: "secondary" }, card.source) : null,
-                      h(Badge, { tone: stBadge.tone }, stBadge.label),
-                      h("span", null, ago(card.created_at))
-                    )
-                  ),
+                  h("div", { className: "hq-pro-item-title" }, card.title || card.card_id),
+                  h(Meta, {
+                    tags: h(Badge, { tone: badge.tone }, badge.label),
+                    facts: [card.source, ago(card.created_at)],
+                  }),
                   card.pitch ? h("p", { className: "hq-pro-text" }, card.pitch) : null,
-                  isPending
+                  card.status === "pending"
                     ? h(
                         "div",
                         { className: "hq-pro-actions" },
-                        h(Button, { disabled: busy, onClick: function () { onCardAction(card.card_id, "start"); } }, "Mark Started"),
-                        h(Button, { ghost: true, destructive: true, disabled: busy, onClick: function () { onCardAction(card.card_id, "hide"); } }, "Hide")
+                        h(Button, { size: "sm", disabled: busy, onClick: function () { onCardAction(card.card_id, "start"); } }, "Mark Started"),
+                        h(
+                          Button,
+                          {
+                            size: "sm",
+                            outlined: true,
+                            destructive: true,
+                            className: "hq-pro-soft",
+                            disabled: busy,
+                            onClick: function () { onCardAction(card.card_id, "hide"); },
+                          },
+                          "Hide"
+                        )
                       )
                     : null
                 );
@@ -595,29 +760,35 @@
             )
           )
         : null,
-      h(
-        Card,
-        null,
-        h(
-          CardHeader,
-          null,
-          h(CardTitle, null, "What It Found (" + pending.length + ")"),
-          h(CardDescription, null, st.inbox && st.inbox.note ? st.inbox.note : "What it finds is listed here.")
-        ),
-        h(
-          CardContent,
-          { className: "hq-pro-section" },
-          pending.length === 0
-            ? h("p", { className: "hq-pro-empty" }, "Nothing is waiting on you.")
-            : pending.map(function (offer) {
-                return h(SuggestionCard, { key: offer.id, offer: offer, busy: busy, onRespond: onRespond, onCopied: onCopied });
+      checkins.length > 0
+        ? h(
+            Group,
+            { title: "Recent check-ins" },
+            h(
+              CardBox,
+              null,
+              checkins.slice(0, 5).map(function (ck) {
+                const badge = CHECKIN_OUTCOME_LABELS[ck.outcome] || { label: ck.outcome || "Done", tone: "secondary" };
+                const cardCount = (ck.card_ids || []).length;
+                const facts = [ago(ck.started_at)];
+                if (cardCount > 0) facts.push(cardCount + (cardCount === 1 ? " task card" : " task cards"));
+                if (Number(ck.tool_calls || 0) > 0) facts.push(ck.tool_calls + (Number(ck.tool_calls) === 1 ? " thing read" : " things read"));
+                if (Number(ck.blocked_calls || 0) > 0) facts.push(ck.blocked_calls + " stopped");
+                return h(
+                  Row,
+                  { key: ck.id, title: CHECKIN_SLOT_LABELS[ck.slot] || "Check-in", sub: facts.join(" · ") },
+                  h(Badge, { tone: badge.tone }, badge.label)
+                );
               })
-        )
-      )
+            )
+          )
+        : null
     );
   }
 
-  function LoopCard({ lp, busy, onPatchLoop }) {
+  // ---- Open Items --------------------------------------------------------------------------
+
+  function LoopItem({ lp, busy, onPatchLoop }) {
     const [editing, setEditing] = useState(false);
     const [title, setTitle] = useState(lp.title);
     const [kind, setKind] = useState(lp.kind);
@@ -626,6 +797,7 @@
     const [who, setWho] = useState(lp.counterparty || "");
 
     const closed = lp.status === "resolved" || lp.status === "dropped";
+    const overdue = lp.status === "open" && lp.due_at && new Date(lp.due_at).getTime() < Date.now();
     const save = function (e) {
       e.preventDefault();
       if (!title.trim()) return;
@@ -643,10 +815,10 @@
         { className: "hq-pro-item", onSubmit: save },
         h(
           "div",
-          { className: "hq-pro-field-grid" },
+          { className: "hq-pro-form" },
           h(
             "div",
-            { className: "hq-pro-field" },
+            { className: "hq-pro-field is-wide" },
             h(Label, null, "What is open"),
             h(Input, { value: title, onChange: function (e) { setTitle(e.target.value); } })
           ),
@@ -682,11 +854,12 @@
         h(
           "div",
           { className: "hq-pro-actions" },
-          h(Button, { type: "submit", disabled: busy || !title.trim() }, "Save"),
+          h(Button, { size: "sm", type: "submit", disabled: busy || !title.trim() }, "Save"),
           lp.due_at
             ? h(
                 Button,
                 {
+                  size: "sm",
                   type: "button",
                   outlined: true,
                   disabled: busy,
@@ -695,7 +868,7 @@
                 "Remove Date"
               )
             : null,
-          h(Button, { type: "button", ghost: true, disabled: busy, onClick: function () { setEditing(false); } }, "Cancel")
+          h(Button, { size: "sm", type: "button", outlined: true, disabled: busy, onClick: function () { setEditing(false); } }, "Cancel")
         )
       );
     }
@@ -703,28 +876,27 @@
     return h(
       "div",
       { className: "hq-pro-item" },
-      h(
-        "div",
-        { className: "hq-pro-item-head" },
-        h("span", { className: "hq-pro-item-title" }, lp.title),
-        h(
-          "div",
-          { className: "hq-pro-meta" },
-          lp.owner === "bot"
-            ? h(Badge, { tone: "default" }, "The bot said it would")
-            : h(Badge, { tone: "secondary" }, KIND_LABELS[lp.kind] || lp.kind),
-          lp.status !== "open" ? h(Badge, { tone: "secondary" }, STATUS_LABELS[lp.status] || lp.status) : null,
-          lp.due_at ? h(Badge, { tone: "default" }, "Due " + when(lp.due_at)) : null,
-          lp.counterparty ? h("span", null, "with " + lp.counterparty) : null,
-          h("span", null, ago(lp.updated_at))
-        )
-      ),
-      lp.detail && lp.detail !== lp.title ? h("p", { className: "hq-pro-text is-soft" }, lp.detail) : null,
+      h("div", { className: "hq-pro-item-title" }, lp.title),
+      h(Meta, {
+        tags: [
+          lp.status !== "open" ? h(Badge, { key: "status", tone: "secondary" }, STATUS_LABELS[lp.status] || lp.status) : null,
+          lp.due_at
+            ? h(Badge, { key: "due", tone: overdue ? "destructive" : "default" }, (overdue ? "Overdue · " : "Due ") + when(lp.due_at))
+            : null,
+          lp.owner === "bot" ? h(Badge, { key: "bot", tone: "default" }, "The bot said it would") : null,
+        ],
+        facts: [
+          lp.owner === "bot" ? null : KIND_LABELS[lp.kind] || lp.kind,
+          lp.counterparty ? "with " + lp.counterparty : null,
+          ago(lp.updated_at),
+        ],
+      }),
+      lp.detail && lp.detail !== lp.title ? h("p", { className: "hq-pro-text" }, lp.detail) : null,
       closed && lp.resolved_by
-        ? h("div", { className: "hq-pro-meta" }, "Closed by " + (CLOSED_BY[lp.resolved_by] || lp.resolved_by) + ".")
+        ? h("p", { className: "hq-pro-note" }, "Closed by " + (CLOSED_BY[lp.resolved_by] || lp.resolved_by) + ".")
         : null,
       lp.status === "snoozed" && lp.snoozed_until
-        ? h("div", { className: "hq-pro-meta" }, "Comes back " + when(lp.snoozed_until) + ".")
+        ? h("p", { className: "hq-pro-note" }, "Comes back " + when(lp.snoozed_until) + ".")
         : null,
       lp.prep_artifact ? h("pre", { className: "hq-pro-draft" }, lp.prep_artifact) : null,
       h(
@@ -732,43 +904,58 @@
         { className: "hq-pro-actions" },
         closed
           ? null
-          : h(Button, { disabled: busy, onClick: function () { onPatchLoop(lp.id, { status: "resolved" }); } }, "Mark Done"),
+          : h(Button, { size: "sm", disabled: busy, onClick: function () { onPatchLoop(lp.id, { status: "resolved" }, "Marked done."); } }, "Mark Done"),
         lp.status === "open"
-          ? h(Button, { outlined: true, disabled: busy, onClick: function () { onPatchLoop(lp.id, { snooze_hours: 48 }); } }, "Snooze 2 Days")
-          : h(Button, { outlined: true, disabled: busy, onClick: function () { onPatchLoop(lp.id, { status: "open" }); } }, "Reopen"),
+          ? h(Button, { size: "sm", outlined: true, disabled: busy, onClick: function () { onPatchLoop(lp.id, { snooze_hours: 48 }, "Snoozed for 2 days."); } }, "Snooze")
+          : h(Button, { size: "sm", outlined: true, disabled: busy, onClick: function () { onPatchLoop(lp.id, { status: "open" }, "Open again."); } }, "Reopen"),
         closed
           ? null
-          : h(Button, { outlined: true, disabled: busy, onClick: function () { setEditing(true); } }, "Edit"),
+          : h(Button, { size: "sm", outlined: true, disabled: busy, onClick: function () { setEditing(true); } }, "Edit"),
         closed
           ? null
-          : h(Button, { ghost: true, destructive: true, disabled: busy, onClick: function () { onPatchLoop(lp.id, { status: "dropped" }); } }, "Drop")
+          : h(
+              Button,
+              {
+                size: "sm",
+                outlined: true,
+                destructive: true,
+                className: "hq-pro-soft",
+                disabled: busy,
+                onClick: function () { onPatchLoop(lp.id, { status: "dropped" }, "Dropped. It is under Closed."); },
+              },
+              "Drop"
+            )
       )
     );
   }
 
   function OpenItemsTab({ overview, busy, onAddLoop, onPatchLoop, onAddWatch, onDeleteWatch }) {
     const [filter, setFilter] = useState("open");
+    const [adding, setAdding] = useState(false);
     const [title, setTitle] = useState("");
     const [kind, setKind] = useState("waiting_on");
     const [due, setDue] = useState("");
     const [counterparty, setCounterparty] = useState("");
+    const [addingWatch, setAddingWatch] = useState(false);
     const [watchLabel, setWatchLabel] = useState("");
     const [watchKind, setWatchKind] = useState("deadline");
     const [watchTarget, setWatchTarget] = useState("");
     const [watchEvery, setWatchEvery] = useState("24");
 
     const all = overview.loops || [];
-    const loops = useMemo(
-      function () {
-        if (filter === "all") return all;
-        return all.filter(function (lp) { return lp.status === filter; });
-      },
-      [all, filter]
-    );
+    // Done and Dropped are one list, "Closed"; each row still says which it is.
+    const inFilter = function (lp) {
+      if (filter === "closed") return lp.status === "resolved" || lp.status === "dropped";
+      return lp.status === filter;
+    };
+    const loops = useMemo(function () { return all.filter(inFilter); }, [all, filter]);
     const counts = useMemo(
       function () {
-        const out = { all: all.length };
-        all.forEach(function (lp) { out[lp.status] = (out[lp.status] || 0) + 1; });
+        const out = { open: 0, snoozed: 0, closed: 0 };
+        all.forEach(function (lp) {
+          if (lp.status === "resolved" || lp.status === "dropped") out.closed += 1;
+          else if (out[lp.status] !== undefined) out[lp.status] += 1;
+        });
         return out;
       },
       [all]
@@ -784,6 +971,7 @@
           setTitle("");
           setDue("");
           setCounterparty("");
+          setAdding(false);
         }
       });
     };
@@ -801,207 +989,206 @@
         if (ok) {
           setWatchLabel("");
           setWatchTarget("");
+          setAddingWatch(false);
         }
       });
     };
 
+    const emptyWords = { open: "Nothing is open.", snoozed: "Nothing is snoozed.", closed: "Nothing has been closed yet." };
+
     return h(
       "div",
-      { className: "hq-pro-section" },
+      { className: "hq-pro-tab" },
       h(
-        Card,
-        null,
-        h(
-          CardHeader,
-          null,
-          h(CardTitle, null, "Add something that is open"),
-          h(CardDescription, null, "Most are picked up from your chats. Add one here by hand. They are kept apart from your task list.")
-        ),
-        h(
-          CardContent,
-          null,
-          h(
-            "form",
-            { onSubmit: submitLoop, className: "hq-pro-section" },
-            h(
-              "div",
-              { className: "hq-pro-field-grid" },
+        Group,
+        {
+          title: "Open items",
+          action: adding
+            ? null
+            : h(Button, { size: "sm", ghost: true, className: "hq-pro-head-btn", onClick: function () { setAdding(true); } }, "Add"),
+          foot: "Most are picked up from your chats. They are kept apart from your task list.",
+        },
+        adding
+          ? h(
+              CardBox,
+              null,
               h(
-                "div",
-                { className: "hq-pro-field" },
-                h(Label, null, "What is open"),
-                h(Input, {
-                  value: title,
-                  placeholder: "Waiting on the shelving quote",
-                  onChange: function (e) { setTitle(e.target.value); },
-                })
-              ),
-              h(
-                "div",
-                { className: "hq-pro-field" },
-                h(Label, null, "Kind"),
+                "form",
+                { onSubmit: submitLoop, className: "hq-pro-item" },
                 h(
-                  Select,
-                  { value: kind, onValueChange: setKind },
-                  Object.keys(KIND_LABELS).map(function (k) {
-                    return h(SelectOption, { key: k, value: k }, KIND_LABELS[k]);
-                  })
-                )
-              ),
-              h(
-                "div",
-                { className: "hq-pro-field" },
-                h(Label, null, "Date (optional)"),
-                h(Input, {
-                  value: due,
-                  placeholder: "tomorrow, by Friday, or 2026-03-01",
-                  onChange: function (e) { setDue(e.target.value); },
-                })
-              ),
-              h(
-                "div",
-                { className: "hq-pro-field" },
-                h(Label, null, "With whom (optional)"),
-                h(Input, {
-                  value: counterparty,
-                  placeholder: "A person, team or company",
-                  onChange: function (e) { setCounterparty(e.target.value); },
-                })
-              )
-            ),
-            h(
-              "div",
-              { className: "hq-pro-actions" },
-              h(Button, { type: "submit", disabled: busy || !title.trim() }, "Add")
-            )
-          )
-        )
-      ),
-      h(
-        Card,
-        null,
-        h(
-          CardHeader,
-          null,
-          h(
-            "div",
-            { className: "hq-pro-item-head" },
-            h(CardTitle, null, "Open items"),
-            h(
-              "div",
-              { className: "hq-pro-tabs" },
-              ["open", "snoozed", "resolved", "dropped", "all"].map(function (key) {
-                return h(
-                  "button",
-                  {
-                    key: key,
-                    type: "button",
-                    className: "hq-pro-tab" + (filter === key ? " is-active" : ""),
-                    onClick: function () { setFilter(key); },
-                  },
-                  STATUS_LABELS[key] + " (" + (counts[key] || 0) + ")"
-                );
-              })
-            )
-          )
-        ),
-        h(
-          CardContent,
-          { className: "hq-pro-section" },
-          loops.length === 0
-            ? h("p", { className: "hq-pro-empty" }, filter === "open" ? "Nothing is open." : "Nothing here.")
-            : loops.map(function (lp) {
-                return h(LoopCard, { key: lp.id + ":" + lp.updated_at, lp: lp, busy: busy, onPatchLoop: onPatchLoop });
-              })
-        )
-      ),
-      h(
-        Card,
-        null,
-        h(
-          CardHeader,
-          null,
-          h(CardTitle, null, "Things to watch (" + watches.length + ")"),
-          h(CardDescription, null, "Looked at on each hourly check. A suggestion is made when the date nears, the file changes, or the time comes round.")
-        ),
-        h(
-          CardContent,
-          { className: "hq-pro-section" },
-          h(
-            "form",
-            { onSubmit: submitWatch, className: "hq-pro-field-grid" },
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Name"),
-              h(Input, {
-                value: watchLabel,
-                placeholder: "Release freeze",
-                onChange: function (e) { setWatchLabel(e.target.value); },
-              })
-            ),
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Watch"),
-              h(
-                Select,
-                { value: watchKind, onValueChange: setWatchKind },
-                Object.keys(WATCH_KINDS).map(function (k) {
-                  return h(SelectOption, { key: k, value: k }, WATCH_KINDS[k].label);
-                })
-              )
-            ),
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, watchWords.target),
-              h(Input, {
-                value: watchTarget,
-                placeholder: watchWords.hint,
-                onChange: function (e) { setWatchTarget(e.target.value); },
-              })
-            ),
-            watchKind === "custom_timer"
-              ? h(
                   "div",
-                  { className: "hq-pro-field" },
-                  h(Label, null, "Every how many hours"),
-                  h(Input, {
-                    type: "number",
-                    min: 1,
-                    max: 720,
-                    value: watchEvery,
-                    onChange: function (e) { setWatchEvery(e.target.value); },
-                  })
-                )
-              : null,
-            h(
-              "div",
-              { className: "hq-pro-field is-end" },
-              h(Button, { type: "submit", outlined: true, disabled: busy || !watchLabel.trim() }, "Add")
-            )
-          ),
-          watches.length === 0
-            ? h("p", { className: "hq-pro-empty" }, "Nothing is being watched.")
-            : watches.map(function (w) {
-                return h(
-                  "div",
-                  { key: w.id, className: "hq-pro-row" },
+                  { className: "hq-pro-form" },
                   h(
                     "div",
-                    null,
-                    h("strong", { className: "hq-pro-strong" }, w.label),
+                    { className: "hq-pro-field is-wide" },
+                    h(Label, null, "What is open"),
+                    h(Input, {
+                      value: title,
+                      placeholder: "Waiting on the shelving quote",
+                      onChange: function (e) { setTitle(e.target.value); },
+                    })
+                  ),
+                  h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, "Kind"),
                     h(
-                      "div",
-                      { className: "hq-pro-meta" },
-                      ((WATCH_KINDS[w.kind] || {}).label || w.kind) + (w.target ? " · " + (dayWords(w.target) || w.target) : "") +
-                        (w.last_triggered_at ? " · last raised " + ago(w.last_triggered_at) : "")
+                      Select,
+                      { value: kind, onValueChange: setKind },
+                      Object.keys(KIND_LABELS).map(function (k) {
+                        return h(SelectOption, { key: k, value: k }, KIND_LABELS[k]);
+                      })
                     )
                   ),
                   h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, "Date (optional)"),
+                    h(Input, {
+                      value: due,
+                      placeholder: "tomorrow, by Friday, or 2026-03-01",
+                      onChange: function (e) { setDue(e.target.value); },
+                    })
+                  ),
+                  h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, "With whom (optional)"),
+                    h(Input, {
+                      value: counterparty,
+                      placeholder: "A person, team or company",
+                      onChange: function (e) { setCounterparty(e.target.value); },
+                    })
+                  )
+                ),
+                h(
+                  "div",
+                  { className: "hq-pro-actions" },
+                  h(Button, { size: "sm", type: "submit", disabled: busy || !title.trim() }, "Add Item"),
+                  h(Button, { size: "sm", type: "button", outlined: true, onClick: function () { setAdding(false); } }, "Cancel")
+                )
+              )
+            )
+          : null,
+        h(Segmented, {
+          small: true,
+          label: "Which items",
+          value: filter,
+          onChange: setFilter,
+          options: [
+            ["open", "Open", counts.open],
+            ["snoozed", "Snoozed", counts.snoozed],
+            ["closed", "Closed", counts.closed],
+          ],
+        }),
+        h(
+          CardBox,
+          null,
+          loops.length === 0
+            ? h(Empty, null, emptyWords[filter] || "Nothing here.")
+            : loops.map(function (lp) {
+                return h(LoopItem, { key: lp.id + ":" + lp.updated_at, lp: lp, busy: busy, onPatchLoop: onPatchLoop });
+              })
+        )
+      ),
+      h(
+        Group,
+        {
+          title: "Things to watch",
+          count: watches.length,
+          action: addingWatch
+            ? null
+            : h(Button, { size: "sm", ghost: true, className: "hq-pro-head-btn", onClick: function () { setAddingWatch(true); } }, "Add"),
+          foot: "Looked at on each hourly check. A suggestion is made when the date nears, the file changes, or the time comes round.",
+        },
+        addingWatch
+          ? h(
+              CardBox,
+              null,
+              h(
+                "form",
+                { onSubmit: submitWatch, className: "hq-pro-item" },
+                h(
+                  "div",
+                  { className: "hq-pro-form" },
+                  h(
+                    "div",
+                    { className: "hq-pro-field is-wide" },
+                    h(Label, null, "Name"),
+                    h(Input, {
+                      value: watchLabel,
+                      placeholder: "Release freeze",
+                      onChange: function (e) { setWatchLabel(e.target.value); },
+                    })
+                  ),
+                  h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, "Watch"),
+                    h(
+                      Select,
+                      { value: watchKind, onValueChange: setWatchKind },
+                      Object.keys(WATCH_KINDS).map(function (k) {
+                        return h(SelectOption, { key: k, value: k }, WATCH_KINDS[k].label);
+                      })
+                    )
+                  ),
+                  h(
+                    "div",
+                    { className: "hq-pro-field" },
+                    h(Label, null, watchWords.target),
+                    h(Input, {
+                      value: watchTarget,
+                      placeholder: watchWords.hint,
+                      onChange: function (e) { setWatchTarget(e.target.value); },
+                    })
+                  ),
+                  watchKind === "custom_timer"
+                    ? h(
+                        "div",
+                        { className: "hq-pro-field" },
+                        h(Label, null, "Every how many hours"),
+                        h(Input, {
+                          type: "number",
+                          min: 1,
+                          max: 720,
+                          value: watchEvery,
+                          onChange: function (e) { setWatchEvery(e.target.value); },
+                        })
+                      )
+                    : null
+                ),
+                h(
+                  "div",
+                  { className: "hq-pro-actions" },
+                  h(Button, { size: "sm", type: "submit", disabled: busy || !watchLabel.trim() }, "Start Watching"),
+                  h(Button, { size: "sm", type: "button", outlined: true, onClick: function () { setAddingWatch(false); } }, "Cancel")
+                )
+              )
+            )
+          : null,
+        h(
+          CardBox,
+          null,
+          watches.length === 0
+            ? h(Empty, null, "Nothing is being watched.")
+            : watches.map(function (w) {
+                const facts = [(WATCH_KINDS[w.kind] || {}).label || w.kind];
+                if (w.target) facts.push(dayWords(w.target) || w.target);
+                if (w.last_triggered_at) facts.push("last raised " + ago(w.last_triggered_at));
+                return h(
+                  Row,
+                  { key: w.id, title: w.label, sub: facts.join(" · ") },
+                  h(
                     Button,
-                    { ghost: true, destructive: true, disabled: busy, onClick: function () { onDeleteWatch(w.id); } },
+                    {
+                      size: "sm",
+                      outlined: true,
+                      destructive: true,
+                      className: "hq-pro-soft",
+                      disabled: busy,
+                      onClick: function () { onDeleteWatch(w.id); },
+                    },
                     "Remove"
                   )
                 );
@@ -1010,6 +1197,8 @@
       )
     );
   }
+
+  // ---- History -----------------------------------------------------------------------------
 
   function learningLine(row) {
     const paused = row.auto_paused_until && new Date(row.auto_paused_until).getTime() > Date.now();
@@ -1039,7 +1228,12 @@
     return "Suggested as usual.";
   }
 
+  const ACTIVITY_FIRST = 12;
+
   function HistoryTab({ overview, busy, onResetCalibration, onAllowTopic }) {
+    const [confirmReset, setConfirmReset] = useState(false);
+    const [showAll, setShowAll] = useState(false);
+
     const tasteRows = overview.taste || [];
     const calibration = overview.calibration || [];
     const audit = overview.audit || [];
@@ -1048,155 +1242,196 @@
         Number(row.ignored || 0) > 0 || learningLine(row) !== "Suggested as usual.";
     };
     const unanswered = calibration.filter(function (row) { return !hasAnswers(row); });
+    const answered = calibration.filter(hasAnswers);
+    const shown = showAll ? audit : audit.slice(0, ACTIVITY_FIRST);
+    const nothingLearned = tasteRows.length === 0 && answered.length === 0;
+
+    let lastDay = null;
+    const activity = [];
+    shown.forEach(function (entry) {
+      const day = dayHeading(entry.at);
+      if (day && day !== lastDay) {
+        activity.push(h("div", { key: "day:" + day + ":" + entry.id, className: "hq-pro-day" }, day));
+        lastDay = day;
+      }
+      const tag = ACTIVITY_LABELS[entry.event_type];
+      activity.push(
+        h(
+          "div",
+          { key: entry.id, className: "hq-pro-item is-tight" },
+          h("div", { className: "hq-pro-text" }, entry.summary),
+          h(Meta, {
+            tags: tag ? h(Badge, { tone: entry.outcome === "blocked" ? "warning" : "secondary" }, tag) : null,
+            facts: [
+              timeOfDay(entry.at) || ago(entry.at),
+              entry.tokens_used > 0 ? "used " + Number(entry.tokens_used).toLocaleString("en-US") + " tokens" : null,
+            ],
+          })
+        )
+      );
+    });
 
     return h(
       "div",
-      { className: "hq-pro-section" },
+      { className: "hq-pro-tab" },
       h(
-        Card,
-        null,
-        h(
-          CardHeader,
-          null,
-          h(
-            "div",
-            { className: "hq-pro-item-head" },
-            h(
-              "div",
-              null,
-              h(CardTitle, null, "What it has learned"),
-              h(CardDescription, null, "Topics you start get surfaced again; topics you hide are skipped. One tap lets any topic back in.")
-            ),
-            h(Button, { outlined: true, disabled: busy, onClick: function () { onResetCalibration(null); } }, "Start Over")
-          )
-        ),
-        h(
-          CardContent,
-          { className: "hq-pro-section" },
-          tasteRows.length > 0
-            ? h(
-                "div",
-                { className: "hq-pro-grid-2" },
-                tasteRows.map(function (row) {
-                  const sup = row.suppressed_until;
-                  const isPerm = sup && String(sup).indexOf("9999") === 0;
-                  const isPaused = sup && (isPerm || new Date(sup).getTime() > Date.now());
-                  return h(
-                    "div",
-                    { key: row.topic_key, className: "hq-pro-item" },
-                    h(
-                      "div",
-                      { className: "hq-pro-item-head" },
-                      h("strong", { className: "hq-pro-strong" }, row.label || row.topic_key),
-                      isPerm
-                        ? h(Badge, { tone: "warning" }, "Hidden")
-                        : isPaused
-                          ? h(Badge, { tone: "warning" }, "Paused")
-                          : Number(row.started || 0) > 0
-                            ? h(Badge, { tone: "default" }, "Helpful")
-                            : null
-                    ),
-                    h("div", { className: "hq-pro-text is-soft" }, tasteLine(row)),
-                    h(
-                      "div",
-                      { className: "hq-pro-meta" },
-                      h("span", null, "Started: " + Number(row.started || 0)),
-                      h("span", null, "Hidden: " + Number(row.hidden || 0)),
-                      h("span", null, "Unanswered: " + Number(row.ignored || 0))
-                    ),
-                    isPaused
-                      ? h(
-                          "div",
-                          { className: "hq-pro-actions" },
-                          h(Button, { outlined: true, disabled: busy, onClick: function () { onAllowTopic(row.topic_key); } }, "Allow Again")
-                        )
-                      : null
-                  );
-                })
-              )
+        Group,
+        {
+          title: "What it has learned",
+          action: nothingLearned || confirmReset
+            ? null
             : h(
+                Button,
+                { size: "sm", ghost: true, className: "hq-pro-head-btn", disabled: busy, onClick: function () { setConfirmReset(true); } },
+                "Start Over"
+              ),
+          foot: "Topics you start get surfaced again; topics you hide are skipped. One tap lets any topic back in.",
+        },
+        confirmReset
+          ? h(
+              CardBox,
+              null,
+              h(
                 "div",
-                { className: "hq-pro-section" },
-                unanswered.length
-                  ? h(
-                      "div",
-                      { className: "hq-pro-text is-soft" },
-                      unanswered.length === calibration.length
-                        ? "Nothing to learn from yet."
-                        : "Nothing yet for: " +
-                          unanswered.map(function (row) { return CATEGORY_LABELS[row.category] || row.category; }).join(", ") + "."
-                    )
-                  : null,
+                { className: "hq-pro-item" },
+                h("div", { className: "hq-pro-item-title" }, "Forget what it has learned?"),
+                h("p", { className: "hq-pro-text" }, "Every kind of suggestion goes back to being made as usual. Your open items and settings stay."),
                 h(
                   "div",
-                  { className: "hq-pro-grid-2" },
-                  calibration.filter(hasAnswers).map(function (row) {
-                    const paused = row.auto_paused_until && new Date(row.auto_paused_until).getTime() > Date.now();
-                    const taken = Number(row.accepted || 0) + Number(row.edited || 0);
-                    return h(
-                      "div",
-                      { key: row.category, className: "hq-pro-item" },
-                      h(
-                        "div",
-                        { className: "hq-pro-item-head" },
-                        h("strong", { className: "hq-pro-strong" }, CATEGORY_LABELS[row.category] || row.category),
-                        paused ? h(Badge, { tone: "warning" }, "Paused") : null
-                      ),
-                      h("div", { className: "hq-pro-text is-soft" }, learningLine(row)),
-                      h(
-                        "div",
-                        { className: "hq-pro-meta" },
-                        h("span", null, "Taken up: " + taken),
-                        h("span", null, "Snoozed: " + Number(row.snoozed || 0)),
-                        h("span", null, "Dismissed: " + Number(row.dismissed || 0)),
-                        h("span", null, "Never looked at: " + Number(row.ignored || 0))
-                      )
-                    );
-                  })
+                  { className: "hq-pro-actions" },
+                  h(
+                    Button,
+                    {
+                      size: "sm",
+                      destructive: true,
+                      disabled: busy,
+                      onClick: function () {
+                        onResetCalibration(null);
+                        setConfirmReset(false);
+                      },
+                    },
+                    "Start Over"
+                  ),
+                  h(Button, { size: "sm", outlined: true, onClick: function () { setConfirmReset(false); } }, "Cancel")
                 )
               )
+            )
+          : null,
+        h(
+          CardBox,
+          null,
+          nothingLearned ? h(Empty, null, "Nothing to learn from yet.") : null,
+          tasteRows.map(function (row) {
+            const sup = row.suppressed_until;
+            const isPerm = sup && String(sup).indexOf("9999") === 0;
+            const isPaused = sup && (isPerm || new Date(sup).getTime() > Date.now());
+            return h(
+              "div",
+              { key: row.topic_key, className: "hq-pro-item" },
+              h(
+                "div",
+                { className: "hq-pro-item-head" },
+                h("div", { className: "hq-pro-item-title" }, row.label || row.topic_key),
+                isPerm
+                  ? h(Badge, { tone: "warning" }, "Hidden")
+                  : isPaused
+                    ? h(Badge, { tone: "warning" }, "Paused")
+                    : Number(row.started || 0) > 0
+                      ? h(Badge, { tone: "success" }, "Helpful")
+                      : null
+              ),
+              h("p", { className: "hq-pro-text" }, tasteLine(row)),
+              h(Meta, {
+                facts: [
+                  "Started: " + Number(row.started || 0),
+                  "Hidden: " + Number(row.hidden || 0),
+                  "Unanswered: " + Number(row.ignored || 0),
+                ],
+              }),
+              isPaused
+                ? h(
+                    "div",
+                    { className: "hq-pro-actions" },
+                    h(Button, { size: "sm", outlined: true, disabled: busy, onClick: function () { onAllowTopic(row.topic_key); } }, "Allow Again")
+                  )
+                : null
+            );
+          }),
+          tasteRows.length === 0
+            ? answered.map(function (row) {
+                const paused = row.auto_paused_until && new Date(row.auto_paused_until).getTime() > Date.now();
+                const taken = Number(row.accepted || 0) + Number(row.edited || 0);
+                return h(
+                  "div",
+                  { key: row.category, className: "hq-pro-item" },
+                  h(
+                    "div",
+                    { className: "hq-pro-item-head" },
+                    h("div", { className: "hq-pro-item-title" }, CATEGORY_LABELS[row.category] || row.category),
+                    paused ? h(Badge, { tone: "warning" }, "Paused") : null
+                  ),
+                  h("p", { className: "hq-pro-text" }, learningLine(row)),
+                  h(Meta, {
+                    facts: [
+                      "Taken up: " + taken,
+                      "Snoozed: " + Number(row.snoozed || 0),
+                      "Dismissed: " + Number(row.dismissed || 0),
+                      "Never looked at: " + Number(row.ignored || 0),
+                    ],
+                  })
+                );
+              })
+            : null,
+          tasteRows.length === 0 && answered.length > 0 && unanswered.length > 0
+            ? h(
+                "p",
+                { className: "hq-pro-empty is-left" },
+                "Nothing yet for: " +
+                  unanswered.map(function (row) { return CATEGORY_LABELS[row.category] || row.category; }).join(", ") + "."
+              )
+            : null
         )
       ),
       h(
-        Card,
-        null,
+        Group,
+        { title: "Activity", foot: "What it noted, suggested, closed and stopped, and what each check cost." },
         h(
-          CardHeader,
+          CardBox,
           null,
-          h(CardTitle, null, "Activity"),
-          h(CardDescription, null, "What it noted, suggested, closed and stopped, and what each check cost.")
-        ),
-        h(
-          CardContent,
-          null,
-          audit.length === 0
-            ? h("p", { className: "hq-pro-empty" }, "Nothing yet.")
-            : audit.map(function (entry) {
-                return h(
-                  "div",
-                  { key: entry.id, className: "hq-pro-row" },
-                  h(
-                    "div",
-                    null,
-                    h("div", { className: "hq-pro-strong is-plain" }, entry.summary),
-                    h(
-                      "div",
-                      { className: "hq-pro-meta" },
-                      h("span", null, ago(entry.at)),
-                      entry.tokens_used > 0 ? h("span", null, "used " + entry.tokens_used + " tokens") : null
-                    )
-                  ),
-                  ACTIVITY_LABELS[entry.event_type]
-                    ? h(Badge, { tone: entry.outcome === "blocked" ? "warning" : "secondary" }, ACTIVITY_LABELS[entry.event_type])
-                    : null
-                );
-              })
+          audit.length === 0 ? h(Empty, null, "Nothing yet.") : activity,
+          audit.length > ACTIVITY_FIRST
+            ? h(
+                "button",
+                { type: "button", className: "hq-pro-disclose", onClick: function () { setShowAll(!showAll); } },
+                h("span", null, showAll ? "Show Fewer" : "Show All " + audit.length),
+                h(Chevron, { open: showAll })
+              )
+            : null
         )
       )
     );
   }
 
-  function SettingsTab({ settings, timezone, busy, onSave, onInvalid }) {
+  // ---- Settings ----------------------------------------------------------------------------
+
+  // Whether the form differs from what is saved. A list is compared whatever its order.
+  function settingsDiffer(draft, saved) {
+    const flat = function (key, value) {
+      if (key === "watch_bots" && typeof value === "string") {
+        value = value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      }
+      if (Array.isArray(value)) return value.slice().sort().join(",");
+      if (value === undefined || value === null) return "";
+      return String(value).trim();
+    };
+    const keys = Object.keys(Object.assign({}, saved, draft));
+    for (let i = 0; i < keys.length; i += 1) {
+      if (flat(keys[i], draft[keys[i]]) !== flat(keys[i], saved[keys[i]])) return true;
+    }
+    return false;
+  }
+
+  function SettingsTab({ settings, timezone, version, busy, onSave, onInvalid }) {
     const [draft, setDraft] = useState(settings);
     const [showAdvanced, setShowAdvanced] = useState(false);
 
@@ -1263,166 +1498,156 @@
       onSave(next);
     };
 
-    const morningChecked = draft.morning_checkin !== undefined ? !!draft.morning_checkin : !!draft.daily_brief_enabled;
+    const morningChecked = morningOn(draft);
     const watchBotsText = Array.isArray(draft.watch_bots) ? draft.watch_bots.join(", ") : String(draft.watch_bots || "");
+    const dirty = settingsDiffer(draft, settings);
+    const numberRow = function (field) {
+      return h(
+        Row,
+        { key: field[0], title: field[1] },
+        h(NumberField, {
+          label: field[1],
+          min: field[2],
+          max: field[3],
+          value: draft[field[0]],
+          onChange: function (v) { setField(field[0], v); },
+        })
+      );
+    };
 
     return h(
       "div",
-      { className: "hq-pro-section" },
+      { className: "hq-pro-tab" },
       h(
-        Card,
-        null,
+        Group,
+        { title: "Check-ins", foot: "Times are on your Hermes clock (" + (timezone || "local") + ")." },
         h(
-          CardHeader,
+          CardBox,
           null,
-          h(CardTitle, null, "Settings"),
-          h(CardDescription, null, "For this bot only. Whatever you choose, it only reads and tells you: nothing is sent to anyone else, booked, paid or changed. Times are on your Hermes clock (" + (timezone || "local") + ").")
-        ),
+          h(
+            Row,
+            {
+              title: "Morning check-in",
+              sub: "Posted in the bot's chat with ready-to-start task cards. Stays silent when nothing is timely.",
+            },
+            h(Switch, {
+              label: "Morning check-in",
+              checked: morningChecked,
+              onChange: function (checked) {
+                setField("morning_checkin", !!checked);
+                setField("daily_brief_enabled", !!checked);
+              },
+            })
+          ),
+          morningChecked
+            ? h(
+                Row,
+                { title: "Time", indent: true },
+                h(TimeField, {
+                  label: "Morning check-in time",
+                  value: morningTime(draft),
+                  onChange: function (v) { setField("checkin_time", v); },
+                })
+              )
+            : null,
+          morningChecked
+            ? h(
+                Row,
+                { title: "Days", indent: true },
+                h(Pick, {
+                  label: "Morning check-in days",
+                  value: draft.checkin_days || "daily",
+                  onChange: function (v) { setField("checkin_days", v); },
+                  options: Object.keys(CHECKIN_DAY_LABELS).map(function (k) { return [k, CHECKIN_DAY_LABELS[k]]; }),
+                })
+              )
+            : null,
+          h(
+            Row,
+            {
+              title: "Midday check-in",
+              sub: "Weekdays. A short one that only speaks up if something new arrived since morning.",
+            },
+            h(Switch, {
+              label: "Midday check-in",
+              checked: !!draft.midday_checkin,
+              onChange: function (checked) { setField("midday_checkin", !!checked); },
+            })
+          ),
+          draft.midday_checkin
+            ? h(
+                Row,
+                { title: "Time", indent: true },
+                h(TimeField, {
+                  label: "Midday check-in time",
+                  value: draft.midday_time || "13:00",
+                  onChange: function (v) { setField("midday_time", v); },
+                })
+              )
+            : null,
+          h(
+            Row,
+            { title: "Daytime radar", sub: "Looks quietly through the day. Silent unless something is urgent." },
+            h(Pick, {
+              label: "Daytime radar",
+              value: String(draft.live_radar_hours || 0),
+              onChange: function (v) { setField("live_radar_hours", Number(v) || 0); },
+              options: Object.keys(LIVE_RADAR_LABELS).map(function (k) { return [k, LIVE_RADAR_LABELS[k]]; }),
+            })
+          )
+        )
+      ),
+      h(
+        Group,
+        {
+          title: "Messages",
+          foot: "In quiet hours the bot does not message you and the check uses no model; what it finds waits until after.",
+        },
         h(
-          CardContent,
-          { className: "hq-pro-section" },
+          CardBox,
+          null,
+          BASIC_NUMBER_FIELDS.map(numberRow),
           h(
-            "div",
-            { className: "hq-pro-section" },
-            h(
-              "div",
-              { className: "hq-pro-row" },
-              h(
-                "div",
-                null,
-                h("div", { className: "hq-pro-strong is-plain" }, "Morning check-in in the bot's chat"),
-                h("div", { className: "hq-pro-meta" }, "Posts a short Chief-of-Staff check-in and ready-to-start task cards once a morning. Stays silent when nothing is timely.")
-              ),
-              h(Checkbox, {
-                checked: morningChecked,
-                onCheckedChange: function (checked) {
-                  setField("morning_checkin", !!checked);
-                  setField("daily_brief_enabled", !!checked);
-                },
-              })
-            ),
-            h(
-              "div",
-              { className: "hq-pro-row" },
-              h(
-                "div",
-                null,
-                h("div", { className: "hq-pro-strong is-plain" }, "Midday check-in (weekdays)"),
-                h("div", { className: "hq-pro-meta" }, "Optional short weekday check-in that only speaks up if something new arrived since morning.")
-              ),
-              h(Checkbox, {
-                checked: !!draft.midday_checkin,
-                onCheckedChange: function (checked) { setField("midday_checkin", !!checked); },
-              })
-            ),
-            h(
-              "div",
-              { className: "hq-pro-row" },
-              h(
-                "div",
-                null,
-                h("div", { className: "hq-pro-strong is-plain" }, "Read connected tools during check-ins"),
-                h("div", { className: "hq-pro-meta" }, "Reads your bot's connected calendar, Notion, email, and Slack (strictly read-only) so every task card cites real dates and docs.")
-              ),
-              h(Checkbox, {
-                checked: draft.scout_tools_enabled !== undefined ? !!draft.scout_tools_enabled : true,
-                onCheckedChange: function (checked) { setField("scout_tools_enabled", !!checked); },
-              })
-            )
+            Row,
+            { title: "Quiet hours start" },
+            h(TimeField, { label: "Quiet hours start", value: draft.quiet_start, onChange: function (v) { setField("quiet_start", v); } })
           ),
           h(
-            "div",
-            { className: "hq-pro-field-grid" },
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Morning check-in time"),
-              h(Input, {
-                value: draft.checkin_time || (String(draft.brief_hour !== undefined ? draft.brief_hour : 8).padStart(2, "0") + ":00"),
-                placeholder: "08:00",
-                onChange: function (e) { setField("checkin_time", e.target.value); },
-              })
-            ),
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Morning check-in days"),
-              h(
-                Select,
-                { value: draft.checkin_days || "daily", onValueChange: function (v) { setField("checkin_days", v); } },
-                Object.keys(CHECKIN_DAY_LABELS).map(function (k) {
-                  return h(SelectOption, { key: k, value: k }, CHECKIN_DAY_LABELS[k]);
-                })
-              )
-            ),
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Midday check-in time"),
-              h(Input, {
-                value: draft.midday_time || "13:00",
-                placeholder: "13:00",
-                onChange: function (e) { setField("midday_time", e.target.value); },
-              })
-            ),
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Daytime live radar (silent unless urgent)"),
-              h(
-                Select,
-                {
-                  value: String(draft.live_radar_hours || 0),
-                  onValueChange: function (v) { setField("live_radar_hours", Number(v) || 0); },
-                },
-                Object.keys(LIVE_RADAR_LABELS).map(function (k) {
-                  return h(SelectOption, { key: k, value: k }, LIVE_RADAR_LABELS[k]);
-                })
-              )
-            ),
-            BASIC_NUMBER_FIELDS.map(function (field) {
-              return h(
-                "div",
-                { key: field[0], className: "hq-pro-field" },
-                h(Label, null, field[1]),
-                h(Input, {
-                  type: "number",
-                  min: field[2],
-                  max: field[3],
-                  value: draft[field[0]] === undefined || draft[field[0]] === null ? "" : String(draft[field[0]]),
-                  onChange: function (e) { setField(field[0], e.target.value); },
-                })
-              );
-            }),
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Quiet hours start"),
-              h(Input, {
-                value: draft.quiet_start,
-                placeholder: "22:00",
-                onChange: function (e) { setField("quiet_start", e.target.value); },
-              })
-            ),
-            h(
-              "div",
-              { className: "hq-pro-field" },
-              h(Label, null, "Quiet hours end"),
-              h(Input, {
-                value: draft.quiet_end,
-                placeholder: "08:00",
-                onChange: function (e) { setField("quiet_end", e.target.value); },
-              })
-            )
-          ),
+            Row,
+            { title: "Quiet hours end" },
+            h(TimeField, { label: "Quiet hours end", value: draft.quiet_end, onChange: function (v) { setField("quiet_end", v); } })
+          )
+        )
+      ),
+      h(
+        Group,
+        { title: "What it may read", foot: "Whatever you choose, it only reads and tells you: nothing is sent to anyone else, booked, paid or changed." },
+        h(
+          CardBox,
+          null,
+          h(
+            Row,
+            {
+              title: "Read connected apps",
+              sub: "During check-ins, your bot's connected calendar, Notion, email and Slack are read, strictly read-only, so every task card cites real dates and docs.",
+            },
+            h(Switch, {
+              label: "Read connected apps",
+              checked: draft.scout_tools_enabled !== undefined ? !!draft.scout_tools_enabled : true,
+              onChange: function (checked) { setField("scout_tools_enabled", !!checked); },
+            })
+          )
+        )
+      ),
+      h(
+        Group,
+        { title: "In your own words" },
+        h(
+          CardBox,
+          null,
           h(
             "div",
-            { className: "hq-pro-note" },
-            "In quiet hours the bot does not message you and the check uses no model; what it finds waits until after."
-          ),
-          h(
-            "div",
-            { className: "hq-pro-field-grid" },
+            { className: "hq-pro-form is-padded" },
             h(
               "div",
               { className: "hq-pro-field" },
@@ -1445,160 +1670,151 @@
                 onChange: function (e) { setField("skip_note", e.target.value); },
               })
             )
-          ),
+          )
+        )
+      ),
+      h(
+        Group,
+        null,
+        h(
+          CardBox,
+          null,
           h(
-            "div",
-            { className: "hq-pro-divider" },
+            "button",
+            {
+              type: "button",
+              className: "hq-pro-disclose is-row",
+              "aria-expanded": showAdvanced,
+              onClick: function () { setShowAdvanced(function (v) { return !v; }); },
+            },
+            h("span", null, showAdvanced ? "Hide Advanced Settings" : "Show Advanced Settings"),
+            h(Chevron, { open: showAdvanced })
+          )
+        )
+      ),
+      showAdvanced
+        ? h(
+            React.Fragment,
+            null,
             h(
-              Button,
-              {
-                type: "button",
-                outlined: true,
-                onClick: function () { setShowAdvanced(function (v) { return !v; }); },
-              },
-              showAdvanced ? "Hide Advanced Settings" : "Show Advanced Settings"
-            )
-          ),
-          showAdvanced
-            ? h(
-                "div",
-                { className: "hq-pro-section" },
+              Group,
+              { title: "How it behaves" },
+              h(
+                CardBox,
+                null,
                 h(
-                  "div",
-                  { className: "hq-pro-field-grid" },
+                  Row,
+                  { title: "How much it does", stacked: true },
                   h(
-                    "div",
-                    { className: "hq-pro-field" },
-                    h(Label, null, "How much it does"),
-                    h(
-                      Select,
-                      { value: draft.autonomy_mode, onValueChange: function (v) { setField("autonomy_mode", v); } },
-                      Object.keys(MODE_LABELS).map(function (m) {
-                        return h(SelectOption, { key: m, value: m }, MODE_LABELS[m]);
-                      })
-                    )
-                  ),
-                  h(
-                    "div",
-                    { className: "hq-pro-field" },
-                    h(Label, null, "When it finds something"),
-                    h(
-                      Select,
-                      { value: draft.finds_go_to || "chat", onValueChange: function (v) { setField("finds_go_to", v); } },
-                      Object.keys(PLACE_LABELS).map(function (place) {
-                        return h(SelectOption, { key: place, value: place }, PLACE_LABELS[place]);
-                      })
-                    )
-                  ),
-                  h(
-                    "div",
-                    { className: "hq-pro-field" },
-                    h(Label, null, "Also summarize these teammate bots (optional)"),
-                    h(Input, {
-                      value: watchBotsText,
-                      placeholder: "otto, wren",
-                      onChange: function (e) { setField("watch_bots", e.target.value); },
+                    Select,
+                    { value: draft.autonomy_mode, onValueChange: function (v) { setField("autonomy_mode", v); } },
+                    Object.keys(MODE_LABELS).map(function (m) {
+                      return h(SelectOption, { key: m, value: m }, MODE_LABELS[m]);
                     })
-                  ),
-                  ADVANCED_NUMBER_FIELDS.map(function (field) {
-                    return h(
-                      "div",
-                      { key: field[0], className: "hq-pro-field" },
-                      h(Label, null, field[1]),
-                      h(Input, {
-                        type: "number",
-                        min: field[2],
-                        max: field[3],
-                        value: draft[field[0]] === undefined || draft[field[0]] === null ? "" : String(draft[field[0]]),
-                        onChange: function (e) { setField(field[0], e.target.value); },
-                      })
-                    );
-                  })
+                  )
                 ),
                 h(
-                  "div",
-                  { className: "hq-pro-section" },
+                  Row,
+                  { title: "When it finds something", stacked: true },
                   h(
-                    "div",
-                    { className: "hq-pro-row" },
-                    h(
-                      "div",
-                      null,
-                      h("div", { className: "hq-pro-strong is-plain" }, "Allow read-only CLI lookups during check-ins"),
-                      h("div", { className: "hq-pro-meta" }, "Opt-in read-only access to selected local command-line tools without opening a general shell.")
-                    ),
-                    h(Checkbox, {
-                      checked: !!draft.cli_read_enabled,
-                      onCheckedChange: function (checked) { setField("cli_read_enabled", !!checked); },
+                    Select,
+                    { value: draft.finds_go_to || "chat", onValueChange: function (v) { setField("finds_go_to", v); } },
+                    Object.keys(PLACE_LABELS).map(function (place) {
+                      return h(SelectOption, { key: place, value: place }, PLACE_LABELS[place]);
                     })
-                  ),
-                  draft.cli_read_enabled
-                    ? h(
-                        "div",
-                        { className: "hq-pro-grid-2" },
-                        Object.keys(CLI_PROGRAM_LABELS).map(function (prog) {
-                          const on = (draft.cli_read_programs || []).indexOf(prog) !== -1;
-                          return h(
-                            "div",
-                            { key: prog, className: "hq-pro-row" },
-                            h("span", { className: "hq-pro-strong is-plain" }, CLI_PROGRAM_LABELS[prog]),
-                            h(Checkbox, {
-                              checked: on,
-                              onCheckedChange: function (checked) { toggleCliProgram(prog, !!checked); },
-                            })
-                          );
-                        })
-                      )
-                    : null,
-                  ADVANCED_SWITCHES.map(function (row) {
-                    return h(
-                      "div",
-                      { key: row[0], className: "hq-pro-row" },
-                      h(
-                        "div",
-                        null,
-                        h("div", { className: "hq-pro-strong is-plain" }, row[1]),
-                        h("div", { className: "hq-pro-meta" }, row[2])
-                      ),
-                      h(Checkbox, {
-                        checked: !!draft[row[0]],
-                        onCheckedChange: function (checked) { setField(row[0], !!checked); },
-                      })
-                    );
-                  })
+                  )
                 ),
                 h(
-                  "div",
-                  { className: "hq-pro-section" },
-                  h(Label, null, "Kinds of suggestion to make"),
-                  h(
-                    "div",
-                    { className: "hq-pro-grid-2" },
-                    Object.keys(CATEGORY_LABELS).map(function (cat) {
-                      const isOn = (draft.disabled_categories || []).indexOf(cat) === -1;
+                  Row,
+                  { title: "Also sum up these teammate bots (optional)", stacked: true },
+                  h(Input, {
+                    value: watchBotsText,
+                    placeholder: "otto, wren",
+                    onChange: function (e) { setField("watch_bots", e.target.value); },
+                  })
+                )
+              )
+            ),
+            h(
+              Group,
+              { title: "What it does on its own" },
+              h(
+                CardBox,
+                null,
+                ADVANCED_SWITCHES.map(function (row) {
+                  return h(
+                    Row,
+                    { key: row[0], title: row[1], sub: row[2] },
+                    h(Switch, {
+                      label: row[1],
+                      checked: !!draft[row[0]],
+                      onChange: function (checked) { setField(row[0], !!checked); },
+                    })
+                  );
+                }),
+                h(
+                  Row,
+                  {
+                    title: "Read with command-line tools",
+                    sub: "During check-ins, read-only lookups with the local tools you pick below. No general shell is opened.",
+                  },
+                  h(Switch, {
+                    label: "Read with command-line tools",
+                    checked: !!draft.cli_read_enabled,
+                    onChange: function (checked) { setField("cli_read_enabled", !!checked); },
+                  })
+                ),
+                draft.cli_read_enabled
+                  ? Object.keys(CLI_PROGRAM_LABELS).map(function (prog) {
                       return h(
-                        "div",
-                        { key: cat, className: "hq-pro-row" },
-                        h("span", { className: "hq-pro-strong is-plain" }, CATEGORY_LABELS[cat]),
-                        h(Checkbox, {
-                          checked: isOn,
-                          onCheckedChange: function (checked) { toggleCategory(cat, !!checked); },
+                        Row,
+                        { key: prog, title: CLI_PROGRAM_LABELS[prog], indent: true },
+                        h(Switch, {
+                          label: CLI_PROGRAM_LABELS[prog],
+                          checked: (draft.cli_read_programs || []).indexOf(prog) !== -1,
+                          onChange: function (checked) { toggleCliProgram(prog, !!checked); },
                         })
                       );
                     })
-                  )
-                )
+                  : null
               )
-            : null,
-          h(
-            "div",
-            { className: "hq-pro-actions" },
-            h(Button, { disabled: busy, onClick: save }, busy ? "Saving…" : "Save")
+            ),
+            h(Group, { title: "Limits" }, h(CardBox, null, ADVANCED_NUMBER_FIELDS.map(numberRow))),
+            h(
+              Group,
+              { title: "Kinds of suggestion to make" },
+              h(
+                CardBox,
+                null,
+                Object.keys(CATEGORY_LABELS).map(function (cat) {
+                  return h(
+                    Row,
+                    { key: cat, title: CATEGORY_LABELS[cat] },
+                    h(Switch, {
+                      label: CATEGORY_LABELS[cat],
+                      checked: (draft.disabled_categories || []).indexOf(cat) === -1,
+                      onChange: function (checked) { toggleCategory(cat, !!checked); },
+                    })
+                  );
+                })
+              )
+            )
           )
-        )
-      )
+        : null,
+      h("p", { className: "hq-pro-foot is-center" }, "For this bot only · Proactivity (Beta) " + (version || "")),
+      dirty
+        ? h(
+            "div",
+            { className: "hq-pro-savebar", role: "group", "aria-label": "Unsaved changes" },
+            h("span", { className: "hq-pro-savebar-text" }, "Unsaved changes"),
+            h(Button, { size: "sm", ghost: true, disabled: busy, onClick: function () { setDraft(settings); } }, "Discard"),
+            h(Button, { size: "sm", disabled: busy, onClick: save }, busy ? "Saving…" : "Save")
+          )
+        : null
     );
   }
+
+  // ---- The page ----------------------------------------------------------------------------
 
   function ProactivityBetaPage() {
     const [overview, setOverview] = useState(null);
@@ -1749,7 +1965,7 @@
 
     const onScout = useCallback(
       function () {
-        return call("/checkin", "POST", {}, "Chief-of-Staff check-in started in this bot's chat.", "Could not start the check-in.");
+        return call("/checkin", "POST", {}, "Check-in started. Look in this bot's chat.", "Could not start the check-in.");
       },
       [call]
     );
@@ -1758,7 +1974,7 @@
       function (cardId, action) {
         const path = "/tasks/" + encodeURIComponent(cardId) + "/" + (action === "start" ? "start" : "hide");
         const msg = action === "start" ? "Marked started." : "Hidden; the bot will skip this topic.";
-        return call(path, "POST", {}, msg, "Could not update task card.");
+        return call(path, "POST", {}, msg, "Could not update the task card.");
       },
       [call]
     );
@@ -1770,7 +1986,7 @@
           "DELETE",
           undefined,
           "Topic allowed again.",
-          "Could not update topic."
+          "Could not update the topic."
         );
       },
       [call]
@@ -1780,7 +1996,7 @@
       function () {
         return SDK.fetchJSON(API + "/packet/preview")
           .catch(function (err) {
-            showToast((err && err.message) || "Could not load context preview.", "error");
+            showToast((err && err.message) || "Could not load it.", "error");
             return null;
           });
       },
@@ -1797,8 +2013,8 @@
     );
 
     const onPatchLoop = useCallback(
-      function (loopId, payload) {
-        return call("/loops/" + encodeURIComponent(loopId), "PATCH", payload, "Saved.", "Could not save it.");
+      function (loopId, payload, message) {
+        return call("/loops/" + encodeURIComponent(loopId), "PATCH", payload, message || "Saved.", "Could not save it.");
       },
       [call]
     );
@@ -1825,25 +2041,40 @@
     );
 
     if (loading) {
-      return h("div", { className: "hq-pro-page" }, h("p", { className: "hq-pro-empty" }, "Loading…"));
+      return h(
+        "div",
+        { className: "hq-pro-page", "aria-busy": "true" },
+        h("div", { className: "hq-pro-card hq-pro-ghost is-short" }),
+        h("div", { className: "hq-pro-card hq-pro-ghost" }),
+        h("p", { className: "hq-pro-foot is-center" }, "Loading…")
+      );
     }
     if (error || !overview) {
       return h(
         "div",
         { className: "hq-pro-page" },
         h(
-          Card,
-          null,
-          h(CardHeader, null, h(CardTitle, null, "Could not load Proactivity (Beta)"), h(CardDescription, null, error || "Unknown error")),
-          h(CardContent, null, h(Button, { onClick: load }, "Try Again"))
+          Group,
+          { title: "Could not load Proactivity (Beta)" },
+          h(
+            CardBox,
+            null,
+            h(
+              "div",
+              { className: "hq-pro-item" },
+              h("p", { className: "hq-pro-text" }, error || "Unknown error"),
+              h("div", { className: "hq-pro-actions" }, h(Button, { size: "sm", onClick: load }, "Try Again"))
+            )
+          )
         )
       );
     }
 
     const st = overview.status;
     const enabled = !!st.enabled;
-    const quietRange = st.settings.quiet_start + "–" + st.settings.quiet_end;
-    const usage = usageFor(st);
+    const turn = function (on) {
+      patchSettings({ enabled: on }, on ? "Proactivity (Beta) is on." : "Proactivity (Beta) is off.");
+    };
 
     return h(
       "div",
@@ -1851,98 +2082,36 @@
       Toast ? h(Toast, { toast: toast }) : null,
       h(
         "div",
-        { className: "hq-pro-hero" },
+        { className: "hq-pro-card hq-pro-head" },
         h(
           "div",
-          { className: "hq-pro-hero-copy" },
+          { className: "hq-pro-row-copy" },
           h(
-            "div",
-            { className: "hq-pro-title-row" },
-            h("h1", { className: "hq-pro-title" }, "Proactivity"),
-            h("span", { className: "hq-pro-beta-pill" }, "BETA · " + st.version)
+            "h1",
+            { className: "hq-pro-head-title" },
+            "Proactivity",
+            h("span", { className: "hq-pro-beta" }, "Beta")
           ),
-          h(
-            "p",
-            { className: "hq-pro-subtitle" },
-            "Keeps track of what is left open in your chats with this bot and speaks up when something is due. It only reads and tells you: nothing is sent to anyone else, booked, paid or deleted without you."
-          )
+          h("div", { className: "hq-pro-row-sub" }, headLine(st))
         ),
-        h(
-          "div",
-          { className: "hq-pro-hero-actions" },
-          h(ToggleSwitch, {
-            checked: enabled,
-            disabled: busy,
-            label: enabled ? "On" : "Off",
-            onToggle: function () {
-              patchSettings({ enabled: !enabled }, !enabled ? "Proactivity (Beta) is on." : "Proactivity (Beta) is off.");
-            },
-          })
-        )
+        h(Switch, { label: "Proactivity", checked: enabled, disabled: busy, onChange: turn })
       ),
       !enabled
-        ? h(OffExplainer, {
-            saving: busy,
-            onEnable: function () { patchSettings({ enabled: true }, "Proactivity (Beta) is on."); },
-          })
+        ? h(OffExplainer, { saving: busy, onEnable: function () { turn(true); } })
         : h(
             React.Fragment,
             null,
-            h(
-              "div",
-              { className: "hq-pro-stats" },
-              h(
-                "div",
-                { className: "hq-pro-stat" },
-                h("div", { className: "hq-pro-stat-label" }, "Finds waiting"),
-                h("div", { className: "hq-pro-stat-value" }, String(st.counts.pending_offers)),
-                h("div", { className: "hq-pro-stat-sub" }, whereWords(st.inbox))
-              ),
-              h(
-                "div",
-                { className: "hq-pro-stat" },
-                h("div", { className: "hq-pro-stat-label" }, "Open items"),
-                h("div", { className: "hq-pro-stat-value" }, String(st.counts.open_loops)),
-                h("div", { className: "hq-pro-stat-sub" }, st.counts.snoozed_loops + " snoozed · " + st.counts.active_watches + " watched")
-              ),
-              h(
-                "div",
-                { className: "hq-pro-stat" },
-                h("div", { className: "hq-pro-stat-label" }, usage.label),
-                h("div", { className: "hq-pro-stat-value" }, usage.used + " of " + usage.limit),
-                h("div", { className: "hq-pro-stat-sub" }, "Your limit is " + usage.limit + " a day")
-              ),
-              h(
-                "div",
-                { className: "hq-pro-stat" },
-                h("div", { className: "hq-pro-stat-label" }, "Quiet hours"),
-                h("div", { className: "hq-pro-stat-value" }, st.quiet_hours_active ? "On now" : "Not now"),
-                h("div", { className: "hq-pro-stat-sub" }, quietRange + (st.timezone ? " · " + st.timezone : ""))
-              )
-            ),
-            h(
-              "div",
-              { className: "hq-pro-tabs", role: "tablist" },
-              [
-                ["today", "Today (" + st.counts.pending_offers + ")"],
-                ["loops", "Open Items (" + st.counts.open_loops + ")"],
+            h(Segmented, {
+              label: "Proactivity",
+              value: tab,
+              onChange: setTab,
+              options: [
+                ["today", "Today"],
+                ["loops", "Open Items"],
                 ["history", "History"],
                 ["settings", "Settings"],
-              ].map(function (entry) {
-                return h(
-                  "button",
-                  {
-                    key: entry[0],
-                    type: "button",
-                    role: "tab",
-                    "aria-selected": tab === entry[0],
-                    className: "hq-pro-tab" + (tab === entry[0] ? " is-active" : ""),
-                    onClick: function () { setTab(entry[0]); },
-                  },
-                  entry[1]
-                );
-              })
-            ),
+              ],
+            }),
             tab === "loops"
               ? h(OpenItemsTab, {
                   overview: overview,
@@ -1963,6 +2132,7 @@
                   ? h(SettingsTab, {
                       settings: st.settings,
                       timezone: st.timezone,
+                      version: st.version,
                       busy: busy,
                       onSave: function (next) { patchSettings(next, "Saved."); },
                       onInvalid: function (message) { showToast(message, "error"); },
