@@ -121,6 +121,20 @@ Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
 
 > **How Proactivity differs from `Tasks › Ideas` (`hermes-hq-push`):** `Tasks › Ideas` is the lightweight swipe queue for quick reminders/ideas; Proactivity is your Chief-of-Staff check-in in Bot Chat that synthesizes calendar, docs, chats, and open work into concrete Start/Hide action cards. Proactivity reads `tasks.db` strictly read-only so it never re-pitches items already on your task list or in Ideas.
 
+### 0.6.0-beta.3
+
+The page was redesigned again, to look and work like the rest of Hermes HQ. What the plugin does is unchanged; the page is told three more things (`next_checkin`, `last_checkin`, `counts.pending_tasks`) and a few log lines read more plainly.
+
+- **One line says what is going on.** The top shows a state tile, a Beta pill and one status line, in a fixed order of importance: off, a check-in that couldn't be scheduled (with **Details**), checking in now, looking through chats, quiet hours, on with the next check-in, on with none.
+- **Three widths.** On a phone it is one column. From 600 px the column is centred. From 860 px the tabs and the switch move into the top bar and each tab gets a second column that stays in view (the schedule on Today, things to watch on Open Items, what it has learned on History). Nothing scrolls sideways from 320 to 1400 px.
+- **Before it is on** there is one page: what it does, the read-only promise, two picks (morning time, where it tells you) and **Turn On Proactivity**, which saves the picks and the switch together.
+- **Today** starts with when it last looked and the two things you can ask for (**Check In Now**, **Look Now**). Finds that wait on you are cards with one main action; finds that need nothing from you are folded away. Tasks it offered and recent check-ins follow.
+- **Open Items** is a reminders list: tick the circle to mark an item done, with **Undo** for five seconds. Opening, adding and watching happen in sheets, never in the list. Dates are picked from Today, Tomorrow, Next week or a day.
+- **History** shows what it learned about topics and about kinds of suggestion in one place, with **Allow Again** on anything hidden or paused. Activity is grouped by day, quiet looks in a row fold into one line, older log lines are put into today's words, and nothing counts what a look cost.
+- **Settings saves as you go.** There is no Save bar: a switch or a pick saves that one setting at once and puts it back if Hermes says no; a number waits until you stop nudging it; your own words save when you pause or leave the box. A one-line picture of the day shows check-ins, daytime looks and quiet hours, and warns when a check-in falls inside quiet hours. The rarely changed settings are five folds under Advanced.
+- **Only the thing you touched waits.** Each action marks its own row or button busy; the rest of the page stays usable.
+- Sheets use the host's dialog when it has one and the page's own when it does not. Every size of type respects the host's smallest size, and boxes you type in are 16 px so iOS does not zoom.
+
 ### 0.6.0-beta.2
 
 The page was rebuilt; nothing about what the plugin does changed.

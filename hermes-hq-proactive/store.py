@@ -14,7 +14,7 @@ import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from . import clock, policy
@@ -490,7 +490,7 @@ _SETTING_WORDS = {
     "checkin_days": "morning check-in days",
     "midday_checkin": "the midday check-in",
     "midday_time": "midday check-in time",
-    "live_radar_hours": "daytime live radar",
+    "live_radar_hours": "daytime looks",
     "scout_tools_enabled": "reading connected apps during check-ins",
     "cli_read_enabled": "read-only CLI lookups",
     "cli_read_programs": "allowed read-only CLI tools",
@@ -1061,7 +1061,7 @@ class ProactiveStore:
             event_type="calibration_reset",
             category=category or "all",
             trigger="user",
-            summary=f"Reset calibration for {category or 'all categories'}.",
+            summary="Forgot what it had learned" + (f" about {category.replace('_', ' ')}" if category else "") + ".",
             outcome="reset",
         )
         return self.list_calibration()
@@ -2042,6 +2042,9 @@ class ProactiveStore:
         open_loops = len(self.list_loops(status="open", limit=300))
         snoozed_loops = len(self.list_loops(status="snoozed", limit=300))
         active_watches = len(self.list_watches(active_only=True))
+        pending_tasks = sum(
+            1 for task in self.list_recent_deck_tasks(days=7, limit=25) if task.get("status") == "pending"
+        )
         last_check = self.get_last_check()
         return {
             "plugin": PLUGIN_ID,
@@ -2066,7 +2069,10 @@ class ProactiveStore:
                 "open_loops": open_loops,
                 "snoozed_loops": snoozed_loops,
                 "active_watches": active_watches,
+                "pending_tasks": pending_tasks,
             },
+            "next_checkin": self.next_checkin(settings, now_local),
+            "last_checkin": self.last_checkin(),
             "last_check": last_check,
             "last_sweep": last_check,   # 0.2.0 name, kept for an older page still open in a browser
             "last_auto_check_at": self.get_meta("last_auto_check_at"),
@@ -2077,6 +2083,63 @@ class ProactiveStore:
             "deckCards": True,
             "deckCardsShown": self.deck_cards_enabled(),
             "settings": settings,
+        }
+
+    @staticmethod
+    def next_checkin(settings: Mapping[str, Any], now_local: datetime) -> Optional[Dict[str, Any]]:
+        """The next scheduled check-in on the Hermes clock, from the settings alone:
+        ``{"at": ISO with offset, "slot": "morning"|"midday", "weekdays_only": bool}``, or None
+        when none is due in the coming week. It says what is asked for; whether the job could be
+        scheduled is ``brief_job`` / ``midday_job``."""
+        if not settings.get("enabled"):
+            return None
+        if str(settings.get("autonomy_mode") or "prep").lower() == "observe":
+            return None
+        slots: List[Tuple[str, int, int, bool]] = []
+        if bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True))):
+            raw = str(settings.get("checkin_time") or "").strip()
+            if not raw:
+                try:
+                    raw = f"{max(0, min(23, int(settings.get('brief_hour', 8)))):02d}:00"
+                except (TypeError, ValueError):
+                    raw = "08:00"
+            hh, mm = policy.parse_hhmm(raw, (8, 0))
+            weekdays = str(settings.get("checkin_days") or "daily").strip().lower() == "weekdays"
+            slots.append(("morning", hh, mm, weekdays))
+        if settings.get("midday_checkin"):
+            hh, mm = policy.parse_hhmm(str(settings.get("midday_time") or "13:00"), (13, 0))
+            slots.append(("midday", hh, mm, True))
+        if not slots:
+            return None
+        for offset in range(8):
+            day = (now_local + timedelta(days=offset)).date()
+            best: Optional[Tuple[datetime, str, bool]] = None
+            for slot, hh, mm, weekdays in slots:
+                if weekdays and day.weekday() >= 5:
+                    continue
+                at = datetime(day.year, day.month, day.day, hh, mm, tzinfo=now_local.tzinfo)
+                if at <= now_local:
+                    continue
+                if best is None or at < best[0]:
+                    best = (at, slot, weekdays)
+            if best is not None:
+                return {"at": best[0].isoformat(timespec="minutes"), "slot": best[1], "weekdays_only": best[2]}
+        return None
+
+    def last_checkin(self) -> Optional[Dict[str, Any]]:
+        """The newest check-in, as the page's top line needs it, or None before the first one."""
+        rows = self.list_checkins(limit=1)
+        if not rows:
+            return None
+        row = rows[0]
+        return {
+            "id": row.get("id"),
+            "slot": row.get("slot"),
+            "started_at": row.get("started_at"),
+            "outcome": row.get("outcome") or "",
+            "card_ids": list(row.get("card_ids") or []),
+            "tool_calls": int(row.get("tool_calls") or 0),
+            "blocked_calls": int(row.get("blocked_calls") or 0),
         }
 
     def get_turn_snapshot(self, *, hours: int = 48, now: Optional[datetime] = None) -> Dict[str, Any]:

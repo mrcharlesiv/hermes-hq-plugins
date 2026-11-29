@@ -993,7 +993,7 @@ def register(ctx) -> None:
                 event_type="live_radar_alert",
                 category=category,
                 trigger="live_radar",
-                summary=f"Live radar alerted Bot Chat: {title}",
+                summary=f"Alerted you in this bot's chat: {title}",
                 outcome="said",
                 details={"offer_id": offer_id, "source": source, "delivery_id": delivery_id},
             )
@@ -1133,7 +1133,7 @@ def register(ctx) -> None:
             store.log_audit(
                 event_type="scout_started",
                 trigger="slash_command",
-                summary="Started a Chief-of-Staff check-in in this bot's chat.",
+                summary="Started a check-in in this bot's chat.",
                 outcome="said",
                 details={"delivery_id": res.get("delivery_id")},
             )

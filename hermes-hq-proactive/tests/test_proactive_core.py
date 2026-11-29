@@ -1452,6 +1452,64 @@ def test_settings_are_checked_and_kept(tmp_path):
     assert again.get_settings()["daily_offer_budget"] == 4
 
 
+def test_the_page_is_told_the_next_check_in_the_last_one_and_what_waits(tmp_path):
+    st = _make_store(tmp_path)
+    # Off: nothing is scheduled, and nothing has run.
+    status = st.get_status(now_local=NOW_LOCAL)
+    assert status["next_checkin"] is None and status["last_checkin"] is None
+    assert status["counts"]["pending_tasks"] == 0
+
+    # On at 14:00 on a Wednesday: the morning check-in is tomorrow, on the Hermes clock.
+    st.update_settings({"enabled": True, "checkin_time": "08:00"})
+    nxt = st.get_status(now_local=NOW_LOCAL)["next_checkin"]
+    assert nxt == {"at": "2026-03-05T08:00-06:00", "slot": "morning", "weekdays_only": False}
+    # A midday one later today comes first; one already past today does not.
+    st.update_settings({"midday_checkin": True, "midday_time": "15:30"})
+    assert st.get_status(now_local=NOW_LOCAL)["next_checkin"] == {
+        "at": "2026-03-04T15:30-06:00", "slot": "midday", "weekdays_only": True}
+    st.update_settings({"midday_time": "13:00"})
+    assert st.get_status(now_local=NOW_LOCAL)["next_checkin"]["slot"] == "morning"
+    # Weekdays only, asked on a Friday evening: Monday.
+    st.update_settings({"midday_checkin": False, "checkin_days": "weekdays"})
+    friday = NOW_LOCAL + timedelta(days=2, hours=5)
+    assert st.get_status(now_local=friday)["next_checkin"] == {
+        "at": "2026-03-09T08:00-05:00", "slot": "morning", "weekdays_only": True}
+    # No check-in asked for, or only keeping track: none.
+    st.update_settings({"morning_checkin": False})
+    assert st.get_status(now_local=NOW_LOCAL)["next_checkin"] is None
+    st.update_settings({"morning_checkin": True, "autonomy_mode": "observe"})
+    assert st.get_status(now_local=NOW_LOCAL)["next_checkin"] is None
+
+    # The newest check-in, and the tasks from it still waiting for an answer.
+    first = st.open_checkin(slot="morning", local_date="2026-03-04")
+    assert st.get_status(now_local=NOW_LOCAL)["last_checkin"]["outcome"] == "running"
+    st.save_deck_task(card_id="pt-1111111111", title="Draft Tuesday standup notes", pitch="Three open items overlap.",
+                      action_prompt="Draft the notes.", checkin_id=first["id"])
+    st.save_deck_task(card_id="pt-2222222222", title="Compare the two venue quotes", pitch="Both quotes are in.",
+                      action_prompt="Compare them.", checkin_id=first["id"])
+    st.finish_checkin(first["id"], outcome="said", tool_calls=3, blocked_calls=1, card_ids=["pt-1111111111", "pt-2222222222"])
+    st.respond_deck_task("pt-2222222222", "hide")
+    status = st.get_status(now_local=NOW_LOCAL)
+    last = status["last_checkin"]
+    assert (last["id"], last["slot"], last["outcome"]) == (first["id"], "morning", "said")
+    assert (last["tool_calls"], last["blocked_calls"]) == (3, 1)
+    assert last["card_ids"] == ["pt-1111111111", "pt-2222222222"]
+    assert status["counts"]["pending_tasks"] == 1
+
+
+def test_what_the_log_says_is_in_plain_words(tmp_path):
+    st = _on(tmp_path)
+    st.update_settings({"live_radar_hours": 3})
+    st.reset_calibration("follow_up")
+    st.reset_calibration(None)
+    lines = [row["summary"] for row in st.list_audit(limit=20)]
+    assert "Forgot what it had learned about follow up." in lines
+    assert "Forgot what it had learned." in lines
+    assert any("daytime looks" in line for line in lines)
+    for line in lines:
+        assert not re.search(r"calibration|radar|Chief-of-Staff|\btokens?\b", line, re.I), line
+
+
 def test_an_item_can_be_edited_reopened_and_says_who_closed_it(tmp_path):
     st = _on(tmp_path)
     loop, _ = st.add_loop(kind="commitment", title="Send the lease", due_at=policy.iso_utc(NOW_UTC))
