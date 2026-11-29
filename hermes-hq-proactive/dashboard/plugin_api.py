@@ -509,7 +509,7 @@ def reset_calibration(body: Optional[CalibrationResetBody] = None) -> Dict[str, 
     return {"ok": True, "calibration": rows, "taste": st.list_taste(limit=40)}
 
 
-# ── Chief-of-Staff Check-Ins, Packet Preview, Taste & Task Deck (0.6.0) ───────
+# ── Check-Ins, Packet Preview, Taste & Task Deck (0.6.0) ──────────────────────
 
 @router.put("/cards")
 def announce_deck_cards() -> Dict[str, Any]:
@@ -585,7 +585,7 @@ def _trigger_checkin_now(slot: str = "manual") -> Dict[str, Any]:
     st.log_audit(
         event_type="scout_started",
         trigger="dashboard",
-        summary="Started a Chief-of-Staff check-in in this bot's chat.",
+        summary="Started a check-in in this bot's chat.",
         outcome="said",
         details={"delivery_id": res.get("delivery_id"), "slot": clean_slot},
     )
@@ -594,13 +594,13 @@ def _trigger_checkin_now(slot: str = "manual") -> Dict[str, Any]:
 
 @router.post("/scout")
 def trigger_scout() -> Dict[str, Any]:
-    """Start an on-demand read-only Chief-of-Staff check-in directly in this bot's chat."""
+    """Start an on-demand read-only check-in directly in this bot's chat."""
     return _trigger_checkin_now("manual")
 
 
 @router.post("/checkin")
 def trigger_checkin(body: Optional[CheckinRunBody] = None) -> Dict[str, Any]:
-    """Start a Chief-of-Staff check-in directly in this bot's chat."""
+    """Start a check-in directly in this bot's chat."""
     slot = body.slot if body is not None else "manual"
     return _trigger_checkin_now(slot)
 

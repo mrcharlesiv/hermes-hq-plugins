@@ -672,12 +672,24 @@ def register(ctx) -> None:
                 " If the user asked for this themselves while the check-in was running, say you were "
                 "in a read-only Proactivity check-in and ask them to send it again."
             )
+            kind_words = {
+                "morning": "the morning check-in",
+                "midday": "the midday check-in",
+                "manual": "a check-in",
+                "radar": "a daytime look",
+            }.get(str(ft.kind or "").strip().lower(), "a check-in")
+            action_words = {
+                "send_message": "sending a message",
+                "terminal": "running a terminal command",
+                "write_file": "changing a file",
+                "patch": "changing a file",
+            }.get(str(name or "").strip().lower(), "taking an outside action")
             store.log_audit(
                 event_type="fence_blocked_tool",
                 trigger="pre_tool_call",
-                summary=f"Stopped '{name}' in {ft.kind}, which only reads.",
+                summary=f"Kept it from {action_words} during {kind_words}. It only reads.",
                 outcome="blocked",
-                details={"reason": verdict.reason, "turn_id": turn, "kind": ft.kind},
+                details={"tool": name, "reason": verdict.reason, "turn_id": turn, "kind": ft.kind},
             )
             return {"action": "block", "message": reason}
 
@@ -993,7 +1005,7 @@ def register(ctx) -> None:
                 event_type="live_radar_alert",
                 category=category,
                 trigger="live_radar",
-                summary=f"Live radar alerted Bot Chat: {title}",
+                summary=f"Alerted you in this bot's chat: {title}",
                 outcome="said",
                 details={"offer_id": offer_id, "source": source, "delivery_id": delivery_id},
             )
@@ -1133,7 +1145,7 @@ def register(ctx) -> None:
             store.log_audit(
                 event_type="scout_started",
                 trigger="slash_command",
-                summary="Started a Chief-of-Staff check-in in this bot's chat.",
+                summary="Started a check-in in this bot's chat.",
                 outcome="said",
                 details={"delivery_id": res.get("delivery_id")},
             )
