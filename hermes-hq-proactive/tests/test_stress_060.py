@@ -1479,6 +1479,20 @@ def test_beta4_cron_wrapped_radar_fence_and_morning_duet_polish(tmp_path: Path):
     assert cli_read.validate_invocation("spark", ["event", "create"], allowed_programs=["spark"])[0] is False
     assert cli_read.validate_invocation("spark", ["draft", "create"], allowed_programs=["spark"])[0] is False
 
+    # 0.6.0-beta.5: cli_read discovers & executes binaries in fallback dirs even under stripped launchd PATH.
+    fake_home = tmp_path / "launchd_home"
+    user_bin = fake_home / ".local" / "bin"
+    user_bin.mkdir(parents=True)
+    fake_gws = user_bin / "gws"
+    fake_gws.write_text("#!/bin/sh\necho ok-from-fallback\n", encoding="utf-8")
+    fake_gws.chmod(0o755)
+    with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=False), \
+         mock.patch.object(cli_read, "_FALLBACK_SYSTEM_BIN_DIRS", ()), \
+         mock.patch.object(cli_read.Path, "home", return_value=fake_home):
+        assert cli_read.available_programs(["gws"]) == ["gws"]
+        res_fb = cli_read.run("gws", ["calendar", "events", "list"], allowed_programs=["gws"])
+        assert res_fb["ok"] is True and "ok-from-fallback" in res_fb["output"]
+
 
 
 

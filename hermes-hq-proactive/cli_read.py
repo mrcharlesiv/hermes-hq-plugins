@@ -113,13 +113,68 @@ def enabled_programs(configured: Optional[Sequence[str]] = None) -> Tuple[str, .
     return tuple(out)
 
 
+_FALLBACK_SYSTEM_BIN_DIRS: Tuple[str, ...] = (
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+)
+
+_FALLBACK_HOME_BIN_REL_DIRS: Tuple[str, ...] = (
+    ".local/bin",
+    "local/node/bin",
+    ".npm-global/bin",
+    ".volta/bin",
+    ".asdf/shims",
+    ".mise/shims",
+)
+
+
+def _augmented_path(extra_dir: Optional[str] = None) -> str:
+    """Build a search PATH that survives stripped launchd/systemd environments.
+
+    Preserves ``os.environ["PATH"]`` order first, then appends existing standard
+    Homebrew / local-user binary directories (and ``extra_dir`` if given).
+    """
+    parts: List[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        clean = str(entry or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            parts.append(clean)
+
+    for raw in (os.environ.get("PATH") or "").split(os.pathsep):
+        _add(raw)
+    if extra_dir:
+        _add(extra_dir)
+    for sys_dir in _FALLBACK_SYSTEM_BIN_DIRS:
+        if os.path.isdir(sys_dir):
+            _add(sys_dir)
+    home = Path.home()
+    for rel in _FALLBACK_HOME_BIN_REL_DIRS:
+        cand = home / rel
+        if cand.is_dir():
+            _add(str(cand))
+    return os.pathsep.join(parts)
+
+
+def _resolve_binary(
+    prog: str,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> Optional[str]:
+    if which_fn is not None:
+        return which_fn(prog)
+    return shutil.which(prog, path=_augmented_path())
+
+
 def available_programs(
     configured: Optional[Sequence[str]] = None,
     *,
-    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
 ) -> List[str]:
-    """Enabled preset names whose binary actually exists on PATH."""
-    return [prog for prog in enabled_programs(configured) if which_fn(prog)]
+    """Enabled preset names whose binary exists on PATH or standard user bin dirs."""
+    return [prog for prog in enabled_programs(configured) if _resolve_binary(prog, which_fn)]
 
 
 def _flag_head(arg: str) -> str:
@@ -209,8 +264,9 @@ def validate_invocation(
     return True, "", clean
 
 
-def _minimal_env() -> Dict[str, str]:
+def _minimal_env(*, extra_bin_dir: Optional[str] = None) -> Dict[str, str]:
     env = {k: os.environ[k] for k in _SAFE_ENV_PASSTHROUGH if k in os.environ}
+    env["PATH"] = _augmented_path(extra_bin_dir)
     env.update({
         "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
@@ -289,7 +345,7 @@ def run(
     *,
     allowed_programs: Optional[Sequence[str]] = None,
     redact_fn: Optional[Callable[[str], str]] = None,
-    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
     runner: Any = None,
     timeout: float = TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
@@ -299,17 +355,19 @@ def run(
         return {"ok": False, "error": err}
 
     prog = str(program).strip().lower()
-    binary = which_fn(prog)
+    binary = _resolve_binary(prog, which_fn)
     if not binary or not Path(binary).is_file():
         return {"ok": False, "error": f"'{prog}' is not installed on this machine."}
 
-    argv = [str(Path(binary).resolve()), *clean_args]
+    resolved_bin = Path(binary).resolve()
+    argv = [str(resolved_bin), *clean_args]
+    child_env = _minimal_env(extra_bin_dir=str(resolved_bin.parent))
     stream_truncated = False
     try:
         with tempfile.TemporaryDirectory(prefix="hq-proactive-cli-") as tmpdir:
             if runner is None:
                 returncode, stdout, stderr, stream_truncated = _run_bounded(
-                    argv, cwd=tmpdir, env=_minimal_env(), timeout=timeout
+                    argv, cwd=tmpdir, env=child_env, timeout=timeout
                 )
             else:
                 proc = runner(
@@ -322,7 +380,7 @@ def run(
                     errors="replace",
                     timeout=timeout,
                     cwd=tmpdir,
-                    env=_minimal_env(),
+                    env=child_env,
                 )
                 stdout = str(getattr(proc, "stdout", "") or "")
                 stderr = str(getattr(proc, "stderr", "") or "")
