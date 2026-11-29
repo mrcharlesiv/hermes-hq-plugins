@@ -141,7 +141,6 @@
   max-height: calc(100vh - 32px);
   overflow-y: auto;
   scrollbar-width: thin;
-  overscroll-behavior: contain;
 }
 
 .hq-pro-settings {
@@ -466,7 +465,10 @@
 
 .hq-pro-link.is-start { align-self: flex-start; }
 .hq-pro-link.is-center { align-self: stretch; width: 100%; padding: 12px 0 0; text-align: center; }
-.hq-pro-link.is-danger { padding-left: var(--p-pad); color: var(--p-red); font-weight: 500; }
+.hq-pro-link.is-danger { padding-left: var(--p-pad); color: var(--p-text2); font-weight: 500; }
+@media (hover: hover) {
+  .hq-pro-link.is-danger:hover { color: var(--p-red); }
+}
 
 .hq-pro-switch {
   position: relative;
@@ -688,7 +690,7 @@
 
 .hq-pro-foot {
   padding: 0 var(--p-pad);
-  color: var(--p-text3);
+  color: var(--p-text2);
   font-size: var(--p-s12);
 }
 
@@ -976,11 +978,13 @@
 }
 
 .hq-pro-pulse-sub {
+  display: -webkit-box;
   overflow: hidden;
   color: var(--p-text2);
   font-size: var(--p-s13);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .hq-pro-look-actions {
@@ -1026,14 +1030,15 @@
   transition: opacity 0.15s;
 }
 
-/* Time-sensitive: an orange bar down the leading edge. */
+/* Time-sensitive: an inset orange pill down the leading edge so rounded corners and borders stay crisp. */
 .hq-pro-find.is-urgent::before {
   content: "";
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
+  top: 12px;
+  bottom: 12px;
+  left: 5px;
   width: 3px;
+  border-radius: 3px;
   background: var(--p-orange);
 }
 
@@ -1163,7 +1168,7 @@
 
 .hq-pro-task-title { font-size: var(--p-s16); font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
 .hq-pro-task-pitch { color: var(--p-text2); font-size: var(--p-s14); overflow-wrap: anywhere; }
-.hq-pro-task-source { color: var(--p-text3); font-size: var(--p-s12); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.hq-pro-task-source { color: var(--p-text2); font-size: var(--p-s12); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
 .hq-pro-task-foot {
   display: flex;
@@ -1268,7 +1273,7 @@
 
 .hq-pro-tl-time {
   flex: none;
-  color: var(--p-text3);
+  color: var(--p-text2);
   font-size: var(--p-s12);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -1305,14 +1310,15 @@
   transition: opacity 0.15s;
 }
 
-/* Overdue: a red bar on the card's leading edge. */
+/* Overdue: an inset red pill down the leading edge so it never pokes out of rounded corners. */
 .hq-pro-item.is-overdue::before {
   content: "";
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: calc(var(--p-pad) * -1);
+  top: 12px;
+  bottom: 12px;
+  left: calc(var(--p-pad) * -1 + 5px);
   width: 3px;
+  border-radius: 3px;
   background: var(--p-red);
 }
 
@@ -1392,7 +1398,7 @@ button.hq-pro-check:hover { border-color: var(--p-tint); }
 .hq-pro-due.is-orange { color: var(--p-orange); }
 .hq-pro-due.is-muted { font-weight: 500; }
 
-.hq-pro-item-detail { color: var(--p-text3); font-size: var(--p-s13); }
+.hq-pro-item-detail { color: var(--p-text2); font-size: var(--p-s13); }
 .hq-pro-item-end { align-self: center; }
 
 /* ---- History --------------------------------------------------------------------------- */
@@ -2131,8 +2137,11 @@ button.hq-pro-check:hover { border-color: var(--p-tint); }
 
 /* The narrowest phones: the two buttons keep their words, and give up their icons. */
 @container pro (max-width: 379px) {
-  /* The smallest phones: four tabs and two buttons still read in full. */
+  /* The smallest phones: four tabs, filter chips, and two buttons all read in full. */
   .hq-pro-tab { gap: 3px; padding: 0 2px; font-size: var(--p-s12); }
+  .hq-pro-filterbar { gap: 6px; }
+  .hq-pro-filterbar .hq-pro-chips { gap: 4px; }
+  .hq-pro-filterbar .hq-pro-chip { padding: 0 8px; gap: 4px; font-size: var(--p-s12); }
   .hq-pro-look-actions:not(.is-stacked) { gap: 6px; }
   .hq-pro-look-actions:not(.is-stacked) .hq-pro-btn { padding: 0 8px; font-size: var(--p-s14); }
   .hq-pro-look-actions:not(.is-stacked) .hq-pro-btn .hq-pro-icon { display: none; }
@@ -2248,7 +2257,9 @@ button.hq-pro-check:hover { border-color: var(--p-tint); }
 @media (prefers-reduced-motion: reduce) {
   .hq-pro-root *,
   .hq-pro-scope,
-  .hq-pro-scope * {
+  .hq-pro-scope *,
+  .hq-overlay:has(.hq-pro-sheet-host),
+  .hq-dialog:has(.hq-pro-sheet-host) {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

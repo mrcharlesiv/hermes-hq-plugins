@@ -27,7 +27,7 @@ const NOW = Date.parse("2026-03-04T20:00:00Z");
 // Words only the plugin's author understood. None may reach the page.
 const JARGON = [/Tier \d/, /ctx\.llm/, /\bconf\b/, /Bar \d+%/, /Deterministic/, /Signal-Gated/i, /sweep/i, /calibration/i,
   /open[- ]loop/i, /\bLLM\b/, /watermark/i, /Chief-of-Staff/i, /\btokens?\b/i, /\bpacket\b/i, /\bscout\b/i, /\boffers?\b/i,
-  /\bradar\b/i, /\bautonomy\b/i, /\bdeck\b/i, /\bcharacters\b/];
+  /\bradar\b/i, /\bautonomy\b/i, /\bdeck\b/i, /\bcharacters\b/, /\b[a-z]+_[a-z_]+\b/];
 
 // ---- A small React, a clock, and a pretend Hermes ---------------------------------------------
 
@@ -484,7 +484,7 @@ function overviewOn() {
   st.brief_job = "on";
   st.counts = { pending_offers: 4, open_loops: 3, snoozed_loops: 1, active_watches: 1, pending_tasks: 1 };
   st.last_check = { at: "2026-03-04T19:00:00Z", summary: "Checked: read 4 new messages in 1 chat, made 1 suggestion (sent to Tasks › Ideas)." };
-  st.next_checkin = { at: "2026-03-05T08:00-06:00", slot: "morning", weekdays_only: false };
+  st.next_checkin = { at: "2026-03-05T08:00:00-06:00", slot: "morning", weekdays_only: false };
   st.last_checkin = { id: "ck_1", slot: "morning", started_at: "2026-03-04T14:00:00Z", outcome: "said",
     card_ids: ["pt-1111111111"], tool_calls: 3, blocked_calls: 0 };
   data.checkins = [
@@ -851,22 +851,37 @@ test("Copy & Done copies first; nothing is recorded when the copy fails", async 
   const release = ui.hold("POST", "/offers/");
   await press(ui, button(ui.tree, "Copy & Done"), "Copy & Done");
   assert.deepEqual(copied, ["Hello, checking in on the shelving quote."]);
-  // The card leaves at once, before Hermes has answered.
+  // The card leaves at once with an Undo bar; the POST waits for the 5-second Undo window.
   assert.deepEqual(byClass(ui.tree, "hq-pro-find").map((card) => text(byClass(card, "hq-pro-find-title")[0])),
     ["Check the train times for Saturday"]);
+  assert.match(text(snack(ui.tree)), /Copied and marked done/);
+  assert.ok(button(snack(ui.tree), "Undo"), "suggestion response offers Undo");
+  assert.equal(ui.sent("POST", "/offers/").length, 0, "held until Undo window closes");
+  await ui.tick(5000);
   release();
   await ui.settle();
   const posts = ui.sent("POST", "/offers/");
   assert.equal(posts.length, 1);
   assert.equal(posts[0].route, "/offers/of_2/respond");
   assert.deepEqual(posts[0].body, { action: "edited_accept", snooze_hours: 24 });
-  assert.match(text(snack(ui.tree)), /Copied and marked done/);
+});
+
+test("tapping Undo within 5 seconds cancels a suggestion answer and puts the card back", async () => {
+  const ui = await mount(overviewOn());
+  await press(ui, button(ui.tree, "Not helpful"), "Not helpful");
+  assert.equal(byClass(ui.tree, "hq-pro-find").length, 1);
+  assert.equal(ui.sent("POST", "/offers/").length, 0);
+  await press(ui, button(snack(ui.tree), "Undo"), "Undo");
+  assert.equal(byClass(ui.tree, "hq-pro-find").length, 2, "the card is back immediately");
+  await ui.tick(6000);
+  assert.equal(ui.sent("POST", "/offers/").length, 0, "nothing was ever sent to Hermes");
 });
 
 test("a find that will not save comes back, with a plain reason", async () => {
   const ui = await mount(overviewOn(), { clipboard: { writeText: () => Promise.resolve() } });
   ui.fail("POST", "/offers/", "Hermes is restarting.");
   await press(ui, button(ui.tree, "Copy & Done"), "Copy & Done");
+  await ui.tick(5000);
   assert.equal(byClass(ui.tree, "hq-pro-find").length, 2, "the card is back");
   assert.match(text(snack(ui.tree)), /Hermes is restarting\./);
 });
@@ -878,21 +893,25 @@ test("Later opens a menu of three, and each says how long", async () => {
   assert.deepEqual(byRole(menu, "menuitem").map(text), ["Tomorrow", "In 3 days", "Next week"]);
   await choose(ui, "In 3 days");
   assert.equal(byRole(ui.tree, "menu").length, 0, "the menu closes");
-  assert.deepEqual(ui.sent("POST", "/offers/of_2/respond").map((call) => call.body), [{ action: "snooze", snooze_hours: 72 }]);
   assert.match(text(snack(ui.tree)), /Put off\. Back in 3 days\./);
+  await ui.tick(5000);
+  assert.deepEqual(ui.sent("POST", "/offers/of_2/respond").map((call) => call.body), [{ action: "snooze", snooze_hours: 72 }]);
 
   const other = await mount(overviewOn());
   await press(other, labelled(other.tree, "More for Gone quiet with Acme: the shelving quote"), "the ⋯ button");
   await choose(other, "Dismiss");
+  await other.tick(5000);
   assert.deepEqual(other.sent("POST", "/offers/of_2/respond").map((call) => call.body), [{ action: "dismiss", snooze_hours: 24 }]);
 });
 
 test("a find the bot already said: Helpful or Not helpful", async () => {
   const ui = await mount(overviewOn());
   await press(ui, button(ui.tree, "Helpful"), "Helpful");
+  await ui.tick(5000);
   assert.deepEqual(ui.sent("POST", "/offers/of_3/respond").map((call) => call.body), [{ action: "accept", snooze_hours: 24 }]);
   const other = await mount(overviewOn());
   await press(other, button(other.tree, "Not helpful"), "Not helpful");
+  await other.tick(5000);
   assert.deepEqual(other.sent("POST", "/offers/of_3/respond").map((call) => call.body), [{ action: "dismiss", snooze_hours: 24 }]);
 });
 
@@ -907,13 +926,15 @@ test("finds that need nothing from you are folded away, and can be removed", asy
   const rows = byClass(ui.tree, "hq-pro-mini");
   assert.deepEqual(rows.map((row) => text(byClass(row, "hq-pro-mini-title")[0])), ["Compare the two venue quotes"]);
   await press(ui, button(rows[0], "Remove"), "Remove");
+  await ui.tick(5000);
   assert.deepEqual(ui.sent("POST", "/offers/of_4/respond").map((call) => call.body), [{ action: "dismiss", snooze_hours: 24 }]);
 });
 
 test("a task it offered: Hide, or mark it already started; only that card waits", async () => {
   const ui = await mount(overviewOn());
   const card = byClass(ui.tree, "hq-pro-task")[0];
-  assert.match(text(card), /1 of 1 Draft Tuesday standup notes Three open items overlap Tuesday's agenda\. Calendar · Tue 09:00 Waiting in this bot's chat Hide/);
+  assert.match(text(card), /Draft Tuesday standup notes Three open items overlap Tuesday's agenda\. Calendar · Tue 09:00 Waiting in this bot's chat Hide/);
+  assert.doesNotMatch(text(card), /1 of 1/, "single task hides redundant 1 of 1 counter");
   const release = ui.hold("POST", "/tasks/");
   await press(ui, button(card, "Hide"), "Hide");
   const hide = all(byClass(ui.tree, "hq-pro-task")[0], (n) => n.type === "button" && n.props["aria-busy"] === "true")[0];
@@ -1080,7 +1101,7 @@ test("an item opens in a sheet: read it, edit it, put it off, drop it", async ()
   const open = () => press(ui, byClass(byClass(ui.tree, "hq-pro-item").find((row) => /signed lease/.test(text(row))), "hq-pro-item-main")[0], "the row");
   await open();
   let sheet = dialog(ui.tree);
-  assert.match(text(sheet), /Open item It was asked for by Monday\. Signed copy attached, thank you\./);
+  assert.match(text(sheet), /Item It was asked for by Monday\. Signed copy attached, thank you\./);
   // Kind is four pills with icons, not a pop-up list.
   assert.equal(all(sheet, (n) => n.type === "select").length, 0);
   const kinds = byRole(labelled(sheet, "Kind"), "radio");
@@ -1151,8 +1172,8 @@ test("a closed item opens to read, with Reopen", async () => {
 test("adding an item happens in a sheet", async () => {
   const ui = await mount(overviewOn(), { tab: "loops" });
   await press(ui, labelled(ui.tree, "Add"), "Add");
-  assert.deepEqual(byRole(byRole(ui.tree, "menu")[0], "menuitem").map(text), ["Open item", "Something to watch"]);
-  await choose(ui, "Open item");
+  assert.deepEqual(byRole(byRole(ui.tree, "menu")[0], "menuitem").map(text), ["New item", "Something to watch"]);
+  await choose(ui, "New item");
   let sheet = dialog(ui.tree);
   assert.match(text(sheet), /New open item What is open Kind/);
   assert.equal(button(sheet, "Add Item").props.disabled, true, "it needs a title");
@@ -1280,7 +1301,7 @@ test("History: activity by day, in today's words, with no counts of what it cost
   assert.equal(lines[3], "Daytime looks every 3 hours.");
   assert.equal(lines[4], "Started a check-in in this bot's chat.");
   assert.equal(lines[6], "Alerted you in this bot's chat: The freeze is tomorrow");
-  assert.equal(lines[7], "Forgot what it had learned about follow up.");
+  assert.equal(lines[7], "Forgot what it had learned about follow-ups.");
   assert.equal(lines[8], "'Check the train times for Saturday' was marked done.");
   // Twelve lines, then the rest on request.
   assert.equal(lines.length, 12);
@@ -1292,9 +1313,9 @@ test("History: activity by day, in today's words, with no counts of what it cost
   const filter = labelled(ui.tree, "Which activity");
   assert.deepEqual(byRole(filter, "radio").map(text), ["All", "Found", "Messages", "Stopped", "Settings"]);
   await press(ui, byRole(filter, "radio")[3], "Stopped");
-  assert.deepEqual(byClass(ui.tree, "hq-pro-tl-text").map(text), ["Stopped 'send_message' in morning, which only reads."]);
+  assert.deepEqual(byClass(ui.tree, "hq-pro-tl-text").map(text), ["Kept it from sending a message during the morning check-in. It only reads."]);
   await press(ui, byRole(labelled(ui.tree, "Which activity"), "radio")[4], "Settings");
-  assert.deepEqual(byClass(ui.tree, "hq-pro-tl-text").map(text), ["Daytime looks every 3 hours.", "Forgot what it had learned about follow up."]);
+  assert.deepEqual(byClass(ui.tree, "hq-pro-tl-text").map(text), ["Daytime looks every 3 hours.", "Forgot what it had learned about follow-ups."]);
   noJargon(ui.tree, "history, filtered");
 });
 

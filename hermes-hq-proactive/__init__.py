@@ -672,12 +672,24 @@ def register(ctx) -> None:
                 " If the user asked for this themselves while the check-in was running, say you were "
                 "in a read-only Proactivity check-in and ask them to send it again."
             )
+            kind_words = {
+                "morning": "the morning check-in",
+                "midday": "the midday check-in",
+                "manual": "a check-in",
+                "radar": "a daytime look",
+            }.get(str(ft.kind or "").strip().lower(), "a check-in")
+            action_words = {
+                "send_message": "sending a message",
+                "terminal": "running a terminal command",
+                "write_file": "changing a file",
+                "patch": "changing a file",
+            }.get(str(name or "").strip().lower(), "taking an outside action")
             store.log_audit(
                 event_type="fence_blocked_tool",
                 trigger="pre_tool_call",
-                summary=f"Stopped '{name}' in {ft.kind}, which only reads.",
+                summary=f"Kept it from {action_words} during {kind_words}. It only reads.",
                 outcome="blocked",
-                details={"reason": verdict.reason, "turn_id": turn, "kind": ft.kind},
+                details={"tool": name, "reason": verdict.reason, "turn_id": turn, "kind": ft.kind},
             )
             return {"action": "block", "message": reason}
 

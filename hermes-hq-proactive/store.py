@@ -1061,10 +1061,21 @@ class ProactiveStore:
             event_type="calibration_reset",
             category=category or "all",
             trigger="user",
-            summary="Forgot what it had learned" + (f" about {category.replace('_', ' ')}" if category else "") + ".",
+            summary="Forgot what it had learned" + (f" about {self._category_label(category)}" if category else "") + ".",
             outcome="reset",
         )
         return self.list_calibration()
+
+    @staticmethod
+    def _category_label(category: str) -> str:
+        return {
+            "next_step": "next steps",
+            "follow_up": "follow-ups",
+            "pre_event": "getting ready for something",
+            "prepared_draft": "things coming due",
+            "pattern_automation": "requests you repeat",
+            "stale_check": "things gone quiet",
+        }.get(str(category or "").strip(), str(category or "").replace("_", " "))
 
     def count_recent_offers(self, *, hours: int = 24, min_tier: int = 1, now: Optional[datetime] = None) -> int:
         cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(hours=hours))
@@ -2038,7 +2049,14 @@ class ProactiveStore:
         quiet = policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"])
         offers_24h = self.count_recent_offers(hours=24, min_tier=1)
         interrupts_24h = self.count_recent_offers(hours=24, min_tier=2)
-        pending_offers = len(self.list_offers(status="pending", limit=200))
+        pending_offer_rows = self.list_offers(status="pending", limit=200)
+        pending_offers = len(pending_offer_rows)
+        waiting_offers = sum(
+            1
+            for offer in pending_offer_rows
+            if offer.get("delivered_to") not in ("ideas", "checkin")
+            and not (offer.get("delivered_to") == "chat" and not offer.get("said_at"))
+        )
         open_loops = len(self.list_loops(status="open", limit=300))
         snoozed_loops = len(self.list_loops(status="snoozed", limit=300))
         active_watches = len(self.list_watches(active_only=True))
@@ -2066,6 +2084,7 @@ class ProactiveStore:
             },
             "counts": {
                 "pending_offers": pending_offers,
+                "waiting_offers": waiting_offers,
                 "open_loops": open_loops,
                 "snoozed_loops": snoozed_loops,
                 "active_watches": active_watches,
@@ -2111,19 +2130,33 @@ class ProactiveStore:
             slots.append(("midday", hh, mm, True))
         if not slots:
             return None
+        tz = now_local.tzinfo
+        # Prefer a real named ZoneInfo when available so daylight-saving transitions keep the wall clock right.
+        if tz is not None and type(tz).__name__ == "timezone":
+            try:
+                from zoneinfo import ZoneInfo
+
+                named = clock.zone_name()
+                if "/" in named:
+                    zi = ZoneInfo(named)
+                    if now_local.utcoffset() == now_local.astimezone(zi).utcoffset():
+                        tz = zi
+                        now_local = now_local.astimezone(zi)
+            except Exception:
+                pass
         for offset in range(8):
             day = (now_local + timedelta(days=offset)).date()
             best: Optional[Tuple[datetime, str, bool]] = None
             for slot, hh, mm, weekdays in slots:
                 if weekdays and day.weekday() >= 5:
                     continue
-                at = datetime(day.year, day.month, day.day, hh, mm, tzinfo=now_local.tzinfo)
+                at = datetime(day.year, day.month, day.day, hh, mm, tzinfo=tz)
                 if at <= now_local:
                     continue
                 if best is None or at < best[0]:
                     best = (at, slot, weekdays)
             if best is not None:
-                return {"at": best[0].isoformat(timespec="minutes"), "slot": best[1], "weekdays_only": best[2]}
+                return {"at": best[0].isoformat(timespec="seconds"), "slot": best[1], "weekdays_only": best[2]}
         return None
 
     def last_checkin(self) -> Optional[Dict[str, Any]]:

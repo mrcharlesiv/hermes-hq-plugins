@@ -1462,23 +1462,37 @@ def test_the_page_is_told_the_next_check_in_the_last_one_and_what_waits(tmp_path
     # On at 14:00 on a Wednesday: the morning check-in is tomorrow, on the Hermes clock.
     st.update_settings({"enabled": True, "checkin_time": "08:00"})
     nxt = st.get_status(now_local=NOW_LOCAL)["next_checkin"]
-    assert nxt == {"at": "2026-03-05T08:00-06:00", "slot": "morning", "weekdays_only": False}
+    assert nxt == {"at": "2026-03-05T08:00:00-06:00", "slot": "morning", "weekdays_only": False}
     # A midday one later today comes first; one already past today does not.
     st.update_settings({"midday_checkin": True, "midday_time": "15:30"})
     assert st.get_status(now_local=NOW_LOCAL)["next_checkin"] == {
-        "at": "2026-03-04T15:30-06:00", "slot": "midday", "weekdays_only": True}
+        "at": "2026-03-04T15:30:00-06:00", "slot": "midday", "weekdays_only": True}
     st.update_settings({"midday_time": "13:00"})
     assert st.get_status(now_local=NOW_LOCAL)["next_checkin"]["slot"] == "morning"
-    # Weekdays only, asked on a Friday evening: Monday.
+    # Weekdays only, asked on a Friday evening: Monday (crossing DST).
     st.update_settings({"midday_checkin": False, "checkin_days": "weekdays"})
     friday = NOW_LOCAL + timedelta(days=2, hours=5)
     assert st.get_status(now_local=friday)["next_checkin"] == {
-        "at": "2026-03-09T08:00-05:00", "slot": "morning", "weekdays_only": True}
+        "at": "2026-03-09T08:00:00-05:00", "slot": "morning", "weekdays_only": True}
     # No check-in asked for, or only keeping track: none.
     st.update_settings({"morning_checkin": False})
     assert st.get_status(now_local=NOW_LOCAL)["next_checkin"] is None
     st.update_settings({"morning_checkin": True, "autonomy_mode": "observe"})
     assert st.get_status(now_local=NOW_LOCAL)["next_checkin"] is None
+
+    # waiting_offers excludes offers routed to Tasks › Ideas or waiting in the next check-in.
+    st.update_settings({"autonomy_mode": "prep"})
+    st.create_offer(category="follow_up", tier=1, title="Waiting on page", summary="Needs answer.")
+    o_ideas = st.create_offer(category="follow_up", tier=1, title="Sent to ideas", summary="In ideas.")["offer"]
+    st.mark_offer_delivered(o_ideas["id"], delivered_to="ideas")
+    o_checkin = st.create_offer(category="follow_up", tier=1, title="Queued for check-in", summary="Queued.")["offer"]
+    st.mark_offer_delivered(o_checkin["id"], delivered_to="checkin")
+    o_said = st.create_offer(category="next_step", tier=1, title="Said in chat", summary="Already said.")["offer"]
+    st.mark_offer_delivered(o_said["id"], delivered_to="chat")
+    st.mark_offers_said([o_said["id"]], delivery_id="del_1")
+    counts = st.get_status(now_local=NOW_LOCAL)["counts"]
+    assert counts["pending_offers"] == 4
+    assert counts["waiting_offers"] == 2
 
     # The newest check-in, and the tasks from it still waiting for an answer.
     first = st.open_checkin(slot="morning", local_date="2026-03-04")
@@ -1503,11 +1517,11 @@ def test_what_the_log_says_is_in_plain_words(tmp_path):
     st.reset_calibration("follow_up")
     st.reset_calibration(None)
     lines = [row["summary"] for row in st.list_audit(limit=20)]
-    assert "Forgot what it had learned about follow up." in lines
+    assert "Forgot what it had learned about follow-ups." in lines
     assert "Forgot what it had learned." in lines
     assert any("daytime looks" in line for line in lines)
     for line in lines:
-        assert not re.search(r"calibration|radar|Chief-of-Staff|\btokens?\b", line, re.I), line
+        assert not re.search(r"calibration|radar|Chief-of-Staff|\btokens?\b|\b[a-z]+_[a-z_]+\b", line, re.I), line
 
 
 def test_an_item_can_be_edited_reopened_and_says_who_closed_it(tmp_path):
@@ -1704,9 +1718,9 @@ def test_task_deck_capability_gate_validation_start_and_hide(tmp_path):
         "tasks": [
             {
                 "icon": "lightbulb",
-                "title": "Draft your ELT highlight and problem",
-                "pitch": "Tuesday's ELT Monthly asks each leader for one of each, and the lead spike to 5,800/week fits the problem slot.",
-                "action_prompt": "Search Notion for this week's lead numbers and draft both ELT points ready to paste.",
+                "title": "Draft your weekly standup highlight",
+                "pitch": "Tuesday's team sync asks each person for one highlight and one blocker, and the Acme rollout fits the blocker slot.",
+                "action_prompt": "Search Notion for this week's rollout notes and draft both standup points ready to paste.",
                 "category": "pre_event",
                 "confidence": 0.9,
             },
@@ -1724,16 +1738,16 @@ def test_task_deck_capability_gate_validation_start_and_hide(tmp_path):
     assert len(res["skipped"]) == 1  # unsafe auto-send task blocked by fence!
     cid = res["tasks"][0]["card_id"]
     assert cid == pkg.deck.card_id(
-        "Draft your ELT highlight and problem",
-        "Tuesday's ELT Monthly asks each leader for one of each, and the lead spike to 5,800/week fits the problem slot.",
+        "Draft your weekly standup highlight",
+        "Tuesday's team sync asks each person for one highlight and one blocker, and the Acme rollout fits the blocker slot.",
     )
 
     # User taps Start in chat -> pre_llm_call injects full execution plan & records acceptance!
     pre = ctx.hooks["pre_llm_call"][0]
-    start_msg = f"[Hermes HQ proactive {cid}: start]\nDraft your ELT highlight and problem"
+    start_msg = f"[Hermes HQ proactive {cid}: start]\nDraft your weekly standup highlight"
     injected = pre(user_message=start_msg, session_id="s_deck")
     assert injected is not None
-    assert "Search Notion for this week's lead numbers" in injected["context"]
+    assert "Search Notion for this week's rollout notes" in injected["context"]
     assert st.get_deck_task(cid)["status"] == "started"
     assert st.get_deck_task_states()[cid] == "started"
     assert any(t["started"] >= 1 for t in st.list_taste())

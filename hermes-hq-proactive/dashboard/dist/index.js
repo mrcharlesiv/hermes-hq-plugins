@@ -666,7 +666,7 @@
   // ---- Controls every tab is built from -----------------------------------------------------
 
   // The host's button, with an icon in front and a spinner in its place while its own request runs.
-  function Btn({ kind, size, icon, trail, busy, wide, className, disabled, onClick, type, label, children }) {
+  function Btn({ kind, size, icon, trail, busy, wide, className, disabled, onClick, type, label, menu, expanded, children }) {
     const props = {
       type: type || "button",
       className: cx("hq-pro-btn", kind ? "is-" + kind : "is-primary", size === "md" && "is-md", wide && "is-wide", className),
@@ -682,6 +682,8 @@
     }
     if (busy) props["aria-busy"] = "true";
     if (label) props["aria-label"] = label;
+    if (menu) props["aria-haspopup"] = "menu";
+    if (expanded !== undefined) props["aria-expanded"] = !!expanded;
     return h(
       Button,
       props,
@@ -723,12 +725,31 @@
     );
   }
 
+  function radioKeyNav(options, value, onChange) {
+    return function (e) {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowDown" && e.key !== "ArrowLeft" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const idx = options.findIndex(function (opt) { return String(opt[0]) === String(value); });
+      const dir = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
+      const nextIdx = (Math.max(0, idx) + dir + options.length) % options.length;
+      onChange(options[nextIdx][0]);
+      const btns = e.currentTarget && e.currentTarget.querySelectorAll ? e.currentTarget.querySelectorAll('[role="radio"]') : null;
+      if (btns && btns[nextIdx] && btns[nextIdx].focus) btns[nextIdx].focus();
+    };
+  }
+
   // Pills where one is picked: a list's filter, how often to look, when to be reminded.
   function Chips({ label, options, value, onChange, className, small }) {
+    const anySelected = options.some(function (opt) { return String(value) === String(opt[0]); });
     return h(
       "div",
-      { className: cx("hq-pro-chips", small && "is-small", className), role: "radiogroup", "aria-label": label },
-      options.map(function (opt) {
+      {
+        className: cx("hq-pro-chips", small && "is-small", className),
+        role: "radiogroup",
+        "aria-label": label,
+        onKeyDown: radioKeyNav(options, value, onChange),
+      },
+      options.map(function (opt, idx) {
         const active = String(value) === String(opt[0]);
         return h(
           "button",
@@ -736,6 +757,7 @@
             key: String(opt[0]),
             type: "button",
             role: "radio",
+            tabIndex: active || (!anySelected && idx === 0) ? 0 : -1,
             "aria-checked": active,
             className: cx("hq-pro-chip", active && "is-on"),
             onClick: function () { onChange(opt[0]); },
@@ -752,8 +774,13 @@
   function Seg({ label, options, value, onChange }) {
     return h(
       "div",
-      { className: "hq-pro-seg", role: "radiogroup", "aria-label": label },
-      options.map(function (opt) {
+      {
+        className: "hq-pro-seg",
+        role: "radiogroup",
+        "aria-label": label,
+        onKeyDown: radioKeyNav(options, value, onChange),
+      },
+      options.map(function (opt, idx) {
         const active = value === opt[0];
         return h(
           "button",
@@ -761,6 +788,7 @@
             key: opt[0],
             type: "button",
             role: "radio",
+            tabIndex: active || (!value && idx === 0) ? 0 : -1,
             "aria-checked": active,
             className: cx("hq-pro-seg-item", active && "is-on"),
             onClick: function () { onChange(opt[0]); },
@@ -1149,10 +1177,16 @@
       const onKey = function (e) { if (e.key === "Escape") onClose(); };
       DOC.addEventListener("keydown", onKey);
       const onMove = function () { onClose(); };
-      if (WIN && WIN.addEventListener) WIN.addEventListener("resize", onMove);
+      if (WIN && WIN.addEventListener) {
+        WIN.addEventListener("resize", onMove);
+        WIN.addEventListener("scroll", onMove, { capture: true, passive: true });
+      }
       return function () {
         DOC.removeEventListener("keydown", onKey);
-        if (WIN && WIN.removeEventListener) WIN.removeEventListener("resize", onMove);
+        if (WIN && WIN.removeEventListener) {
+          WIN.removeEventListener("resize", onMove);
+          WIN.removeEventListener("scroll", onMove, { capture: true });
+        }
       };
     }, []);
     return h(
@@ -1166,7 +1200,15 @@
           role: "menu",
           "aria-label": menu.label,
           style: menu.style,
+          onBlur: function (e) {
+            const next = e && e.relatedTarget;
+            if (next && ref.current && ref.current.contains && !ref.current.contains(next)) onClose();
+          },
           onKeyDown: function (e) {
+            if (e.key === "Tab") {
+              onClose();
+              return;
+            }
             if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
             e.preventDefault();
             const items = focusables(e.currentTarget);
@@ -1197,13 +1239,18 @@
   }
 
   // The bar at the bottom: what just happened, and Undo when it can be taken back.
-  function Snackbar({ snack, onUndo }) {
+  function Snackbar({ snack, onUndo, onHold }) {
+    const isError = snack.tone === "error";
     return h(
       "div",
       {
-        className: cx("hq-pro-snack hq-pro-scope", snack.tone === "error" && "is-error"),
-        role: snack.tone === "error" ? "alert" : "status",
-        "aria-live": "polite",
+        className: cx("hq-pro-snack hq-pro-scope", isError && "is-error"),
+        role: isError ? "alert" : "status",
+        "aria-live": isError ? "assertive" : "polite",
+        onMouseEnter: function () { if (onHold) onHold(true); },
+        onMouseLeave: function () { if (onHold) onHold(false); },
+        onFocus: function () { if (onHold) onHold(true); },
+        onBlur: function () { if (onHold) onHold(false); },
       },
       h("span", { className: "hq-pro-snack-text" }, snack.message),
       snack.undo ? h("button", { type: "button", className: "hq-pro-snack-undo", onClick: onUndo }, "Undo") : null
@@ -1518,10 +1565,11 @@
               icon: "ellipsis",
               label: "More for " + offer.title,
               menu: true,
+              expanded: app.isMenuOpen("find:" + offer.id),
               onClick: function (e) {
                 app.openMenu(e, "More", [
                   { label: "Dismiss", icon: "x", onSelect: function () { app.respond(offer, "dismiss"); } },
-                ]);
+                ], "find:" + offer.id);
               },
             })
       ),
@@ -1552,11 +1600,13 @@
                   key: "later",
                   kind: "soft",
                   trail: "chevron-down",
+                  menu: true,
+                  expanded: app.isMenuOpen("later:" + offer.id),
                   disabled: busy,
                   onClick: function (e) {
                     app.openMenu(e, "Later", LATER.map(function (choice) {
                       return { label: choice[1], icon: "clock", onSelect: function () { app.respond(offer, "snooze", choice[0]); } };
-                    }));
+                    }), "later:" + offer.id);
                   },
                 },
                 "Later"
@@ -1632,15 +1682,16 @@
         "div",
         { className: "hq-pro-task-top" },
         h(Tile, { icon: DECK_ICONS[card.icon] || "lightbulb", tone: "tint", size: 38 }),
-        h("span", { className: "hq-pro-task-count" }, index + 1 + " of " + total),
+        total > 1 ? h("span", { className: "hq-pro-task-count" }, index + 1 + " of " + total) : h("span", { className: "hq-pro-task-count" }),
         h(IconBtn, {
           icon: "ellipsis",
           label: "More for " + (card.title || "this task"),
           menu: true,
+          expanded: app.isMenuOpen("task:" + card.card_id),
           onClick: function (e) {
             app.openMenu(e, "More", [
               { label: "Mark Already Started", icon: "play", onSelect: function () { app.taskAction(card, "start"); } },
-            ]);
+            ], "task:" + card.card_id);
           },
         })
       ),
@@ -2164,11 +2215,12 @@
                   icon: "ellipsis",
                   label: "More for " + w.label,
                   menu: true,
+                  expanded: app.isMenuOpen("watch:" + w.id),
                   busy: app.isPending("watch:" + w.id),
                   onClick: function (e) {
                     app.openMenu(e, "More", [
                       { label: "Stop Watching", icon: "eye-slash", destructive: true, onSelect: function () { app.stopWatching(w); } },
-                    ]);
+                    ], "watch:" + w.id);
                   },
                 })
               );
@@ -2220,12 +2272,14 @@
             kind: "soft",
             icon: "plus",
             label: "Add",
+            menu: true,
+            expanded: app.isMenuOpen("add"),
             className: "hq-pro-add",
             onClick: function (e) {
               app.openMenu(e, "Add", [
-                { label: "Open item", icon: "list", onSelect: function () { app.openSheet({ kind: "addItem" }); } },
+                { label: "New item", icon: "list", onSelect: function () { app.openSheet({ kind: "addItem" }); } },
                 { label: "Something to watch", icon: "eye", onSelect: function () { app.openSheet({ kind: "addWatch" }); } },
-              ]);
+              ], "add");
             },
           },
           "Add"
@@ -2388,7 +2442,7 @@
     return h(
       Sheet,
       {
-        title: "Open item",
+        title: "Item",
         onClose: app.closeSheet,
         footer: [
           h(
@@ -2755,11 +2809,24 @@
   function tidySummary(text) {
     let out = String(text || "")
       .replace(/^(Checked|New suggestion|Changed):\s*/i, "")
+      .replace(/^Stopped '([^']+)' in ([a-z]+), which only reads\.?$/i, function (_all, tool, kind) {
+        const action = { send_message: "sending a message", terminal: "running a terminal command", write_file: "changing a file", patch: "changing a file" }[tool] || "taking an outside action";
+        const whenKind = { morning: "the morning check-in", midday: "the midday check-in", manual: "a check-in", radar: "a daytime look" }[kind] || "a check-in";
+        return "Kept it from " + action + " during " + whenKind + ". It only reads.";
+      })
       .replace(/Chief-of-Staff\s+/gi, "")
       .replace(/daytime live radar/gi, "daytime looks")
       .replace(/^Live radar alerted Bot Chat:/i, "Alerted you in this bot's chat:")
       .replace(/^Reset calibration for all categories\.?$/i, "Forgot what it had learned.")
-      .replace(/^Reset calibration for (.+?)\.?$/i, function (_all, what) { return "Forgot what it had learned about " + what.replace(/_/g, " ") + "."; })
+      .replace(/^Reset calibration for (.+?)\.?$/i, function (_all, what) {
+        const key = String(what || "").trim();
+        const label = CATEGORIES[key] ? CATEGORIES[key].label.toLowerCase() : key.replace(/_/g, " ");
+        return "Forgot what it had learned about " + label + ".";
+      })
+      .replace(/^Forgot what it had learned about ([a-z]+ [a-z ]+)\.?$/i, function (_all, words) {
+        const key = String(words || "").trim().toLowerCase().replace(/\s+/g, "_");
+        return CATEGORIES[key] ? "Forgot what it had learned about " + CATEGORIES[key].label.toLowerCase() + "." : _all;
+      })
       .replace(/ was (edited accept(ed)?|accept(ed)?)\.$/i, " was marked done.")
       .replace(/ was snoozed\.$/i, " was put off.")
       .replace(/\bfor the brief\b/gi, "for the next check-in")
@@ -3553,6 +3620,9 @@
     const pageRef = useRef(null);
     const ovRef = useRef(null);
     const timers = useRef({ snack: null, saved: null });
+    const snackRef = useRef(null);
+    const pendingCounts = useRef({});
+    const heldCommits = useRef([]);
     const waiting = useRef({});
     const inflight = useRef(0);
     const alive = useRef(true);
@@ -3571,19 +3641,79 @@
     };
 
     const mark = function (key, on) {
+      const counts = pendingCounts.current;
+      const nextCount = Math.max(0, (counts[key] || 0) + (on ? 1 : -1));
+      if (nextCount === 0) delete counts[key];
+      else counts[key] = nextCount;
       setPending(function (prev) {
+        const hasKey = prev.has(key);
+        if ((nextCount > 0) === hasKey) return prev;
         const next = new Set(prev);
-        if (on) next.add(key);
+        if (nextCount > 0) next.add(key);
         else next.delete(key);
         return next;
       });
     };
 
+    const flushHeldCommits = function () {
+      const list = heldCommits.current.splice(0, heldCommits.current.length);
+      list.forEach(function (entry) {
+        if (!entry.done) {
+          entry.done = true;
+          entry.commit();
+        }
+      });
+    };
+
+    const armSnackTimer = function (entry, ms) {
+      if (timers.current.snack) clearTimeout(timers.current.snack);
+      timers.current.snack = setTimeout(function () {
+        timers.current.snack = null;
+        if (snackRef.current !== entry) return;
+        snackRef.current = null;
+        setSnack(null);
+        if (entry.commit && !entry.done) {
+          entry.done = true;
+          const idx = heldCommits.current.indexOf(entry);
+          if (idx !== -1) heldCommits.current.splice(idx, 1);
+          entry.commit();
+        }
+      }, ms);
+    };
+
     const notify = function (message, opts) {
       const more = opts || {};
-      if (timers.current.snack) clearTimeout(timers.current.snack);
-      setSnack({ message: message, tone: more.tone || "ok", undo: more.undo || null });
-      timers.current.snack = setTimeout(function () { setSnack(null); }, more.undo ? 5000 : 3600);
+      if (timers.current.snack) {
+        clearTimeout(timers.current.snack);
+        timers.current.snack = null;
+      }
+      // If a previous undoable response was waiting on its timer, commit it before replacing the bar.
+      if (snackRef.current && snackRef.current.commit && !snackRef.current.done) {
+        const prev = snackRef.current;
+        prev.done = true;
+        const idx = heldCommits.current.indexOf(prev);
+        if (idx !== -1) heldCommits.current.splice(idx, 1);
+        prev.commit();
+      }
+      const duration = more.undo ? 5000 : 3600;
+      const entry = { message: message, tone: more.tone || "ok", undo: more.undo || null, commit: more.commit || null, done: false, duration: duration };
+      if (entry.commit) heldCommits.current.push(entry);
+      snackRef.current = entry;
+      setSnack(entry);
+      armSnackTimer(entry, duration);
+    };
+
+    const holdSnack = function (paused) {
+      const entry = snackRef.current;
+      if (!entry) return;
+      if (paused) {
+        if (timers.current.snack) {
+          clearTimeout(timers.current.snack);
+          timers.current.snack = null;
+        }
+      } else {
+        armSnackTimer(entry, entry.undo ? 3000 : 2000);
+      }
     };
 
     const flashSaved = function (group) {
@@ -3617,7 +3747,12 @@
       return request("/overview")
         .then(function (data) {
           if (!alive.current) return true;
-          putOverview(Object.assign({}, data, { status: withWaiting(data.status || {}) }));
+          // Keep any offers currently in their 5-second Undo window hidden from background refreshes.
+          const hiddenIds = new Set(heldCommits.current.filter(function (e) { return !e.done && e.offerId; }).map(function (e) { return e.offerId; }));
+          const offers = hiddenIds.size > 0
+            ? (data.pending_offers || []).filter(function (o) { return !hiddenIds.has(o.id); })
+            : data.pending_offers;
+          putOverview(Object.assign({}, data, { pending_offers: offers, status: withWaiting(data.status || {}) }));
           setLoading(false);
           setError(null);
           // A look started earlier, or from another screen, is still going: keep watching it.
@@ -3636,7 +3771,6 @@
     // One request for one control. Only that control waits for it.
     const act = function (key, path, method, payload, opts) {
       const more = opts || {};
-      const before = more.optimistic ? ovRef.current : null;
       mark(key, true);
       if (more.optimistic) changeOverview(more.optimistic);
       return request(path, method, payload)
@@ -3649,10 +3783,10 @@
           });
         })
         .catch(function (err) {
-          if (before) putOverview(before);
+          if (more.revert) changeOverview(more.revert);
           mark(key, false);
           notify(errorText(err, more.failed || "That didn't go through."), { tone: "error" });
-          if (before) load(true);
+          if (more.optimistic || more.revert) load(true);
           return false;
         });
     };
@@ -3689,8 +3823,19 @@
         .catch(function (err) {
           inflight.current -= 1;
           mark(markKey, false);
-          applySettings(before);
+          // Only put back keys that haven't been replaced by a newer pick while this request was in flight.
+          const live = (ovRef.current && ovRef.current.status && ovRef.current.status.settings) || {};
+          const restore = {};
+          let any = false;
+          keys.forEach(function (key) {
+            if (live[key] === patch[key] && Object.prototype.hasOwnProperty.call(before, key)) {
+              restore[key] = before[key];
+              any = true;
+            }
+          });
+          if (any) applySettings(restore);
           notify(errorText(err, "Couldn't save that. It is back the way it was."), { tone: "error" });
+          if (inflight.current === 0) load(true);
           return false;
         });
     };
@@ -3752,7 +3897,7 @@
           try { el.focus(); } catch (_err) { /* it is gone */ }
         }
       },
-      openMenu: function (e, label, items) {
+      openMenu: function (e, label, items, id) {
         const el = e && e.currentTarget ? e.currentTarget : null;
         let style = { top: 72, right: 16 };
         if (el && el.getBoundingClientRect && WIN) {
@@ -3764,7 +3909,10 @@
           if (box.left + box.width / 2 > vw / 2) style.right = Math.max(8, Math.round(vw - box.right));
           else style.left = Math.max(8, Math.round(box.left));
         }
-        setMenu({ label: label, items: items, style: style, opener: el });
+        setMenu({ id: id || label, label: label, items: items, style: style, opener: el });
+      },
+      isMenuOpen: function (id) {
+        return !!menu && menu.id === id;
       },
 
       // The switch at the top. The page waits for Hermes here, since everything on it changes.
@@ -3805,7 +3953,7 @@
         });
       },
 
-      // Today
+      // Today: answers leave at once with a 5-second Undo window before recording on Hermes.
       respond: function (offer, action, hours) {
         const inChat = offer.delivered_to === "chat" && !!offer.said_at;
         const later = LATER.filter(function (choice) { return choice[0] === hours; })[0];
@@ -3815,21 +3963,45 @@
           snooze: "Put off. Back " + lowerSentence(later ? later[1] : "Tomorrow") + ".",
           dismiss: inChat ? "Noted. It will bring up fewer like this." : "Dismissed",
         };
-        return act(
-          "offer:" + offer.id,
-          "/offers/" + encodeURIComponent(offer.id) + "/respond",
-          "POST",
-          { action: action, snooze_hours: hours || 24 },
-          {
-            optimistic: function (ov) {
-              return Object.assign({}, ov, {
-                pending_offers: (ov.pending_offers || []).filter(function (other) { return other.id !== offer.id; }),
+        const currentList = (ovRef.current && ovRef.current.pending_offers) || [];
+        const atIndex = currentList.findIndex(function (other) { return other.id === offer.id; });
+        const putBack = function () {
+          changeOverview(function (ov) {
+            const list = ov.pending_offers || [];
+            if (list.some(function (other) { return other.id === offer.id; })) return ov;
+            const next = list.slice();
+            const pos = atIndex >= 0 ? Math.min(atIndex, next.length) : 0;
+            next.splice(pos, 0, offer);
+            return Object.assign({}, ov, { pending_offers: next });
+          });
+        };
+        changeOverview(function (ov) {
+          return Object.assign({}, ov, {
+            pending_offers: (ov.pending_offers || []).filter(function (other) { return other.id !== offer.id; }),
+          });
+        });
+        const send = function () {
+          mark("offer:" + offer.id, true);
+          return request("/offers/" + encodeURIComponent(offer.id) + "/respond", "POST", { action: action, snooze_hours: hours || 24 })
+            .then(function () {
+              return load(true).then(function () {
+                mark("offer:" + offer.id, false);
+                return true;
               });
-            },
-            done: words[action] || "Saved",
-            failed: "That didn't go through. It is back on the list.",
-          }
-        );
+            })
+            .catch(function (err) {
+              putBack();
+              mark("offer:" + offer.id, false);
+              notify(errorText(err, "That didn't go through. It is back on the list."), { tone: "error" });
+              return false;
+            });
+        };
+        notify(words[action] || "Saved", {
+          undo: function () { putBack(); },
+          commit: send,
+        });
+        if (snackRef.current) snackRef.current.offerId = offer.id;
+        return Promise.resolve(true);
       },
       taskAction: function (card, action) {
         const start = action === "start";
@@ -3878,6 +4050,7 @@
         const later = LATER.filter(function (choice) { return choice[0] === hours; })[0];
         return act("loop:" + lp.id, loopPath(lp.id), "PATCH", { snooze_hours: hours }, {
           optimistic: editLoop(lp.id, { status: "snoozed" }),
+          revert: editLoop(lp.id, { status: lp.status, snoozed_until: lp.snoozed_until }),
           done: "Put off. Back " + lowerSentence(later ? later[1] : "later"),
           undo: function () { restoreLoop(lp); },
           failed: "Couldn't put it off.",
@@ -3886,6 +4059,7 @@
       loopReopen: function (lp) {
         return act("loop:" + lp.id, loopPath(lp.id), "PATCH", { status: "open" }, {
           optimistic: editLoop(lp.id, { status: "open" }),
+          revert: editLoop(lp.id, { status: lp.status, resolved_by: lp.resolved_by }),
           done: "Open again",
           failed: "Couldn't reopen it.",
         });
@@ -3906,6 +4080,11 @@
         return act("watch:" + w.id, "/watches/" + encodeURIComponent(w.id), "DELETE", undefined, {
           optimistic: function (ov) {
             return Object.assign({}, ov, { watches: (ov.watches || []).filter(function (other) { return other.id !== w.id; }) });
+          },
+          revert: function (ov) {
+            const list = ov.watches || [];
+            if (list.some(function (other) { return other.id === w.id; })) return ov;
+            return Object.assign({}, ov, { watches: list.concat([w]) });
           },
           done: "Stopped watching",
           undo: function () {
@@ -3968,6 +4147,7 @@
     function closeLoop(lp, status, done, failed) {
       return act("loop:" + lp.id, loopPath(lp.id), "PATCH", { status: status }, {
         optimistic: editLoop(lp.id, { status: status, resolved_by: "user" }),
+        revert: editLoop(lp.id, { status: lp.status, resolved_by: lp.resolved_by }),
         done: done,
         undo: function () { restoreLoop(lp); },
         failed: failed,
@@ -3979,7 +4159,10 @@
     useEffect(function () {
       alive.current = true;
       load();
-      const flushAll = function () { Object.keys(waiting.current).forEach(flushSetting); };
+      const flushAll = function () {
+        Object.keys(waiting.current).forEach(flushSetting);
+        flushHeldCommits();
+      };
       if (WIN && WIN.addEventListener) WIN.addEventListener("pagehide", flushAll);
       return function () {
         flushAll();
@@ -4157,9 +4340,18 @@
       snack
         ? h(Snackbar, {
             snack: snack,
+            onHold: holdSnack,
             onUndo: function () {
-              const undo = snack.undo;
-              if (timers.current.snack) clearTimeout(timers.current.snack);
+              const current = snack;
+              const undo = current.undo;
+              current.done = true;
+              const idx = heldCommits.current.indexOf(current);
+              if (idx !== -1) heldCommits.current.splice(idx, 1);
+              if (timers.current.snack) {
+                clearTimeout(timers.current.snack);
+                timers.current.snack = null;
+              }
+              snackRef.current = null;
               setSnack(null);
               if (undo) undo();
             },
