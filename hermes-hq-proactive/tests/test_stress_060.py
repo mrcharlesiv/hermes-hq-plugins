@@ -797,7 +797,7 @@ def test_packet_strict_7000_char_cap_secret_masking_and_watch_bots(tmp_path):
     assert len(pkt.other_bots) == 1 and pkt.other_bots[0].bot == "otto"
     # Render with generous cap first to verify watched bot section renders AND masks Bearer token!
     rendered_full = pkt.render(max_chars=25000)
-    assert "Watched teammate bots:" in rendered_full and "@otto" in rendered_full
+    assert "News from teammate bots" in rendered_full and "@otto" in rendered_full
     assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in rendered_full
     # Now verify strict 7,000-char cap priority-trims cleanly without leaking any secrets!
     rendered = pkt.render(max_chars=packet.MAX_PACKET_CHARS)
@@ -1455,10 +1455,10 @@ def test_beta4_cron_wrapped_radar_fence_and_morning_duet_polish(tmp_path: Path):
         ck = st.list_checkins(limit=1)[0]
         assert ck["slot"] == "radar" and ck["outcome"] == "quiet" and ck["blocked_calls"] == 2 and ck["tool_calls"] == 1
 
-    # Morning check-in instructions require live reads first & include Duet-style task updates.
+    # Morning check-in instructions require live reads first, then the work, three items at most.
     m_instr = deck.checkin_instructions(slot="morning", deck_cards=True, scout_tools=True, cli_read=True, cli_programs=("spark", "gh"))
     assert "LIVE READS FIRST" in m_instr
-    assert "Updates on your current tasks:" in m_instr
+    assert "DO THE WORK BEFORE YOU SPEAK" in m_instr and "AT MOST 3 items" in m_instr
     assert "A task I could help with:" in m_instr
 
     # Single admitted card auto-uses singular intro; 2 cards keep plural intro.

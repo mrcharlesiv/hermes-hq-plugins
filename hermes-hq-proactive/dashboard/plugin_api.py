@@ -206,6 +206,8 @@ class SettingsPatch(BaseModel):
     cli_read_enabled: Optional[bool] = None
     cli_read_programs: Optional[List[str]] = None
     watch_bots: Optional[List[str]] = None
+    watch_all_bots: Optional[bool] = None
+    morning_all_clear: Optional[bool] = None
     pattern_detection_enabled: Optional[bool] = None
     allow_llm_in_sweep: Optional[bool] = None
     scan_recent_chats: Optional[bool] = None
@@ -287,6 +289,13 @@ def get_overview() -> Dict[str, Any]:
     st = _store()
     out = st.get_overview(inbox=_where(st))
     out["check"] = _check_state(st)
+    # The teammate bots a check-in reads right now, so the page can name them.
+    try:
+        settings = (out.get("status") or {}).get("settings") or {}
+        out["teammates"] = _packet().watched_bots(settings, _bot(), _checkin().bot_home())
+    except Exception:
+        out["teammates"] = []
+    out["is_main_bot"] = _bot().strip().lower() == "default"
     return out
 
 

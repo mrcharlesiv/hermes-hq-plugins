@@ -107,6 +107,7 @@
 
   const OUTCOMES = {
     said: { label: "Posted", dot: "green" },
+    all_clear: { label: "Nothing needed you", dot: "green" },
     alerted: { label: "Alerted you", dot: "orange" },
     quiet: { label: "Nothing to say", dot: "hollow" },
     silent: { label: "Nothing to say", dot: "hollow" },
@@ -3146,7 +3147,7 @@
   }
 
   // Teammate bots whose news the check-in sums up: names as pills, one box to add another.
-  function BotList({ bots, onChange }) {
+  function BotList({ bots, onChange, main }) {
     const [text, setText] = useState("");
     const add = function () {
       const names = text.split(",").map(function (name) { return name.trim().toLowerCase(); }).filter(Boolean);
@@ -3159,7 +3160,12 @@
     return h(
       "div",
       { className: "hq-pro-field is-padded" },
-      h("div", { className: "hq-pro-label" }, "Also sum up these teammate bots", h("span", { className: "hq-pro-label-hint" }, "Optional")),
+      h(
+        "div",
+        { className: "hq-pro-label" },
+        main ? "Only read these teammate bots" : "Teammate bots to read",
+        h("span", { className: "hq-pro-label-hint" }, main ? "Optional. Leave empty and it reads them all." : "Optional. Their news joins this bot's check-ins.")
+      ),
       bots.length
         ? h(
             "div",
@@ -3210,6 +3216,16 @@
     return keys.some(function (key) {
       return cfg[key] !== undefined && cfg[key] !== DEFAULTS[key];
     });
+  }
+
+  // What the "Your other bots" row says: who is read, in plain words.
+  function otherBotsWords(overview, cfg, picked) {
+    const lead = "What they reported that you have not answered, and their tasks waiting on you, so you hear it once, here.";
+    if (cfg.watch_all_bots === false && picked.length === 0) return lead;
+    const names = Array.isArray(overview.teammates) ? overview.teammates : [];
+    if (names.length === 0) return lead + " No other bots found yet.";
+    const shown = names.slice(0, 4).join(", ") + (names.length > 4 ? " and " + (names.length - 4) + " more" : "");
+    return lead + " Reading " + names.length + ": " + shown + ".";
   }
 
   function SettingsTab({ overview, app }) {
@@ -3309,7 +3325,7 @@
         h(
           CardBox,
           null,
-          toggle("morning_checkin", "Morning check-in", "One short message with tasks that are ready to start. Silent when nothing is timely.", "schedule", {
+          toggle("morning_checkin", "Morning check-in", "One short message, three things at most, with the work already done.", "schedule", {
             icon: "sunrise",
             tone: "orange",
             checked: morning,
@@ -3331,6 +3347,13 @@
                 )
               : null,
           }),
+          morning
+            ? toggle("morning_all_clear", "Say so on a quiet morning", "One line when nothing needs you, so you know it looked. Off: a quiet morning passes in silence.", "schedule", {
+                icon: "check",
+                tone: "green",
+                checked: cfg.morning_all_clear !== false,
+              })
+            : null,
           toggle("midday_checkin", "Midday check-in", "Weekdays. Only speaks up if something new came in since morning.", "schedule", {
             icon: "sun",
             tone: "orange",
@@ -3418,7 +3441,14 @@
             icon: "apps",
             tone: "tint",
             checked: appsOn,
-          })
+          }),
+          overview.is_main_bot
+            ? toggle("watch_all_bots", "Your other bots", otherBotsWords(overview, cfg, bots), "read", {
+                icon: "list",
+                tone: "tint",
+                checked: cfg.watch_all_bots !== false,
+              })
+            : null
         ),
         h(Guarantee, {
           title: "Read-only, always",
@@ -3530,7 +3560,7 @@
             "terminal",
             "Tools and teammates",
             (cfg.cli_read_enabled ? "Command-line tools on" : "Command-line tools off") + " · " +
-              (bots.length ? plural(bots.length, "teammate") : "no teammates"),
+              (bots.length ? plural(bots.length, "teammate") : (overview.is_main_bot && cfg.watch_all_bots !== false ? "all teammates" : "no teammates")),
             differs(cfg, ["cli_read_enabled"]) || bots.length > 0,
             [
               toggle("cli_read_enabled", "Read with command-line tools", "During check-ins, read-only lookups with the tools you pick. No general shell is opened.", "advanced", {
@@ -3547,7 +3577,7 @@
                     })
                   : null,
               }),
-              h(BotList, { key: "bots", bots: bots, onChange: function (next) { app.set("watch_bots", next, "advanced"); } }),
+              h(BotList, { key: "bots", bots: bots, main: !!overview.is_main_bot, onChange: function (next) { app.set("watch_bots", next, "advanced"); } }),
             ]
           )
         )

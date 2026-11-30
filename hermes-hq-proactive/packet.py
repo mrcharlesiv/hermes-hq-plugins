@@ -7,6 +7,7 @@ and read-only (`mode=ro`, `PRAGMA query_only=ON`, 2 s busy timeout).
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +39,9 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
 
 MAX_PACKET_CHARS = 7000
 USER_ACTIVE_MINUTES = 10.0
+CHECKIN_READS = 10      # look-ups a check-in is told it may make (the fence allows a few more)
+MAX_BOTS_READ = 16      # teammate bots whose chats and tasks one check-in reads
+MAX_BOTS_SHOWN = 8      # teammate bots with news that fit in the packet
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,8 @@ class BotDigest:
     bot: str
     human_lines: Tuple[str, ...]
     attention_tasks: Tuple[str, ...]
+    # What the bot said on its own (after a job or a notice) that nobody has answered yet.
+    reports: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,8 @@ class Packet:
     loops: Tuple[Mapping[str, Any], ...] = ()
     queued_finds: Tuple[Mapping[str, Any], ...] = ()
     other_bots: Tuple[BotDigest, ...] = ()
+    # Every teammate bot that was read, quiet ones included (so an all-clear can say how many).
+    bots_read: Tuple[str, ...] = ()
     taste_digest: taste.TasteDigest = field(
         default_factory=lambda: taste.TasteDigest(started=(), hidden=(), recent_shown=(), suppressed_count=0)
     )
@@ -86,7 +94,7 @@ class Packet:
             due = policy.parse_iso(lp.get("due_at"))
             if due is not None and (due - now_utc).total_seconds() <= 4 * 3600:
                 return False
-        if any(b.human_lines or b.attention_tasks for b in self.other_bots):
+        if any(b.reports or b.human_lines or b.attention_tasks for b in self.other_bots):
             return False
         return True
 
@@ -105,6 +113,7 @@ class Packet:
                 "loops": len(self.loops),
                 "queued_finds": len(self.queued_finds),
                 "other_bots": len(self.other_bots),
+                "bots_read": len(self.bots_read),
                 "suppressed_topics": self.taste_digest.suppressed_count,
             },
             "sources": list(self.sources),
@@ -122,8 +131,15 @@ class Packet:
         # Build named sections in display order.
         sec: Dict[str, str] = {}
 
+        src_lines: List[str] = []
         if self.sources:
-            sec["sources"] = "Connected read sources: " + ", ".join(self.sources)
+            src_lines.append("Connected read sources: " + ", ".join(self.sources))
+        if self.bots_read:
+            src_lines.append(
+                f"Teammate bots already read for you ({len(self.bots_read)}): " + ", ".join(self.bots_read[:MAX_BOTS_READ])
+            )
+        if src_lines:
+            sec["sources"] = "\n".join(src_lines)
 
         notes_lines = []
         if self.focus_note:
@@ -192,13 +208,20 @@ class Packet:
             sec["other_chats"] = "\n".join(o_lines)
 
         if self.other_bots:
-            ob_lines = ["Watched teammate bots:"]
-            for bd in self.other_bots[:6]:
+            ob_lines = [
+                "News from teammate bots (the user may not have seen it; say which bot it came from):"
+            ]
+            for bd in self.other_bots[:MAX_BOTS_SHOWN]:
                 bits: List[str] = []
+                if bd.reports:
+                    bits.append(
+                        "reported after its own scheduled job, no reply from the user yet: "
+                        + " | ".join(policy.mask_secrets(r[:290]) for r in bd.reports[-2:])
+                    )
                 if bd.attention_tasks:
                     bits.append("needs attention: " + "; ".join(policy.mask_secrets(t[:100]) for t in bd.attention_tasks[:3]))
                 if bd.human_lines:
-                    bits.append("recent chat: " + " | ".join(policy.mask_secrets(ln[:160]) for ln in bd.human_lines[-2:]))
+                    bits.append("the user told it: " + " | ".join(policy.mask_secrets(ln[:160]) for ln in bd.human_lines[-2:]))
                 if bits:
                     ob_lines.append(f"- @{bd.bot}: " + " · ".join(bits))
             if len(ob_lines) > 1:
@@ -211,11 +234,11 @@ class Packet:
             sec["queued_finds"] = "\n".join(q_lines)
 
         display_order = [
-            "sources", "notes", "tasks", "bot_chat", "taste",
-            "loops", "promises", "other_chats", "other_bots", "queued_finds",
+            "sources", "notes", "tasks", "other_bots", "bot_chat", "taste",
+            "loops", "promises", "other_chats", "queued_finds",
         ]
         # Trim priority: drop lowest-priority sections first if rendered output exceeds max_chars.
-        drop_order = ["queued_finds", "other_bots", "other_chats", "promises", "loops", "taste", "bot_chat", "tasks"]
+        drop_order = ["queued_finds", "other_chats", "promises", "taste", "bot_chat", "loops", "other_bots", "tasks"]
 
         active = [k for k in display_order if k in sec]
 
@@ -315,6 +338,46 @@ def _profile_home(profile_name: str, base_home: Optional[Path]) -> Optional[Path
     return cand if cand.is_dir() else None
 
 
+_ATTACHMENT_RE = re.compile(r'MEDIA:\s*(?:"[^"\n]*"|\S+)', re.I)
+_MEMO_LEAD_RE = re.compile(r"^\s*voice memo transcript:\s*", re.I)
+
+
+def _said_line(text: str, max_chars: int = 140) -> str:
+    """One thing the user told a teammate bot, without attachment paths; '' when it says nothing by itself."""
+    t = _ATTACHMENT_RE.sub(" ", str(text or ""))
+    t = _MEMO_LEAD_RE.sub("", " ".join(t.split()))
+    if len(t) < 12:
+        return ""
+    return t if len(t) <= max_chars else t[: max_chars - 1].rstrip() + "…"
+
+
+def watched_bots(settings: Mapping[str, Any], profile: str, home: Optional[Path]) -> List[str]:
+    """The teammate bots this bot reads for its check-ins.
+
+    Names the user picked win. With none picked, the main bot reads every other bot on this
+    Hermes (`watch_all_bots`, on by default), so one bot can speak for all of them. A bot that
+    is not the main one reads only itself unless names are picked for it.
+    """
+    me = (profile or "default").strip().lower()
+    picked = settings.get("watch_bots") or []
+    if isinstance(picked, list):
+        names = [str(b or "").strip() for b in picked if str(b or "").strip()]
+        names = [b for b in names if b.lower() != me]
+        if names:
+            return names[:MAX_BOTS_READ]
+    if not settings.get("watch_all_bots", True) or me != "default" or home is None:
+        return []
+    root = Path(home) / "profiles"
+    try:
+        found = sorted(
+            d.name for d in root.iterdir()
+            if d.is_dir() and not d.name.startswith(".") and (d / "state.db").is_file()
+        )
+    except OSError:
+        return []
+    return found[:MAX_BOTS_READ]
+
+
 def build(
     store: Any,
     *,
@@ -373,30 +436,42 @@ def build(
     queued_finds = store.list_offers_for_checkin(limit=5) if hasattr(store, "list_offers_for_checkin") else []
     taste_dig = taste.digest(store, now=now_utc)
 
-    # Optional multi-bot summaries (`watch_bots`).
+    # Teammate bots: what each reported on its own, what needs the user, what the user told it.
     bot_digests: List[BotDigest] = []
-    watch_bots = cfg.get("watch_bots") or []
-    if isinstance(watch_bots, list):
-        all_tasks = tasks_link.open_tasks(profile, path=tasks_db_path, include_all_bots=True, limit=120, now_utc=now_utc) if watch_bots else []
-        for raw_bot in watch_bots[:6]:
-            bname = str(raw_bot or "").strip()
-            if not bname or bname == profile:
-                continue
+    bots_read: List[str] = []
+    watch_list = watched_bots(cfg, profile, home)
+    if watch_list:
+        all_tasks = tasks_link.open_tasks(profile, path=tasks_db_path, include_all_bots=True, limit=120, now_utc=now_utc)
+        day_ago_ts = (now_utc - timedelta(hours=24)).timestamp()
+        # The morning looks back a full day; later looks only at what is new since the last one.
+        report_since_ts = min(since_ts, day_ago_ts) if slot == "morning" else since_ts
+        for bname in watch_list:
             bhome = _profile_home(bname, home)
             b_lines: List[str] = []
+            b_reports: List[str] = []
             if bhome is not None and (bhome / "state.db").is_file():
+                bots_read.append(bname)
                 hl, _, _ = session_scan.read_human_lines(
-                    bhome / "state.db", sessions="all", since_ts=(now_utc - timedelta(hours=24)).timestamp(),
-                    limit=3, max_chars=140,
+                    bhome / "state.db", sessions="all", since_ts=day_ago_ts, limit=4, max_chars=320,
                 )
-                b_lines = [policy.mask_secrets(x.text) for x in hl]
+                b_lines = [policy.mask_secrets(t) for t in (_said_line(x.text) for x in hl) if t][-2:]
+                b_reports = [
+                    policy.mask_secrets((f"[{r.job[:40]}] " if r.job else "") + r.text)
+                    for r in session_scan.read_unanswered_reports(
+                        bhome / "state.db", since_ts=report_since_ts, limit=2, max_chars=240,
+                    )
+                ]
             b_tasks = [
                 f"{policy.mask_secrets(t.title[:80])} ({t.status})"
                 for t in all_tasks
                 if t.bot.lower() == bname.lower() and t.status in ("needs_you", "ready")
             ][:3]
-            if b_lines or b_tasks:
-                bot_digests.append(BotDigest(bot=bname, human_lines=tuple(b_lines), attention_tasks=tuple(b_tasks)))
+            if b_lines or b_tasks or b_reports:
+                bot_digests.append(
+                    BotDigest(bot=bname, human_lines=tuple(b_lines), attention_tasks=tuple(b_tasks), reports=tuple(b_reports))
+                )
+        # Bots with an unanswered report or a task waiting on the user come first.
+        bot_digests.sort(key=lambda d: (0 if d.reports else 1, 0 if d.attention_tasks else 1))
 
     sources = _detect_sources(home, cfg) if cfg.get("scout_tools_enabled", True) else ()
 
@@ -413,6 +488,7 @@ def build(
         loops=tuple(loops),
         queued_finds=tuple(queued_finds),
         other_bots=tuple(bot_digests),
+        bots_read=tuple(bots_read),
         taste_digest=taste_dig,
         sources=sources,
         focus_note=str(cfg.get("focus_note") or "").strip(),
@@ -451,7 +527,10 @@ def render_checkin_context(
         cli_read=cli_on and bool(cli_progs),
         cli_programs=cli_progs,
         user_active=pkt.user_active,
-        max_calls=8,
+        max_calls=CHECKIN_READS,
+        all_clear=bool(settings.get("morning_all_clear", True)),
+        bots_read=len(pkt.bots_read),
+        has_sources=bool(pkt.sources),
     )
     body = pkt.render(max_chars=MAX_PACKET_CHARS)
     return f"{instr}\n\n--- Pre-fetched local context ---\n{body}"

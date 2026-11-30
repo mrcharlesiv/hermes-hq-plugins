@@ -1,5 +1,5 @@
 name: hermes-hq-proactive
-version: "0.6.0-beta.5"
+version: "0.6.0-beta.6"
 manifest_version: 2
 kind: standalone
 label: "Proactivity (Beta)"
@@ -27,7 +27,12 @@ config_schema:
     type: bool
     default: true
     label: "Morning check-in in Bot Chat"
-    description: "Once each morning, posts a Chief-of-Staff check-in and ready-to-start task deck directly in this bot's chat. Says nothing when nothing is timely."
+    description: "Once each morning, posts a Chief-of-Staff check-in in this bot's chat: three things at most, with the work already done."
+  morning_all_clear:
+    type: bool
+    default: true
+    label: "Say so on a quiet morning"
+    description: "When nothing needs you, the morning check-in says so in one line, so you know it looked. Off: a quiet morning passes in silence."
   checkin_time:
     type: str
     default: "08:00"
@@ -60,6 +65,11 @@ config_schema:
     default: true
     label: "Read connected apps during check-ins (read-only)"
     description: "Lets check-ins read across this bot's connected calendar, Notion, email, Slack, and docs (strictly read-only) so every task card cites real dates and docs."
+  watch_all_bots:
+    type: bool
+    default: true
+    label: "Main bot reads your other bots"
+    description: "On the main bot, check-ins also read what your other bots reported that you have not answered and their tasks waiting on you (read-only), so you hear it once. Pick names in watch_bots to read only those."
   quiet_start:
     type: str
     default: "22:00"

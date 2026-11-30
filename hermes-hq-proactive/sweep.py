@@ -489,8 +489,10 @@ def _extract_from_chats_with_llm(
         "`open_loops`: genuine unresolved commitments, waiting-on items, pre-event prep, or promises the assistant "
         "made (owner `bot`) NOT on the list already. Leave out anything finished or already answered. "
         "`resolved_loop_ids`: ids from the list that this chat text clearly shows are done or no longer wanted. "
-        "`offers`: at most 2 concrete things worth surfacing in the next Chief-of-Staff check-in (set `urgent: true` "
-        "ONLY if time-sensitive within a few hours today). Prefer what the assistant can prepare or look up itself. "
+        "`offers`: normally EMPTY. The user just had this conversation, so a next step from it is not news to them; "
+        "open items go in `open_loops` and the scheduled check-in picks them up when their date is near or they go "
+        "quiet. Add an offer (at most 2, with `urgent: true`) ONLY for something that cannot wait for the next "
+        "check-in because it matters within a few hours today. "
         "Set `about_loop` to the id from the list or exact title of one of your `open_loops`. "
         "Return empty lists for casual chat or settled work. Never propose sending, paying, booking, posting or "
         "deleting without the user's OK."
@@ -536,6 +538,7 @@ def _new_scan_result() -> Dict[str, Any]:
         "loops_closed": 0,
         "offers_created": [],
         "suppressed": 0,
+        "echoes_skipped": 0,
         "tokens_used": 0,
         "cost_usd": None,
         "waiting": 0,
@@ -730,6 +733,10 @@ def _apply_scan_answer(
         about = str(raw_of.get("about_loop") or "").strip()
         loop_id = about if about in shown_ids else by_title.get(about.lower())
         urgent = bool(raw_of.get("urgent", False))
+        if not urgent:
+            # A non-urgent find from a chat the user just had only repeats it back to them (0.6.0-beta.6).
+            out["echoes_skipped"] = int(out.get("echoes_skipped", 0)) + 1
+            continue
         res = store.create_offer(
             category=cat,
             title=title,

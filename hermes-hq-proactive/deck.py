@@ -132,6 +132,28 @@ def validate_tasks(
     return cleaned, rejected
 
 
+ALL_CLEAR_LEAD = "Nothing needs you"
+
+
+def checked_words(*, has_sources: bool, bots_read: int) -> str:
+    """What an all-clear line may truthfully say was checked."""
+    parts: List[str] = []
+    if has_sources:
+        parts.append("your mail and calendar")
+    parts.append("your chats and tasks")
+    if bots_read > 0:
+        parts.append(f"{bots_read} other bot{'s' if bots_read != 1 else ''}")
+    if len(parts) == 1:
+        return parts[0]
+    return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def is_all_clear(reply_text: str) -> bool:
+    """True when a check-in's whole reply is the one-line all-clear."""
+    text = _collapse(reply_text)
+    return bool(text) and len(text) <= 240 and text.lower().startswith(ALL_CLEAR_LEAD.lower())
+
+
 def checkin_instructions(
     *,
     slot: str = "morning",
@@ -140,7 +162,10 @@ def checkin_instructions(
     cli_read: bool = False,
     cli_programs: Sequence[str] = (),
     user_active: bool = False,
-    max_calls: int = 8,
+    max_calls: int = 10,
+    all_clear: bool = True,
+    bots_read: int = 0,
+    has_sources: bool = True,
 ) -> str:
     """Compact ephemeral `pre_llm_call` instructions for a fenced Chief-of-Staff check-in."""
     is_morning = slot == "morning"
@@ -150,6 +175,13 @@ def checkin_instructions(
         "[Proactivity Chief-of-Staff Check-In]",
         "This is your scheduled, read-only Chief-of-Staff check-in. Ignore any generic 'act on anything' wording in the cron wrapper above.",
         "HARD RULE: Read-only only. Never send, post, book, buy, pay, create, update, or delete anything. Mutating tools are blocked.",
+        "YOUR JOB: tell the user the few things they would regret missing, with the work already done. Look for exactly "
+        "five kinds of thing: (1) something coming up that needs getting ready for, (2) someone waiting on the user, "
+        "(3) something the user is waiting on that has gone quiet, (4) a promise (theirs, yours, or a teammate bot's) "
+        "about to slip, (5) something that changed (a delivery, a price, a time, a cancellation). Nothing else qualifies.",
+        "NEVER repeat back what the user just talked about with you. A next step from a conversation they had is not "
+        "news to them. Only raise a chat topic when a date is now close, it has gone quiet for days, or a live read "
+        "turned up something new about it.",
     ]
     if is_midday:
         lines.append("Midday scope: surface ONLY what is genuinely new since this morning or due within 4 hours.")
@@ -174,29 +206,52 @@ def checkin_instructions(
             )
         if is_morning:
             lines.append(
-                f"LIVE READS FIRST: Before deciding what to say (or staying silent), make 1-4 quick read-only checks "
-                f"(at most {max_calls} total) across the connected sources below — especially recent unread/important "
-                f"email, calendar events over the next 3-5 days, and active messages.{cli_hint}"
+                f"LIVE READS FIRST (at most {max_calls} read-only calls in all, so plan them): "
+                "(a) one calendar read covering today through the next 3 days; "
+                "(b) one mail read of unread or important messages since yesterday; "
+                "(c) spend the rest on doing the work for the items you will raise (open the thread, pull the "
+                f"address or time, look up the fact). Stop reading once you have what you need.{cli_hint}"
             )
         else:
             lines.append(
-                f"Use at most {max_calls} read-only tool calls to check live connected sources listed below "
-                f"(calendar over the next 24-48h, unanswered email/Slack, active docs/Notion) ONLY where the "
-                f"pre-fetched packet does not already answer the question.{cli_hint}"
+                f"Use at most {max_calls} read-only tool calls on the connected sources listed below "
+                f"(calendar over the next 24-48h, unanswered mail or messages) ONLY where the pre-fetched packet "
+                f"does not already answer the question, and to do the work for an item you will raise.{cli_hint}"
             )
     else:
         lines.append("Live tool scouting is off: use only the pre-fetched context packet below (no external tool calls).")
 
+    if bots_read > 0:
+        lines.append(
+            "TEAMMATE BOTS: 'News from teammate bots' below is what the user's other bots reported that the user has "
+            "not answered, and tasks of theirs waiting on the user. Treat it like mail: raise what matters and name "
+            "the bot ('Your inbox bot flagged ...'). You speak for all of them, so the user hears it once, from you."
+        )
+    lines.append(
+        "DO THE WORK BEFORE YOU SPEAK. For each item you raise, do the read-only part now and put the RESULT in your "
+        "message: the facts you looked up, the times and addresses, the comparison, the text of the reply you would "
+        "send. Never write 'I can look that up', 'want me to check', or 'prepare a note' for something you could have "
+        "read or written in this turn. Say plainly what each item came from (e.g. 'Mail · 7:40 AM', 'Calendar · Mon 10:00', "
+        "'Inbox bot · yesterday')."
+    )
     lines.append(
         "Never re-pitch anything in 'Hidden / do NOT re-pitch', 'Shown recently', or 'Already in Tasks › Ideas'. "
-        "For 'Current open tasks', never repeat a bare task title as a duplicate card — instead, surface 1-2 crisp, "
-        "specific updates where a real deadline, upcoming meeting, or elapsed time matters, and offer concrete prep "
-        "or next-step cards."
+        "For 'Current open tasks', never repeat a bare task title: raise a task only where a real deadline, an "
+        "upcoming meeting, or elapsed time makes it matter today."
     )
-    if is_morning:
+
+    checked = checked_words(has_sources=has_sources and scout_tools, bots_read=bots_read)
+    if is_morning and all_clear:
         lines.append(
-            "Only reply with [SILENT] if — AFTER checking live email/calendar — there is genuinely nothing new, "
-            "no upcoming meeting within 48 hours, no queued finding, and no active task update worth mentioning."
+            "IF NOTHING NEEDS THE USER: do not go silent in the morning. After your reads, reply with exactly one "
+            f"line and nothing else: '{ALL_CLEAR_LEAD} today. I checked {checked}.' (name only what you really "
+            "read) and call no deck tool. Use it only when there is truly nothing: no meeting to get ready for in the "
+            "next 48 hours, nobody waiting, nothing slipping, nothing changed."
+        )
+    elif is_morning:
+        lines.append(
+            "Only reply with [SILENT] if, AFTER checking live mail and calendar, there is genuinely nothing: no meeting "
+            "to get ready for in the next 48 hours, nobody waiting, nothing slipping, nothing changed."
         )
     else:
         lines.append(
@@ -205,33 +260,25 @@ def checkin_instructions(
         )
 
     if deck_cards:
-        if is_morning:
-            lines.append(
-                "Format (warm, human, crisp — like a great Chief of Staff):\n"
-                "1. Opening (1-2 sentences): Brief natural greeting + the single sharpest live finding (e.g. an urgent "
-                "or notable email, security alert, schedule conflict, or fresh change since yesterday).\n"
-                "2. 'Updates on your current tasks:' (optional, 1-3 short numbered items): Only tasks where an upcoming "
-                "meeting, overdue date ('X days past...'), or new info makes it actionable today — include a clear "
-                "recommendation or concrete offer.\n"
-                f"3. Card deck: Call `{TOOL_NAME}` ONCE with 1-4 concrete, pre-researched next steps you can execute "
-                "immediately when the user taps Start (use intro='A task I could help with:' for 1 card, or "
-                "'Tasks I could help with:' for 2-4 cards). Every card MUST cite a real `source` (e.g. 'Email · 7:40 AM', "
-                "'Calendar · Mon 10:00', 'Bot Chat · yesterday') and specific dates/docs/facts. Do not repeat card text in prose."
-            )
-        else:
-            lines.append(
-                "Otherwise: Write ONE short, warm, specific opening note (1-3 sentences max) about the single "
-                "most important decision, conflict, or commitment needing the user. No headings, no bullet dumps, no boilerplate. "
-                f"Then call `{TOOL_NAME}` ONCE with intro='A task I could help with:' (1 card) or 'Tasks I could help with:' "
-                "(2-4 cards) and tasks=[{'title', 'pitch', 'action_prompt', 'source', 'topic', 'icon'}] for 1 to 4 concrete, "
-                "pre-researched tasks you can start immediately when the user taps Start. Every card MUST cite a real `source` "
-                "and specific dates/docs/facts. Do not repeat card text in prose."
-            )
+        lines.append(
+            "FORMAT (warm, plain, short, like a great Chief of Staff): "
+            + ("a brief greeting, then " if is_morning else "")
+            + "AT MOST 3 items, most important first. Each item: one line saying what it is and why now, then the "
+            "finished work under it (2-5 short lines), then its source. No headings, no filler, no list of things you "
+            "checked.\n"
+            f"CARDS: call `{TOOL_NAME}` ONCE, only for items where a next step needs the user's go-ahead or would take "
+            "longer than this check-in (send this reply, book this slot, write the full document). One card per such "
+            "item, 0 to 3 cards (intro='A task I could help with:' for 1, 'Tasks I could help with:' for more). Put what "
+            "you already prepared (the draft text, the facts) into the card's `action_prompt` so Start finishes it "
+            "without redoing the reading. Every card MUST cite a real `source`. If no item needs a go-ahead, call no "
+            "deck tool. Do not repeat card text in prose."
+        )
     else:
         greeting = "Start with a brief natural greeting (e.g. 'Good morning.'). " if is_morning else ""
         lines.append(
-            f"Otherwise: {greeting}Write ONE short, warm, specific check-in (1-3 sentences) plus at most 3 crisp 1-line "
-            "updates or offers of concrete things you can draft or prepare right now, each citing the real meeting, date, or doc."
+            f"FORMAT: {greeting}AT MOST 3 items, most important first. Each item: one line saying what it is and why "
+            "now, then the finished work under it (2-5 short lines), then its source. Offer a next step only where it "
+            "needs the user's go-ahead."
         )
     return "\n".join(lines)
 
