@@ -113,7 +113,31 @@ class Viewing(unittest.TestCase):
         self.assertEqual(self.dispatcher.deliver(self.reply()), 1)
 
     def test_status_says_so(self):
-        self.assertTrue(push.status_body(self.root, None)["viewing"])
+        status = push.status_body(self.root, None)
+        self.assertTrue(status["viewing"])
+        self.assertTrue(status["viewingAll"])
+        self.assertTrue(status["viewingWs"])
+
+    def test_wildcard_desktop_presence_quiets_all_reply_pushes(self):
+        push.set_viewing(self.root, "win-00001", "*", "*")
+        self.assertEqual(self.dispatcher.deliver(self.reply(session="chat-a", profile="otto")), 0)
+        self.assertEqual(self.dispatcher.deliver(self.reply(session="chat-b", profile="ivy")), 0)
+        self.assertEqual(self.sent(), [])
+
+    def test_wildcard_desktop_presence_still_sends_approvals_and_inputs(self):
+        push.set_viewing(self.root, "win-00001", "*", "*")
+        for kind in ("approval", "input"):
+            self.sender.sent.clear()
+            self.assertEqual(self.dispatcher.deliver(push.Push(kind, session="chat-a", profile="otto", request="r1")), 2, kind)
+
+    def test_wildcard_profile_with_specific_session_is_refused(self):
+        with self.assertRaises(push.RouteError):
+            push.set_viewing(self.root, "win-00001", "chat-a", "*")
+
+    def test_clearing_wildcard_presence_resumes_all_alerts(self):
+        push.set_viewing(self.root, "win-00001", "*", "*")
+        push.clear_viewing(self.root, "win-00001")
+        self.assertEqual(self.dispatcher.deliver(self.reply(session="chat-b", profile="ivy")), 2)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
@@ -455,6 +455,53 @@ def clear_viewing(device_id: str):
         return push.clear_viewing(push.data_dir(), device_id)
     except push.RouteError as error:
         raise HTTPException(error.status_code, error.detail) from None
+
+
+@router.websocket("/viewing/{device_id}")
+async def viewing_socket(ws: WebSocket, device_id: str):
+    """[viewing] Live presence WebSocket: client sends JSON `{active, session, profile, ttl}` frames while active;
+    disconnect (app close, crash, or PC sleep) clears viewing immediately so phone alerts resume without waiting for TTL."""
+    if not _ws_allowed(ws):
+        await ws.close(code=4401)
+        return
+    try:
+        push.check_device_id(device_id)
+    except push.RouteError:
+        await ws.close(code=4400)
+        return
+    await ws.accept()
+    root = push.data_dir()
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                await ws.send_json({"ok": False, "error": "Invalid JSON"})
+                continue
+            if not isinstance(msg, dict):
+                await ws.send_json({"ok": False, "error": "Invalid payload"})
+                continue
+            active = msg.get("active", True)
+            if not active:
+                push.clear_viewing(root, device_id)
+                await ws.send_json({"ok": True, "active": False})
+                continue
+            session = msg.get("session", "*")
+            profile = msg.get("profile", "*")
+            ttl = msg.get("ttl", 60)
+            try:
+                res = push.set_viewing(root, device_id, session, profile, ttl)
+                await ws.send_json({**res, "active": True})
+            except push.RouteError as error:
+                await ws.send_json({"ok": False, "error": error.detail})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        try:
+            push.clear_viewing(root, device_id)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
