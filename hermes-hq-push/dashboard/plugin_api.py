@@ -319,6 +319,8 @@ class AllowStartIn(BaseModel):
 class AllowFinishIn(BaseModel):
     vaults: list[Annotated[str, Field(max_length=64)]] = Field(default_factory=list, max_length=60)
     create: bool = False
+    # 0.9.94: move the Private vault's logins into the person's Main vault first (their tick in the app).
+    move_private: bool = False
 
 
 def _allow_call(call):
@@ -345,8 +347,8 @@ def onepassword_allow_job(job: str):
 
 @router.post("/vault/onepassword/allow/{job}")
 def onepassword_allow_finish(job: str, body: AllowFinishIn):
-    # Never ``move_private`` from here: the owner (2026-11-16) wants logins given one at a time, not a vault moved.
-    return _allow_call(lambda: onepassword_allow.finish(job, body.vaults, body.create))
+    # ``move_private`` only on the person's own tick in the app (0.9.94); without it nothing in 1Password moves.
+    return _allow_call(lambda: onepassword_allow.finish(job, body.vaults, body.create, move_private=body.move_private))
 
 
 class MoveStartIn(BaseModel):

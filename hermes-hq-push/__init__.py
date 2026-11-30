@@ -66,6 +66,8 @@ and replies in plain chat text first whenever the person skips a card or asks to
 0.9.93: card_images.py, shopping.py, travel.py and show_cards.py require a real photo URL on every product and hotel
 card, refuse SVGs, logos, share banners and broken/HTML photo links, and extract a verified candidate photo from the
 store or hotel page into the refusal when one is missing.
+0.9.94: onepassword_allow.py tells the app how many logins the Private vault holds when the vaults are picked, and
+moves them into the person's Main vault on their tick (``move_private``), so the bots' key reads every login.
 """
 import importlib.util
 import logging

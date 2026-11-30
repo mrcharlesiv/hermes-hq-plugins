@@ -55,7 +55,9 @@ MARK = "_hermes_hq_onepassword_allow"
 NEW_VAULT = "Hermes"
 # Where the Private vault's logins go when the person asks for them (owner, 2026-11-16: "We need the main vault to
 # work"). 1Password never lets a key read the Private vault itself, so its logins are moved, on the person's say, into
-# a normal vault of theirs with this name, which the key reads.
+# a normal vault of theirs with this name, which the key reads. The app's tick for it was taken out the same day
+# (logins were given one at a time instead) and is back in 0.9.94 (owner, 2026-11-29: the bots should be able to use
+# every login in the main vault). Nothing moves without ``move_private`` from the app.
 MAIN_VAULT = "Main"
 MOVERS = 3
 WAIT = 180.0        # how long the 1Password app's "Allow" may sit unanswered
@@ -481,12 +483,13 @@ def start(data_dir: Path, account: str = "", lister=open_vaults, account_lister=
                                           "Developer › Integrate with 1Password CLI.", "integration-off")
             with using(session):
                 vaults = lister(chosen["id"])
-                private = None
-                if private_lister is not private_logins:   # not listed from the app: nothing there moves a vault now
-                    try:
-                        private = private_lister(chosen["id"])
-                    except AllowError:
-                        private = None
+                # 0.9.94: the Private vault's login count goes with the vaults, so the app can offer to move them to
+                # Main (owner, 2026-11-29: bots should be able to use every login in the main vault). Counting moves
+                # nothing; only ``finish(move_private=True)`` does.
+                try:
+                    private = private_lister(chosen["id"])
+                except AllowError:
+                    private = None
             with _lock:
                 job.update(state="choose", vaults=vaults, account=chosen["url"], account_id=chosen["id"], at=time.time(),
                            session=session, private=private if private and private.get("logins") else None)

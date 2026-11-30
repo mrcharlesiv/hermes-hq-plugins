@@ -365,6 +365,32 @@ def test_nothing_moves_unless_asked(bots):
     assert done["state"] == "done" and "moved" not in done
 
 
+def test_the_private_count_comes_with_the_vaults_when_asked_at_the_computer(bots, monkeypatch):
+    """0.9.94: no fake lister for Private here: the real one counts what ``open_vaults`` saw on the job's thread."""
+    data_dir, _ = bots
+    listed = [{"id": "vaultppppppppppppppppppppp", "name": "Private", "type": "PERSONAL"},
+              {"id": VAULTS[0]["id"], "name": "Hermes", "type": "USER_CREATED", "items": 2}]
+    asked = []
+
+    def answer(args, timeout=0):
+        asked.append(args[:2])
+        if args[:2] == ["vault", "list"]:
+            return listed
+        assert args[:2] == ["item", "list"] and "vaultppppppppppppppppppppp" in args and "Login" in args
+        return [{"id": f"item{n:022d}"} for n in range(5)]
+    monkeypatch.setattr(allow, "op_json", answer)
+    started = allow.start(data_dir, account_lister=lambda: ACCOUNT)
+    job = settle(started["job"], "choose", "failed")
+    assert job["state"] == "choose" and job["private"] == {"name": "Private", "logins": 5}
+    assert [v["name"] for v in job["vaults"]] == ["Hermes"] and ["item", "move"] not in asked   # counted, not moved
+
+
+def test_the_route_moves_private_only_on_the_tick():
+    api = (HERE / "dashboard" / "plugin_api.py").read_text()
+    assert "move_private: bool = False" in api
+    assert "onepassword_allow.finish(job, body.vaults, body.create, move_private=body.move_private)" in api
+
+
 # MARK: One login out of Private, when a bot needs it
 
 FOUND = [{"id": "itembestbuy00000000000001", "title": "Best Buy", "user": "me@example.com", "vault": "Private",
