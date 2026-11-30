@@ -388,13 +388,16 @@ VIEWING_TTL = (5.0, 120.0)   # the shortest and longest a device may ask its row
 
 
 def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, now: float | None = None) -> dict:
-    """PUT /viewing/<device>: this device has `session` (the chat's stored id) of bot `profile` on screen, in front of
-    its person, for the next `ttl` seconds; the app says so again while that stays true. Any signed-in device may say
-    it, registered for notifications or not (a Mac with notifications off still shows the chat). Nothing but the chat's
-    id and the bot's name is kept, and only until the row runs out."""
+    """PUT /viewing/<device> (or WS /viewing/<device>): this device has `session` (the chat's stored id, or '*' for
+    all chats while actively using desktop) of bot `profile` (or '*' for all bots) on screen, in front of its person,
+    for the next `ttl` seconds; the app says so again while that stays true. Any signed-in device may say it,
+    registered for notifications or not (a desktop app with notifications off still shows the chat). Nothing but the
+    chat's id and the bot's name is kept, and only until the row runs out or the socket closes."""
     check_device_id(device_id)
-    if (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_.:@-]{1,200}", session)
-            or not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile)
+    valid_session = isinstance(session, str) and (session == "*" or bool(re.fullmatch(r"[A-Za-z0-9_.:@-]{1,200}", session)))
+    valid_profile = isinstance(profile, str) and (profile == "*" or bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile)))
+    # Wildcard profile ('*') is only valid when session is also '*'.
+    if (not valid_session or not valid_profile or (profile == "*" and session != "*")
             or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl)):
         raise RouteError(400, "Invalid viewing report.")
     ttl = min(max(float(ttl), VIEWING_TTL[0]), VIEWING_TTL[1])
@@ -538,7 +541,7 @@ def status_body(root: Path, sender) -> dict:
     store = Store(root / "devices.db")
     return {"ok": True, "version": 6, "plugin": NAME, "pluginVersion": PLUGIN_VERSION,
             "delivery": type(sender).__name__ if sender else None,
-            "kinds": list(KINDS), "seal": SEALS, "replies": "watcher", "desktopThemes": True, "tileFit": True, "restartGuard": True, "perfLogs": True, "moments": True, "outside": True, "ownChats": True, "cronWorking": True, "passwordChats": True, "replyBack": True, "input": True, "sessionWorking": True, "quietStandIns": True, "desktopOpens": True, "askCards": True, "pagePreviews": True, "warmup": True, "desktopForward": True, "gatewayLogins": True, "namedSites": True, "deviceAccess": True, "serveWorking": True, "deviceAccessKinds": True, "deviceAccessHealthTypes": True, "liveSteps": True, "liveEnds": True, "liveQuick": True, "viewing": True, "shortTitles": True, "dashboardTile": True, "devices": len(store.devices()),
+            "kinds": list(KINDS), "seal": SEALS, "replies": "watcher", "desktopThemes": True, "tileFit": True, "restartGuard": True, "perfLogs": True, "moments": True, "outside": True, "ownChats": True, "cronWorking": True, "passwordChats": True, "replyBack": True, "input": True, "sessionWorking": True, "quietStandIns": True, "desktopOpens": True, "askCards": True, "pagePreviews": True, "warmup": True, "desktopForward": True, "gatewayLogins": True, "namedSites": True, "deviceAccess": True, "serveWorking": True, "deviceAccessKinds": True, "deviceAccessHealthTypes": True, "liveSteps": True, "liveEnds": True, "liveQuick": True, "viewing": True, "viewingAll": True, "viewingWs": True, "shortTitles": True, "dashboardTile": True, "devices": len(store.devices()),
             "health": Health(store.path).summary(), "predecessor": quiet_predecessor()}
 
 
@@ -1561,12 +1564,17 @@ class Dispatcher:
         return sent
 
     def being_read(self, push: Push) -> bool:
-        """A device reports this reply's chat as on screen now. The chat may have changed id mid-turn (compression):
-        the id the device knows is then one of the new id's ancestors."""
+        """A device reports this reply's chat (or desktop-wide '*' presence) as active on screen now. The chat may have
+        changed id mid-turn (compression): the id the device knows is then one of the new id's ancestors."""
         if not push.session:
             return False
         try:
-            rows = [row for row in self.store.viewed(time.time()) if row[2] == push.profile]
+            all_rows = self.store.viewed(time.time())
+            if not all_rows:
+                return False
+            if any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
+                return True
+            rows = [row for row in all_rows if row[2] == push.profile]
             if not rows:
                 return False
             if any(row[1] == push.session for row in rows):
