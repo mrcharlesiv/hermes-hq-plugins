@@ -527,6 +527,9 @@ def register(ctx) -> None:
         if closed is not None:
             reply_text = _extract_text(assistant_response).strip()
             outcome = "silent" if (not reply_text or reply_text == checkin.SILENT) else "said"
+            if outcome == "said" and closed.deck_calls == 0 and deck.is_all_clear(reply_text):
+                # The one-line "Nothing needs you today": it spoke, but raised nothing, so queued finds stay queued.
+                outcome = "all_clear"
             if closed.kind == "checkin" and closed.ref:
                 finished = store.finish_checkin(
                     closed.ref,
@@ -644,7 +647,8 @@ def register(ctx) -> None:
             cfg = fence.FenceConfig(
                 kind=ft.kind,
                 cli_read=bool(settings.get("cli_read_enabled", False)) and not ft.deny_all,
-                max_calls=6 if is_radar else 10,
+                # A check-in is told packet.CHECKIN_READS; the fence leaves room for a slip or two.
+                max_calls=6 if is_radar else packet.CHECKIN_READS + 4,
                 max_blocked=3,
                 allow_deck=False if is_radar else store.deck_cards_enabled(),
                 allow_resolve=not is_radar,

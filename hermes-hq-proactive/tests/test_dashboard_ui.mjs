@@ -1319,6 +1319,57 @@ test("History: activity by day, in today's words, with no counts of what it cost
   noJargon(ui.tree, "history, filtered");
 });
 
+test("Settings: a quiet morning says so, and the switch turns that off", async () => {
+  const ui = await mount(overviewOn(), { tab: "settings" });
+  const group = all(ui.tree, (n) => has(n, "hq-pro-group") && /^Check-ins/.test(text(n)))[0];
+  assert.match(text(group), /Morning check-in One short message, three things at most, with the work already done\./);
+  assert.match(text(group), /Say so on a quiet morning One line when nothing needs you, so you know it looked\./);
+  const quiet = labelled(group, "Say so on a quiet morning");
+  assert.equal(quiet.props["aria-checked"], true, "on unless you turn it off");
+  await press(ui, quiet, "the quiet morning switch");
+  assert.deepEqual(settingsSent(ui), [{ morning_all_clear: false }]);
+
+  // No morning check-in, no line about quiet mornings.
+  const off = overviewOn();
+  off.status.settings.morning_checkin = false;
+  off.status.settings.daily_brief_enabled = false;
+  const ui2 = await mount(off, { tab: "settings" });
+  assert.equal(labelled(ui2.tree, "Say so on a quiet morning"), undefined);
+});
+
+test("Settings: the main bot reads your other bots, and says which", async () => {
+  // Any other bot: no such row, and the list in Advanced asks plainly.
+  const plain = await mount(overviewOn(), { tab: "settings" });
+  assert.equal(labelled(plain.tree, "Your other bots"), undefined);
+
+  const data = overviewOn();
+  data.is_main_bot = true;
+  data.teammates = ["herald", "ivy", "juno", "otto", "wren"];
+  const ui = await mount(data, { tab: "settings" });
+  const group = all(ui.tree, (n) => has(n, "hq-pro-group") && /^What it may read/.test(text(n)))[0];
+  assert.match(text(group), /Your other bots What they reported that you have not answered, and their tasks waiting on you, so you hear it once, here\. Reading 5: herald, ivy, juno, otto and 1 more\./);
+  assert.match(text(ui.tree), /Command-line tools off · all teammates/);
+  const row = labelled(group, "Your other bots");
+  assert.equal(row.props["aria-checked"], true);
+  await press(ui, row, "the other bots switch");
+  assert.deepEqual(settingsSent(ui), [{ watch_all_bots: false }]);
+
+  // A main bot with nobody else yet says so.
+  const alone = overviewOn();
+  alone.is_main_bot = true;
+  alone.teammates = [];
+  const ui2 = await mount(alone, { tab: "settings" });
+  assert.match(text(ui2.tree), /Your other bots .* No other bots found yet\./);
+});
+
+test("History: a quiet morning that said so reads as that", async () => {
+  const data = overviewOn();
+  data.checkins[0] = { ...data.checkins[0], outcome: "all_clear", tool_calls: 2, card_ids: [] };
+  const ui = await mount(data, { tab: "history" });
+  const group = all(ui.tree, (n) => has(n, "hq-pro-group") && /^Recent check-ins/.test(text(n)))[0];
+  assert.match(text(group), /Morning check-in Today, 8[:.]00\s?(AM)? Nothing needed you · 2 things read/);
+});
+
 test("History: recent check-ins, and the next one's view", async () => {
   const ui = await mount(overviewOn(), { tab: "history" });
   const group = all(ui.tree, (n) => has(n, "hq-pro-group") && /^Recent check-ins/.test(text(n)))[0];
@@ -1670,7 +1721,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.6.0-beta.5");
+  assert.equal(version, "0.6.0-beta.6");
 });
 
 // ---- Every surface, in plain words --------------------------------------------------------------

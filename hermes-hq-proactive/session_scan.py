@@ -709,3 +709,139 @@ def read_human_lines(
             return human_out[-max(1, int(limit)):], promise_out[-4:], newest_human_ts
     except (sqlite3.Error, OSError):
         return [], [], None
+
+
+@dataclass(frozen=True)
+class BotReport:
+    """What a bot said after one of its own scheduled jobs ran, that its owner has not answered."""
+
+    session_title: str
+    text: str
+    timestamp: float
+    job: str = ""
+
+
+_JOB_OUTPUT_RE = re.compile(r'^\s*\[Cronjob\s+"([^"\n]{1,120})"\s+output\b', re.I)
+# Rows the gateway adds in the middle of a turn. They neither start a turn nor show anyone was there.
+_MID_TURN_KINDS = frozenset({"process_complete", "model_switch", "async_delegation_complete"})
+_MID_TURN_PREFIXES = (
+    "[context compaction",
+    "[your active task list",
+    "[still in progress",
+    "[system:",
+    "[important: background process ",
+    "[async delegation",
+)
+
+
+def _is_mid_turn_row(text: str, display_kind: str) -> bool:
+    if (display_kind or "").strip().lower() in _MID_TURN_KINDS:
+        return True
+    return (text or "").lstrip()[:60].lower().startswith(_MID_TURN_PREFIXES)
+
+
+def read_unanswered_reports(
+    state_db_path: Optional[Path],
+    *,
+    since_ts: float = 0.0,
+    limit: int = 2,
+    max_chars: int = 240,
+    min_chars: int = 30,
+) -> List[BotReport]:
+    """What a bot reported after its own scheduled jobs since *since_ts*, with no human reply after it.
+
+    Only a job's output handed to the chat (``[Cronjob "…" output``) starts a report. A reply to
+    something its owner typed is left out (they were there and read it), and so is a reply to
+    another bot's message (that bot already has the answer). A report stops counting once the owner
+    types in that chat again. Read-only; never moves a bookmark.
+    """
+    if state_db_path is None:
+        return []
+    path = Path(state_db_path)
+    if not path.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=2.0)
+    except (sqlite3.Error, OSError):
+        return []
+
+    try:
+        with closing(conn):
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 2000")
+
+            s_cols = _table_columns(conn, "sessions")
+            m_cols = _table_columns(conn, "messages")
+            if not {"id", "source", "started_at"}.issubset(s_cols):
+                return []
+            if not {"session_id", "role", "content", "timestamp"}.issubset(m_cols):
+                return []
+
+            elig, _ = _eligible_sessions(conn, s_cols, cutoff_ts=max(0.0, float(since_ts)), mode="all")
+            if not elig:
+                return []
+            elig.sort(key=lambda r: r["activity_ts"], reverse=True)
+
+            has_dk = "display_kind" in m_cols
+            dk_sel = "COALESCE(display_kind, '') AS display_kind" if has_dk else "'' AS display_kind"
+            vis = _message_visibility_clauses(m_cols)
+            order_desc = "id DESC" if "id" in m_cols else "timestamp DESC"
+
+            out: List[BotReport] = []
+            for srow in elig[:8]:
+                where = [
+                    "session_id = ?",
+                    "role IN ('user', 'assistant')",
+                    "timestamp >= ?",
+                    "content IS NOT NULL",
+                    "TRIM(content) <> ''",
+                    *vis,
+                ]
+                rows = list(
+                    conn.execute(
+                        f"SELECT role, content, timestamp, {dk_sel} FROM messages "
+                        f"WHERE {' AND '.join(where)} ORDER BY {order_desc} LIMIT 240",
+                        (srow["id"], float(since_ts)),
+                    ).fetchall()
+                )
+                rows.reverse()
+                # Whose turn it is: "" until a job's output arrives, then that job's name.
+                # Anything else that opens a turn (the owner, another bot) clears it.
+                job: Optional[str] = None
+                pending: Optional[BotReport] = None
+                for mrow in rows:
+                    role = str(mrow["role"] or "").strip().lower()
+                    dk = str(mrow["display_kind"] or "").strip().lower()
+                    text = _extract_message_text(mrow["content"])
+                    if role == "user":
+                        stripped = text.strip()
+                        started = _JOB_OUTPUT_RE.match(stripped)
+                        if started:
+                            job = started.group(1).strip()
+                        elif _is_mid_turn_row(stripped, dk) or stripped.startswith("/"):
+                            pass
+                        elif _is_human_user_row(role, text, dk) or _CARD_MARK_RE.match(stripped):
+                            job = None
+                            pending = None
+                        else:
+                            job = None
+                        continue
+                    if job is None or dk in SKIP_ASSISTANT_DISPLAY_KINDS:
+                        continue
+                    body = text.strip()
+                    if body == "[SILENT]" or len(body) < min_chars:
+                        continue
+                    pending = BotReport(
+                        session_title=str(srow["title"] or ""),
+                        text=_compact_for_digest(body, max_chars),
+                        timestamp=float(mrow["timestamp"] or 0.0),
+                        job=job,
+                    )
+                if pending is not None:
+                    out.append(pending)
+
+            out.sort(key=lambda r: r.timestamp)
+            return out[-max(1, int(limit)):]
+    except (sqlite3.Error, OSError):
+        return []

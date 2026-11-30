@@ -13,7 +13,8 @@ It only reads and tells you. Nothing is sent to anyone else, booked, paid, poste
 - **Speaks up** when something is due, past its date, or has had no news for a few days, and when your chats show a next step the bot could take. The find is handed to the bot in its own chat. The bot looks into it, reading only (search, files, earlier chats), and writes you **one message** with what it found. When the next step would book, pay, send or change something, it says what it would do and asks.
 - **Stays out of the way.** One message per check at most, covering up to three finds. Three messages a day unless you change it. Nothing during quiet hours, nothing while you are in the middle of talking to the bot, and the same open item is brought up twice at most, days apart.
 - **Or files it instead, if you prefer.** "When it finds something" on the Settings tab has two other choices: a card in **Tasks › Ideas** in the Hermes HQ app (needs the `hermes-hq-push` add-on, 0.9.90 or newer), or only the Proactivity page. A place that is not there falls back to the next one.
-- **Posts a short brief each morning** in the bot's own chat: what is open and what it found. On a day with nothing to report, nothing is posted.
+- **Posts a short check-in each morning** in the bot's own chat: three things at most, each with the work already done (the facts looked up, the reply written out). On a morning with nothing to report it says so in one line, so you know it looked. You can switch that line off.
+- **Speaks for your other bots.** On your main bot, the check-in also reads what your other bots reported after their own scheduled jobs and you have not answered, and their tasks that wait on you. You hear it once, from one bot.
 - **Goes one step further in a chat.** When you are talking to the bot, it is asked to do the one obvious read-only check and tell you what it found, instead of only suggesting it.
 - **Notices requests you repeat** and suggests making one a skill or a scheduled job.
 - **Learns from how you take it.** When your next message shows a note was welcome, or was not, the bot records that (and you can say so on the page: It Helped, Not Helpful). A kind you keep turning down comes up less, and one you turn down three times in a row is paused for a week. One you never answered counts for nothing, and a raised bar eases back down over time.
@@ -25,6 +26,8 @@ Only your own one-to-one chats with the bot: the app, the desktop, the terminal,
 - group chats and channels (other people read the reply),
 - scheduled jobs and their results,
 - helper agents and other background runs.
+
+From your other bots (main bot only, and you can switch it off) it takes two things and nothing else: what a bot said after one of its own scheduled jobs when you have not typed in that chat since, and its tasks marked as waiting on you. A bot's answer to something you typed, or to another bot, is left out.
 
 A chat it cannot place counts as a group on a messenger and as your own on your machine, so a mistake never puts a private note in a group. A chat is read once it has been quiet for 20 minutes, each chat from where the last check stopped. Secrets are masked before any text reaches a model.
 
@@ -120,6 +123,17 @@ Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
 - **Lean tool surface**: Reduced from 8 registered tools to 2 core tools (`proactive_task_deck`, `proactive_loop_resolve`) plus opt-in `proactive_cli_read`, keeping normal chat prompts clean.
 
 > **How Proactivity differs from `Tasks › Ideas` (`hermes-hq-push`):** `Tasks › Ideas` is the lightweight swipe queue for quick reminders/ideas; Proactivity is your Chief-of-Staff check-in in Bot Chat that synthesizes calendar, docs, chats, and open work into concrete Start/Hide action cards. Proactivity reads `tasks.db` strictly read-only so it never re-pitches items already on your task list or in Ideas.
+
+### 0.6.0-beta.6
+
+Three changes to what the check-in says, from looking at a week of real use: every find had come from a chat the owner had just had, a quiet morning passed with no word, and a find described work instead of doing it.
+
+- **The morning check-in reads first.** One calendar read for the next three days, one mail read since yesterday, then the rest of its ten read-only lookups go on doing the work for what it will raise. It looks for five kinds of thing only: something coming up to get ready for, someone waiting on you, something you are waiting on that has gone quiet, a promise about to slip, and something that changed.
+- **The work arrives done.** Each item carries its result: the times and addresses, the comparison, the text of the reply. A card is offered only where the next step needs your go-ahead or is longer than a check-in, and the card carries what was already prepared so **Start** does not read it all again. Three items and three cards at most.
+- **A quiet morning says so.** "Nothing needs you today. I checked your mail and calendar, your chats and tasks and 4 other bots." One line, no cards. History shows it as **Nothing needed you**. Settings › Check-ins › **Say so on a quiet morning** turns it off (`morning_all_clear`). Midday check-ins and daytime looks still stay quiet when there is nothing.
+- **Your main bot reads your other bots.** With nothing to set up, the main bot's check-in reads every other bot on the machine (16 at most): what each said after its own scheduled jobs that you have not answered, and its tasks waiting on you. The check-in names the bot it came from. Settings › What it may read › **Your other bots** turns it off (`watch_all_bots`); the list under Advanced narrows it to the bots you name. Another bot only reads the teammates you name, as before.
+- **It no longer repeats your chat back to you.** Reading your chats still keeps track of what is open and closes what got done, but it only makes a find from a chat when something cannot wait for the next check-in (a few hours at most). The rest waits for the check-in, which raises a chat topic only when a date is close, it has gone quiet for days, or a read turned up something new.
+- What you told a teammate bot is shown to the check-in without attachment paths, and one-word answers are left out.
 
 ### 0.6.0-beta.3
 
