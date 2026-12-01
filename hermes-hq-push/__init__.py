@@ -68,6 +68,9 @@ card, refuse SVGs, logos, share banners and broken/HTML photo links, and extract
 store or hotel page into the refusal when one is missing.
 0.9.94: onepassword_allow.py tells the app how many logins the Private vault holds when the vaults are picked, and
 moves them into the person's Main vault on their tick (``move_private``), so the bots' key reads every login.
+0.9.95: show_first.py and ask_cards.py always require visible plain-text context in chat before any clarify card
+(cold step-1 questions, after any research/work tool such as web_search/web_extract/terminal/browser, and before
+follow-up clarify calls), ignoring hidden <think> blocks so the person always knows what they're agreeing to.
 """
 import importlib.util
 import logging
