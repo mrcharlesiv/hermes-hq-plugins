@@ -105,6 +105,7 @@ def test_plugin_hook_returns_context(tmp_path, monkeypatch):
 def test_explain_note_rides_context_requests_and_post_skip_questions(tmp_path):
     d = switched(tmp_path)
     assert "context above the card" in ask_cards.NOTE
+    assert "always write" in ask_cards.NOTE
     assert "Explain to me" in ask_cards.NOTE
     sent = {"role": "user", "content": "hi", "api_content": "hi\n\n" + ask_cards.NOTE}
     # Even when NOTE was just sent, asking for context or an explanation triggers EXPLAIN_NOTE.

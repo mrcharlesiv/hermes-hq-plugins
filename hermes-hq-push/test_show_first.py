@@ -45,37 +45,52 @@ def test_held_only_once_per_turn(mock):
     assert show_first.check("clarify", _ask(), "s") is None
 
 
-def test_media_line_in_the_bots_words_lets_the_question_through(mock):
+def _context():
+    return "Option A keeps the shared queue with zero setup; Option B starts a dedicated fast worker."
+
+
+def test_media_line_and_context_in_the_bots_words_lets_the_question_through(mock):
     show_first.check("vision_analyze", {"image_url": mock}, "s")
-    show_first.note_text("s", f"Here are both options:\nMEDIA:{mock}")
+    show_first.note_text("s", f"Here are both layout options — A keeps the compact bar, B adds the full header:\nMEDIA:{mock}")
     assert show_first.check("clarify", _ask(), "s") is None
+
+
+def test_media_line_without_prose_still_holds_for_context(mock):
+    show_first.check("vision_analyze", {"image_url": mock}, "s")
+    show_first.note_text("s", f"Here:\nMEDIA:{mock}")
+    verdict = show_first.check("clarify", _ask(), "s")
+    assert verdict and verdict["action"] == "block" and "Context not shown yet" in verdict["message"]
+    assert "MEDIA:" not in verdict["message"]
 
 
 def test_preview_directive_and_desktop_preview_count_as_shown(mock):
     show_first.check("vision_analyze", {"image_url": mock}, "s")
-    show_first.note_text("s", '::preview{file="/tmp/x.html"}')
+    show_first.note_text("s", f'{_context()}\n::preview{{file="/tmp/x.html"}}')
     assert show_first.check("clarify", _ask(), "s") is None
     show_first.note_turn("s")
     show_first.check("vision_analyze", {"image_url": mock}, "s")
     show_first.check("desktop_preview", {"action": "open"}, "s")
+    show_first.note_text("s", _context())
     assert show_first.check("clarify", _ask(), "s") is None
 
 
 def test_words_without_a_picture_do_not_count(mock):
     show_first.check("vision_analyze", {"image_url": mock}, "s")
-    show_first.note_text("s", "Let me ask you which one.")
-    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    show_first.note_text("s", "Let me ask you which layout you want to ship first.")
+    verdict = show_first.check("clarify", _ask(), "s")
+    assert verdict["action"] == "block" and f"MEDIA:{mock}" in verdict["message"]
 
 
-def test_a_picture_the_person_sent_is_not_held(tmp_path):
+def test_a_picture_the_person_sent_is_not_held_for_media(tmp_path):
     theirs = tmp_path / ".dispatch-attachments" / "abc" / "photo.jpg"
     theirs.parent.mkdir(parents=True)
     theirs.write_bytes(b"x")
     show_first.check("vision_analyze", {"image_url": str(theirs)}, "s")
+    show_first.note_text("s", _context())
     assert show_first.check("clarify", _ask(), "s") is None
 
 
-def test_an_old_file_or_a_web_image_is_not_held(tmp_path, mock):
+def test_an_old_file_or_a_web_image_is_not_held_for_media(tmp_path, mock):
     old = tmp_path / "old.png"
     old.write_bytes(b"x")
     past = time.time() - show_first.FRESH_SECONDS - 60
@@ -83,16 +98,19 @@ def test_an_old_file_or_a_web_image_is_not_held(tmp_path, mock):
     show_first.check("vision_analyze", {"image_url": str(old)}, "s")
     show_first.check("vision_analyze", {"image_url": "https://example.com/a.png"}, "s")
     show_first.check("vision_analyze", {"image_url": "/nope/missing.png"}, "s")
+    show_first.note_text("s", _context())
     assert show_first.check("clarify", _ask(), "s") is None
 
 
 def test_a_new_turn_starts_clean_and_sessions_are_apart(mock):
     show_first.check("vision_analyze", {"image_url": mock}, "s")
     show_first.note_turn("s")
+    show_first.note_text("s", _context())
     assert show_first.check("clarify", _ask(), "s") is None
     show_first.check("vision_analyze", {"image_url": mock}, "other")
     assert show_first.check("clarify", _ask(), "s") is None
-    assert show_first.check("clarify", _ask(), "other")["action"] == "block"
+    verdict = show_first.check("clarify", _ask(), "other")
+    assert verdict["action"] == "block" and f"MEDIA:{mock}" in verdict["message"]
 
 
 def test_only_the_latest_three_pictures_are_named(tmp_path):
@@ -175,8 +193,9 @@ def test_skipped_or_explain_clarify_result_blocks_chained_clarify_across_turns()
     show_first.note_text("s", "Option A reuses your existing shared pool with zero setup; Option B runs a dedicated fast worker.")
     assert show_first.check("clarify", _ask(), "s")["action"] == "block"
 
-    # On the next normal turn (once the user has read the explanation and answers), clarify works normally again.
+    # On the next normal turn (once the user has read the explanation and answers), writing brief context lets clarify through.
     show_first.note_turn("s", user_message="Let's go ahead and pick one", conversation_history=[])
+    show_first.note_text("s", "Here are the two runner options we discussed so you can pick the one you want.")
     assert show_first.check("clarify", _ask(), "s") is None
 
     # Skipping a card also blocks clarify for the rest of that turn and carries needs_explanation into the next turn;
@@ -205,3 +224,77 @@ def test_background_handoff_turn_and_gateway_context_attach():
     assert show_first.check("clarify", _ask(), "s") is None
     assert show_first.take_gateway_context("s") == explanation
     assert show_first.take_gateway_context("s") == ""
+
+
+def test_cold_clarify_on_normal_turn_always_requires_context_first():
+    show_first.note_turn("s", user_message="Is there another way to get that data?", conversation_history=[])
+    ask = {"questions": [{"question": "Want me to set up ExampleFeed?", "choices": ["Yes — free key", "Not yet"]}]}
+    verdict = show_first.check("clarify", ask, "s")
+    assert verdict and verdict["action"] == "block" and "Context not shown yet" in verdict["message"]
+
+    # Writing visible context clears the hold and lets clarify through immediately.
+    show_first.note_text("s", "I found ExampleFeed — it offers a free API key for testing and a paid tier for history.")
+    assert show_first.check("clarify", ask, "s") is None
+
+
+def test_research_tools_require_fresh_context_even_if_bot_spoke_before_searching():
+    show_first.note_turn("s", user_message="Is there another place to get the data?", conversation_history=[])
+    # Bot narrates before searching, then silently runs web_search / web_extract and calls clarify without summarizing findings.
+    show_first.note_text("s", "Let me search for self-serve data providers that do not need a sales quote.")
+    assert show_first.check("web_search", {"query": "example api pricing"}, "s") is None
+    assert show_first.check("web_extract", {"urls": ["https://example.com/pricing"]}, "s") is None
+
+    ask = {"questions": [{"question": "Want me to set up ExampleFeed?", "choices": ["Free key", "Paid tier", "Not yet"]}]}
+    verdict = show_first.check("clarify", ask, "s")
+    assert verdict and verdict["action"] == "block" and "Context not shown yet" in verdict["message"]
+
+    # Once the bot explains what it found, clarify passes right through.
+    show_first.note_text("s", "ExampleFeed has a free self-serve key for daily checks and a paid plan for full history.")
+    assert show_first.check("clarify", ask, "s") is None
+
+
+def test_schema_lookup_tools_do_not_invalidate_written_context():
+    show_first.note_turn("s", user_message="Set up the feed", conversation_history=[])
+    show_first.note_text("s", "ExampleFeed has a free starter tier and a paid tier with full historical backfill.")
+    assert show_first.check("tool_describe", {"tools": ["clarify"]}, "s") is None
+    assert show_first.check("tool_search", {"query": "clarify"}, "s") is None
+    assert show_first.check("clarify", _ask(), "s") is None
+
+
+def test_hidden_think_blocks_do_not_count_as_visible_context():
+    show_first.note_turn("s", user_message="Any other source?", conversation_history=[])
+    show_first.note_text(
+        "s",
+        "<think>I found ExampleFeed with a free tier and a paid tier, so I will ask the user if they want it.</think>",
+    )
+    verdict = show_first.check("clarify", _ask(), "s")
+    assert verdict and verdict["action"] == "block" and "Context not shown yet" in verdict["message"]
+
+    # Visible prose outside <think> counts.
+    show_first.note_text(
+        "s",
+        "<think>Explain clearly.</think>\nI found ExampleFeed — free key for basic checks, paid tier for full history.",
+    )
+    assert show_first.check("clarify", _ask(), "s") is None
+
+
+def test_second_clarify_in_same_turn_requires_context_again():
+    import json
+
+    show_first.note_turn("s", user_message="Configure the feed", conversation_history=[])
+    show_first.note_text("s", "ExampleFeed has a free tier and a paid tier with historical data.")
+    assert show_first.check("clarify", _ask(), "s") is None
+
+    answered = json.dumps({
+        "outcome": "submitted",
+        "responses": [{"qid": "q0", "question": "A or B?", "status": "answered", "user_response": "A"}],
+    })
+    assert show_first.note_clarify_result("s", answered) is None
+
+    # A follow-up clarify in the same turn must also give context first.
+    followup = {"questions": [{"question": "Which region?", "choices": ["US East", "EU West"]}]}
+    verdict = show_first.check("clarify", followup, "s")
+    assert verdict and verdict["action"] == "block" and "Context not shown yet" in verdict["message"]
+
+    show_first.note_text("s", "Next, pick which region to store the synced data in — US East is closest to your server.")
+    assert show_first.check("clarify", followup, "s") is None
