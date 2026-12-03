@@ -124,6 +124,13 @@ Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
 
 > **How Proactivity differs from `Tasks › Ideas` (`hermes-hq-push`):** `Tasks › Ideas` is the lightweight swipe queue for quick reminders/ideas; Proactivity is your Chief-of-Staff check-in in Bot Chat that synthesizes calendar, docs, chats, and open work into concrete Start/Hide action cards. Proactivity reads `tasks.db` strictly read-only so it never re-pitches items already on your task list or in Ideas.
 
+### 0.6.0-beta.7
+
+Removed the ambiguity between running a check-in and scanning recent chats:
+
+- **One primary action on Today.** **Check In Now** now sits alone on the Today hero card (beside the preview button on a phone, and in the Schedule card on a wide page) with a one-line note saying it checks connected apps and posts in this bot's chat.
+- **Chat scan moved where it belongs.** The background chat scan is no longer a second peer button beside **Check In Now** and is renamed from "Last looked" / **Look Now** to "Chats scanned" / **Scan Chats** (avoiding confusion with both check-ins and **Daytime looks**). It now lives in its own **Chat scan** card inside the Schedule sheet (phone) and Schedule rail (wide), plus a quiet **Scan chats now** link under the **Open Items** list.
+
 ### 0.6.0-beta.6
 
 Three changes to what the check-in says, from looking at a week of real use: every find had come from a chat the owner had just had, a quiet morning passed with no word, and a find described work instead of doing it.
