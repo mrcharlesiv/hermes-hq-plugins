@@ -128,6 +128,12 @@ Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
 
 Upgraded Proactivity from a reactive reminder loop into a horizon-aware, world-enriching Chief-of-Staff engine and fixed six reliability issues uncovered in live logs:
 
+### 0.7.0-beta.3 — Clarify Check In Now vs. Scan Chats
+Removed the ambiguity between running a check-in and scanning recent chats:
+
+- **One primary action on Today.** **Check In Now** now sits alone on the Today hero card (beside the preview button on a phone, and in the Schedule card on a wide page) with a one-line note saying it checks connected apps and posts in this bot's chat.
+- **Chat scan moved where it belongs.** The background chat scan is no longer a second peer button beside **Check In Now** and is renamed from "Last looked" / **Look Now** to "Chats scanned" / **Scan Chats** (avoiding confusion with both check-ins and **Daytime looks**). It now lives in its own **Chat scan** card inside the Schedule sheet (phone) and Schedule rail (wide), plus a quiet **Scan chats now** link under the **Open Items** list.
+
 ### 0.7.0-beta.2 — Full-coverage Open Items & structured Spark JSON
 - **Per-message Bot Chat settling (`session_scan.py`):** A fresh message in an active long-running Bot Chat no longer blocks older settled turns in the same session from being scanned. Raised default digest/turn budgets and scan passes so chat backlogs clear cleanly.
 - **Teammate bot Open Items scanning (`sweep.py`):** Watched teammate bots now have both their 1:1 chats (via namespaced scan marks) and unacknowledged scheduled job reports scanned into Open Items.
