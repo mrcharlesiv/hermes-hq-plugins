@@ -465,6 +465,8 @@
 
 .hq-pro-link.is-start { align-self: flex-start; }
 .hq-pro-link.is-center { align-self: stretch; width: 100%; padding: 12px 0 0; text-align: center; }
+.hq-pro-link.is-inline { display: inline; padding: 0; font-size: var(--p-s12); font-weight: 600; vertical-align: baseline; }
+.hq-pro-link.is-inline:disabled { opacity: 0.55; cursor: default; }
 .hq-pro-link.is-danger { padding-left: var(--p-pad); color: var(--p-text2); font-weight: 500; }
 @media (hover: hover) {
   .hq-pro-link.is-danger:hover { color: var(--p-red); }
@@ -989,20 +991,34 @@
 
 .hq-pro-look-actions {
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hq-pro-look-row {
+  display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
 
-.hq-pro-look-actions .hq-pro-btn { flex: 1 1 auto; }
-.hq-pro-look-actions .hq-pro-iconbtn { width: 40px; height: 40px; border-radius: 10px; }
-.hq-pro-look-actions .hq-pro-iconbtn::after { inset: -2px; }
+.hq-pro-look-row .hq-pro-btn { flex: 1 1 auto; }
+.hq-pro-look-row .hq-pro-iconbtn { width: 40px; height: 40px; border-radius: 10px; }
+.hq-pro-look-row .hq-pro-iconbtn::after { inset: -2px; }
 
 .hq-pro-look-actions.is-stacked {
-  flex-direction: column;
-  align-items: stretch;
   padding: 12px 0;
 }
+
+.hq-pro-action-hint {
+  margin: 0;
+  color: var(--p-text2);
+  font-size: var(--p-s12);
+  line-height: 1.35;
+}
+
+.hq-pro-look-actions.is-stacked .hq-pro-action-hint { text-align: center; }
 
 .hq-pro-finds {
   display: flex;
@@ -2135,16 +2151,12 @@ button.hq-pro-check:hover { border-color: var(--p-tint); }
 
 /* ---- By the page's own width ----------------------------------------------------------- */
 
-/* The narrowest phones: the two buttons keep their words, and give up their icons. */
+/* The narrowest phones: four tabs and filter chips all read in full. */
 @container pro (max-width: 379px) {
-  /* The smallest phones: four tabs, filter chips, and two buttons all read in full. */
   .hq-pro-tab { gap: 3px; padding: 0 2px; font-size: var(--p-s12); }
   .hq-pro-filterbar { gap: 6px; }
   .hq-pro-filterbar .hq-pro-chips { gap: 4px; }
   .hq-pro-filterbar .hq-pro-chip { padding: 0 8px; gap: 4px; font-size: var(--p-s12); }
-  .hq-pro-look-actions:not(.is-stacked) { gap: 6px; }
-  .hq-pro-look-actions:not(.is-stacked) .hq-pro-btn { padding: 0 8px; font-size: var(--p-s14); }
-  .hq-pro-look-actions:not(.is-stacked) .hq-pro-btn .hq-pro-icon { display: none; }
   /* "Time-sensitive" says more than how old the card is. */
   .hq-pro-find.is-urgent .hq-pro-find-time { display: none; }
   .hq-pro-find.is-urgent .hq-pro-find-meta > .hq-pro-iconbtn { margin-left: auto; }

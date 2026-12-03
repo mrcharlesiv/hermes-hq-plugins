@@ -491,7 +491,7 @@
       return { dot: "pulse", text: "Checking in now in this bot's chat…", icon: "sunrise", tone: "tint" };
     }
     if (checking) {
-      return { dot: "pulse", text: "Looking through recent chats…", icon: "sunrise", tone: "tint" };
+      return { dot: "pulse", text: "Scanning recent chats…", icon: "sunrise", tone: "tint" };
     }
     if (st.quiet_hours_active) {
       return {
@@ -506,15 +506,15 @@
     return { dot: "orange", text: "On · No check-in scheduled", icon: "sunrise", tone: "tint" };
   }
 
-  // "Checked: read 4 new messages…" reads better after "Last looked 7m ago" without its first word.
+  // "Checked: read 4 new messages…" reads better after "Chats scanned 7m ago" without its first word.
   function lookWords(summary) {
     return upperFirst(String(summary || "").replace(/^Checked:\s*/i, ""));
   }
 
   function lookLine(result) {
-    if (!result) return "Done looking.";
-    if (result.ran === false) return result.reason || "It did not look this time.";
-    return lookWords(result.summary) || "Done looking.";
+    if (!result) return "Finished scanning chats.";
+    if (result.ran === false) return result.reason || "It did not scan chats this time.";
+    return lookWords(result.summary) || "Finished scanning chats.";
   }
 
   // The hours a daytime look runs at, worked out the way Hermes schedules them.
@@ -1808,35 +1808,86 @@
   function lookStatus(overview, checking) {
     const last = overview.status.last_check;
     return {
-      line: checking ? "Looking through recent chats…" : last && last.at ? "Last looked " + ago(last.at) : "Hasn't looked yet",
+      line: checking ? "Scanning recent chats…" : last && last.at ? "Chats scanned " + ago(last.at) : "Chats not scanned yet",
       sub: checking
         ? "This can take a minute. You can leave this page."
         : last && last.summary
           ? lookWords(last.summary)
-          : "It looks on its own through the day.",
+          : "Scans your 1:1 chats on its own through the day.",
     };
   }
 
-  function LookActions({ overview, checking, stacked, app }) {
+  function checkinHint(overview) {
+    const running = (lastCheckin(overview) || {}).outcome === "running";
+    if (running) return "Writing a check-in in this bot's chat…";
+    const cfg = (overview.status && overview.status.settings) || {};
+    return cfg.scout_tools_enabled === false
+      ? "Posts a check-in in this bot's chat."
+      : "Checks connected apps and posts in this bot's chat.";
+  }
+
+  function LookActions({ overview, stacked, app }) {
     const running = (lastCheckin(overview) || {}).outcome === "running";
     return h(
       "div",
       { className: cx("hq-pro-look-actions", stacked && "is-stacked") },
-      h(Btn, { size: "md", icon: "bubble", busy: app.isPending("checkin"), disabled: running, onClick: app.checkInNow }, "Check In Now"),
-      h(Btn, { size: "md", kind: "soft", icon: "magnifier", busy: checking || app.isPending("look"), onClick: app.lookNow }, "Look Now"),
-      stacked
-        ? null
-        : h(IconBtn, {
-            icon: "eye",
-            label: "What the next check-in will see",
-            className: "is-soft",
-            busy: app.isPending("preview"),
-            onClick: app.openPreview,
-          })
+      h(
+        "div",
+        { className: "hq-pro-look-row" },
+        h(Btn, { size: "md", icon: "bubble", wide: stacked, busy: app.isPending("checkin"), disabled: running, onClick: app.checkInNow }, "Check In Now"),
+        stacked
+          ? null
+          : h(IconBtn, {
+              icon: "eye",
+              label: "What the next check-in will see",
+              className: "is-soft",
+              busy: app.isPending("preview"),
+              onClick: app.openPreview,
+            })
+      ),
+      h("p", { className: "hq-pro-action-hint" }, checkinHint(overview))
     );
   }
 
-  // The phone's first card: how it is going in one glance, and the two things you can ask for.
+  function ChatScanRow({ overview, checking, app }) {
+    const last = overview.status.last_check;
+    const sub = checking
+      ? "Scanning recent chats… This can take a minute."
+      : last && last.at
+        ? "Scanned " + ago(last.at) + (last.summary ? " · " + lookWords(last.summary) : ".")
+        : "Hasn't scanned yet. Reads your 1:1 chats on its own.";
+    return h(
+      Row,
+      {
+        icon: "magnifier",
+        tone: checking ? "tint" : "grey",
+        title: "Recent chats",
+        sub: sub,
+      },
+      h(
+        Btn,
+        {
+          kind: "soft",
+          busy: checking || app.isPending("look"),
+          onClick: app.lookNow,
+        },
+        "Scan Chats"
+      )
+    );
+  }
+
+  function ChatScanCard({ overview, checking, inset, app }) {
+    return h(
+      Group,
+      {
+        title: "Chat scan",
+        foot: "Quietly updates open items from your 1:1 chats without messaging you.",
+      },
+      h(CardBox, { className: inset ? "is-inset" : null }, h(ChatScanRow, { overview: overview, checking: checking, app: app }))
+    );
+  }
+
+  // The phone's first card: how chat scanning is going, and one clear check-in action.
   function PulseBar({ overview, checking, app }) {
     const st = overview.status;
     const usage = usageFor(st);
@@ -1867,21 +1918,20 @@
         ),
         h(Icon, { name: "chevron", size: 14, className: "hq-pro-chevron" })
       ),
-      h(LookActions, { overview: overview, checking: checking, app: app })
+      h(LookActions, { overview: overview, app: app })
     );
   }
 
   // The same on a wide page: a card that stays in view beside the list.
-  function ScheduleCard({ overview, checking, app }) {
-    const words = lookStatus(overview, checking);
+  function ScheduleCard({ overview, app }) {
     return h(
       Group,
-      { title: "Schedule", foot: words.line + ". " + words.sub },
+      { title: "Schedule" },
       h(
         CardBox,
         null,
         h(FactRows, { overview: overview }),
-        h(LookActions, { overview: overview, checking: checking, stacked: true, app: app }),
+        h(LookActions, { overview: overview, stacked: true, app: app }),
         h(Disclose, {
           title: "What the next check-in will see",
           busy: app.isPending("preview"),
@@ -1957,7 +2007,13 @@
         "div",
         { className: "hq-pro-cols" },
         h("div", { className: "hq-pro-main" }, waiting, quiet, deck),
-        h("aside", { className: "hq-pro-aside" }, h(ScheduleCard, { overview: overview, checking: checking, app: app }), recent)
+        h(
+          "aside",
+          { className: "hq-pro-aside" },
+          h(ScheduleCard, { overview: overview, app: app }),
+          h(ChatScanCard, { overview: overview, checking: checking, app: app }),
+          recent
+        )
       );
     }
     return h(
@@ -1974,7 +2030,6 @@
   // The sheets Today opens.
 
   function ScheduleSheet({ overview, checking, app }) {
-    const words = lookStatus(overview, checking);
     return h(
       Sheet,
       {
@@ -1986,7 +2041,7 @@
         ],
       },
       h(CardBox, { className: "is-inset" }, h(FactRows, { overview: overview })),
-      h("p", { className: "hq-pro-foot" }, words.line + ". " + words.sub)
+      h(ChatScanCard, { overview: overview, checking: checking, inset: true, app: app })
     );
   }
 
@@ -2230,7 +2285,7 @@
     );
   }
 
-  function OpenItemsTab({ overview, wide, app }) {
+  function OpenItemsTab({ overview, checking, wide, app }) {
     const [filter, setFilter] = useState("open");
     const all = overview.loops || [];
     const counts = useMemo(function () { return countLoops(all); }, [all]);
@@ -2253,7 +2308,22 @@
 
     const list = h(
       Group,
-      { foot: "Most are picked up from your chats. They are kept apart from your task list." },
+      {
+        foot: [
+          "Most are picked up from your chats. They are kept apart from your task list. ",
+          h(
+            "button",
+            {
+              key: "scan",
+              type: "button",
+              className: "hq-pro-link is-inline",
+              disabled: checking || app.isPending("look"),
+              onClick: app.lookNow,
+            },
+            checking ? "Scanning recent chats…" : "Scan chats now"
+          ),
+        ],
+      },
       h(
         "div",
         { className: "hq-pro-filterbar" },
@@ -4055,7 +4125,7 @@
           })
           .catch(function (err) {
             mark("look", false);
-            notify(errorText(err, "Couldn't start looking."), { tone: "error" });
+            notify(errorText(err, "Couldn't start scanning chats."), { tone: "error" });
           });
       },
       openPreview: function () {
@@ -4244,7 +4314,7 @@
               if (stopped) return;
               const check = (res && res.check) || {};
               if (check.running && tries < 160) timer = setTimeout(ask, 1500);
-              else if (check.running) finish("It is still looking. Come back in a minute.");
+              else if (check.running) finish("Still scanning chats. Come back in a minute.");
               else if (check.error) finish(String(check.error), "error");
               else finish(lookLine(check.result));
             })
@@ -4313,7 +4383,7 @@
         : { loops: { count: loopCounts.open } };
       const content =
         shown === "loops"
-          ? h(OpenItemsTab, { overview: overview, wide: wide, app: app })
+          ? h(OpenItemsTab, { overview: overview, checking: checking, wide: wide, app: app })
           : shown === "history"
             ? h(HistoryTab, { overview: overview, wide: wide, app: app })
             : shown === "settings"

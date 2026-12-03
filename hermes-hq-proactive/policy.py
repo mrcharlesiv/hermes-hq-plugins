@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
 
     fence = _load("hermes_hq_proactive_fence", "fence.py")
 
-BETA_VERSION = "0.6.0-beta.6"   # keep in step with plugin.yaml and dashboard/manifest.json (test_versions_agree)
+BETA_VERSION = "0.6.0-beta.7"   # keep in step with plugin.yaml and dashboard/manifest.json (test_versions_agree)
 BETA_LABEL = "Beta"
 
 AUTONOMY_MODES = ("observe", "prep", "full")
