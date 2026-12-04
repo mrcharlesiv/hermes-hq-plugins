@@ -67,6 +67,21 @@ def _cli_read():
     return _sibling("hermes_hq_proactive_cli_read", "cli_read.py")
 
 
+def _prefetch():
+    _policy()
+    _clock()
+    _cli_read()
+    return _sibling("hermes_hq_proactive_prefetch", "prefetch.py")
+
+
+def _watches():
+    _policy()
+    _clock()
+    _radar()
+    _prefetch()
+    return _sibling("hermes_hq_proactive_watches", "watches.py")
+
+
 def _store_mod():
     _policy()
     _clock()
@@ -111,6 +126,8 @@ def _packet():
     _clock()
     _deck()
     _cli_read()
+    _prefetch()
+    _watches()
     _sibling("hermes_hq_proactive_session_scan", "session_scan.py")
     _tasks_link()
     _taste()
@@ -120,6 +137,8 @@ def _packet():
 def _sweep():
     _store_mod()
     _radar()
+    _turns()
+    _watches()
     _sibling("hermes_hq_proactive_origin", "origin.py")
     _sibling("hermes_hq_proactive_session_scan", "session_scan.py")
     _tasks_link()
@@ -201,6 +220,8 @@ class SettingsPatch(BaseModel):
     checkin_days: Optional[str] = None
     midday_checkin: Optional[bool] = None
     midday_time: Optional[str] = None
+    evening_lookahead: Optional[bool] = None
+    evening_time: Optional[str] = None
     live_radar_hours: Optional[int] = None
     scout_tools_enabled: Optional[bool] = None
     cli_read_enabled: Optional[bool] = None
@@ -310,6 +331,7 @@ def patch_settings(body: SettingsPatch) -> Dict[str, Any]:
     schedule_keys = {
         "enabled", "autonomy_mode", "daily_brief_enabled", "morning_checkin",
         "checkin_time", "checkin_days", "brief_hour", "midday_checkin", "midday_time",
+        "evening_lookahead", "evening_time",
         "live_radar_hours", "scout_tools_enabled", "quiet_start", "quiet_end",
     }
     if schedule_keys & set(patch):
@@ -624,7 +646,7 @@ def list_checkins(limit: int = 20) -> Dict[str, Any]:
 def preview_packet(slot: str = "morning") -> Dict[str, Any]:
     """Preview the pre-fetched local context packet without triggering a check-in or calling a model."""
     st = _store()
-    clean_slot = slot if slot in ("morning", "midday", "manual") else "morning"
+    clean_slot = slot if slot in ("morning", "midday", "evening", "radar", "manual") else "morning"
     pkt = _packet().build(st, slot=clean_slot, home=_checkin().bot_home(), profile=_bot())
     text = pkt.render()
     return {

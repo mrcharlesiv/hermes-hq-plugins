@@ -13,15 +13,17 @@ One pass, in this order:
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 try:
-    from . import chat as chat_mod, clock, inbox as inbox_mod, policy, radar, session_scan, tasks_link, taste
+    from . import chat as chat_mod, clock, inbox as inbox_mod, policy, radar, session_scan, tasks_link, taste, turns, watches as watches_mod
     from .store import ProactiveStore
 except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     import importlib.util
@@ -46,6 +48,8 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     chat_mod = _load("hermes_hq_proactive_chat", "chat.py")
     tasks_link = _load("hermes_hq_proactive_tasks_link", "tasks_link.py")
     taste = _load("hermes_hq_proactive_taste", "taste.py")
+    turns = _load("hermes_hq_proactive_turns", "turns.py")
+    watches_mod = _load("hermes_hq_proactive_watches", "watches.py")
 
 logger = logging.getLogger("hermes-hq-proactive")
 
@@ -58,6 +62,110 @@ SCAN_PASSES_MANUAL = 4
 MAX_SIGNALS_PER_CHECK = 4
 MAX_CLOSED_PER_PASS = 5
 URGENT_DUE_HOURS = 3.0
+PRE_EVENT_ELAPSED_HOURS = 4.0
+MORNING_RETRY_WINDOW_HOURS = 3.0
+
+_PASSIVE_WAITLIST_RE = re.compile(
+    r"\b(?:wait\s*list(?:ed)?|waiting\s+list|if\s+a\s+spot\s+opens|if\s+anything\s+opens|"
+    r"if\s+space\s+opens|on\s+hold\s+indefinitely|no\s+rush|someday|whenever\s+available)\b",
+    re.I,
+)
+_FUTURE_YEAR_RE = re.compile(r"\b(20\d{2})\b")
+
+
+def _is_passive_waitlist(title: str, detail: str, *, now_utc: datetime) -> bool:
+    """True for indefinite/far-future waitlists that should not trigger 3-day stale nagging."""
+    combined = f"{title or ''} {detail or ''}"
+    if _PASSIVE_WAITLIST_RE.search(combined):
+        return True
+    for m in _FUTURE_YEAR_RE.finditer(combined):
+        try:
+            yr = int(m.group(1))
+        except ValueError:
+            continue
+        if yr >= now_utc.year + 1 and re.search(r"\b(?:for|in|fall|spring|summer|winter)\s+" + m.group(1), combined, re.I):
+            return True
+    return False
+
+
+def ensure_strict_schema(schema: Any) -> Any:
+    """Recursively enforce ``additionalProperties: False`` on every JSON-schema object node.
+
+    Required by Anthropic native structured outputs (`output_config.format.schema`) and
+    strict OpenAI JSON schemas.
+    """
+    if isinstance(schema, list):
+        return [ensure_strict_schema(item) for item in schema]
+    if not isinstance(schema, Mapping):
+        return schema
+    out: Dict[str, Any] = {}
+    for k, v in schema.items():
+        if k == "properties" and isinstance(v, Mapping):
+            out[k] = {pk: ensure_strict_schema(pv) for pk, pv in v.items()}
+        elif k in ("items", "additionalProperties") and isinstance(v, (Mapping, list)):
+            out[k] = ensure_strict_schema(v)
+        elif k in ("anyOf", "oneOf", "allOf") and isinstance(v, list):
+            out[k] = [ensure_strict_schema(item) for item in v]
+        else:
+            out[k] = v
+    if out.get("type") == "object" and "additionalProperties" not in out:
+        out["additionalProperties"] = False
+    return out
+
+
+def _is_schema_rejection_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    return any(
+        tok in msg
+        for tok in (
+            "additionalproperties",
+            "output_config",
+            "json_schema",
+            "response_format",
+            "schema",
+            "status 400",
+            "invalid_request_error",
+        )
+    )
+
+
+def _complete_structured_resilient(
+    llm: Any,
+    *,
+    instructions: str,
+    input_blocks: List[Dict[str, Any]],
+    json_schema: Dict[str, Any],
+    max_tokens: int,
+    timeout: float,
+    purpose: str,
+    task: str = "proactive_sweep",
+) -> Any:
+    strict_schema = ensure_strict_schema(json_schema)
+    try:
+        return llm.complete_structured(
+            instructions=instructions,
+            input=input_blocks,
+            json_schema=strict_schema,
+            json_mode=True,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            purpose=purpose,
+            task=task,
+        )
+    except Exception as exc:
+        if not _is_schema_rejection_error(exc):
+            raise
+        logger.warning("proactive %s: strict schema rejected (%s); retrying with json_mode fallback", purpose, exc)
+        return llm.complete_structured(
+            instructions=instructions,
+            input=input_blocks,
+            json_schema=None,
+            json_mode=True,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            purpose=purpose,
+            task=task,
+        )
 
 
 def _lock_for(store: ProactiveStore) -> threading.Lock:
@@ -210,11 +318,26 @@ def evaluate_signals(
         if lp.get("tasks_match_id"):
             continue
         due = policy.parse_iso(lp.get("due_at"))
+        check_after = policy.parse_iso(lp.get("check_after"))
         updated = policy.parse_iso(lp.get("updated_at")) or policy.parse_iso(lp.get("created_at"))
         bots = lp.get("owner") == "bot"
         seed = lp.get("detail") or lp["title"]
         if due is not None:
             hours_left = (due - now_utc).total_seconds() / 3600.0
+            if lp["kind"] == "pre_event" and hours_left <= 0:
+                # A pre-event item whose event already passed should not nag as "overdue".
+                # Auto-close once safely elapsed; stay quiet while the event is still underway.
+                if hours_left <= -PRE_EVENT_ELAPSED_HOURS:
+                    store.update_loop(lp["id"], status="resolved", resolved_by="elapsed")
+                    store.log_audit(
+                        event_type="loop_closed_by_scan",
+                        category="pre_event",
+                        trigger="proactivity",
+                        summary=f"Closed past event prep: {lp['title']}",
+                        outcome="resolved",
+                        details={"loop_id": lp["id"], "resolved_by": "elapsed"},
+                    )
+                continue
             if hours_left <= 0:
                 signals.append(
                     DetectedSignal(
@@ -255,8 +378,11 @@ def evaluate_signals(
                 continue
 
         if lp["kind"] in ("waiting_on", "follow_up") and updated is not None:
+            if check_after is not None and check_after > now_utc:
+                continue
             age_days = (now_utc - updated).total_seconds() / 86400.0
-            if age_days >= stale_days:
+            required_days = 30.0 if _is_passive_waitlist(lp.get("title", ""), lp.get("detail", ""), now_utc=now_utc) else float(stale_days)
+            if age_days >= required_days:
                 who = f" with {lp['counterparty']}" if lp.get("counterparty") else ""
                 signals.append(
                     DetectedSignal(
@@ -270,7 +396,7 @@ def evaluate_signals(
                             if bots
                             else f"Nothing has moved on this for {int(age_days)} day(s)."
                         ),
-                        why=f"Open for more than {stale_days} days with no news.",
+                        why=f"Open for more than {int(required_days)} days with no news.",
                         suggested_action="Have the bot do it now." if bots else "Send a short nudge, or drop it.",
                         loop_id=lp["id"],
                         draft_seed=f"Quick follow-up regarding: {lp['title']}. {lp.get('detail') or ''}".strip(),
@@ -300,6 +426,17 @@ def _usage(res: Any) -> tuple[int, Optional[float]]:
     return int(getattr(usage, "total_tokens", 0) or 0), getattr(usage, "cost_usd", None)
 
 
+_DRAFT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "draft": {"type": "string"},
+        "checklist": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["draft"],
+}
+
+
 def _draft_with_llm(
     llm: Any,
     signal: DetectedSignal,
@@ -318,19 +455,11 @@ def _draft_with_llm(
     if focus_note:
         instructions += f" What the user wants a heads-up about: {focus_note[:180]}"
 
-    schema = {
-        "type": "object",
-        "properties": {
-            "draft": {"type": "string"},
-            "checklist": {"type": "array", "items": {"type": "string"}},
-        },
-        "required": ["draft"],
-    }
-    res = llm.complete_structured(
+    res = _complete_structured_resilient(
+        llm,
         instructions=instructions,
-        input=[{"type": "text", "text": f"Item: {signal.title}\nContext: {seed}"}],
-        json_schema=schema,
-        json_mode=True,
+        input_blocks=[{"type": "text", "text": f"Item: {signal.title}\nContext: {seed}"}],
+        json_schema=_DRAFT_SCHEMA,
         max_tokens=320,
         timeout=25.0,
         purpose="proactive_sweep_draft",
@@ -427,11 +556,13 @@ def refresh_brief(store: ProactiveStore, *, now_local: Optional[datetime] = None
 
 _SCAN_SCHEMA = {
     "type": "object",
+    "additionalProperties": False,
     "properties": {
         "open_loops": {
             "type": "array",
             "items": {
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "kind": {"type": "string", "enum": ["waiting_on", "follow_up", "pre_event", "commitment"]},
                     "title": {"type": "string"},
@@ -448,6 +579,7 @@ _SCAN_SCHEMA = {
             "type": "array",
             "items": {
                 "type": "object",
+                "additionalProperties": False,
                 "properties": {
                     "category": {
                         "type": "string",
@@ -461,6 +593,23 @@ _SCAN_SCHEMA = {
                     "about_loop": {"type": "string"},
                 },
                 "required": ["category", "title", "summary"],
+            },
+        },
+        "watches": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "kind": {"type": "string", "enum": ["flight", "event_logistics", "shipment", "reply_watch"]},
+                    "label": {"type": "string"},
+                    "event_at": {"type": "string"},
+                    "origin": {"type": "string"},
+                    "destination": {"type": "string"},
+                    "location": {"type": "string"},
+                    "carrier": {"type": "string"},
+                },
+                "required": ["kind", "label"],
             },
         },
     },
@@ -504,18 +653,27 @@ def _extract_from_chats_with_llm(
     if skip_note:
         instructions += f" The user does NOT want anything about: {skip_note[:200]}"
 
-    res = llm.complete_structured(
+    res = _complete_structured_resilient(
+        llm,
         instructions=instructions,
-        input=[{"type": "text", "text": payload}],
+        input_blocks=[{"type": "text", "text": payload}],
         json_schema=_SCAN_SCHEMA,
-        json_mode=True,
-        max_tokens=600,
+        max_tokens=650,
         timeout=30.0,
         purpose="proactive_chat_scan",
         task="proactive_sweep",
     )
     tokens, cost = _usage(res)
     parsed = getattr(res, "parsed", None)
+    if not isinstance(parsed, dict):
+        raw_text = str(getattr(res, "text", "") or "").strip()
+        if raw_text:
+            try:
+                maybe = json.loads(raw_text)
+                if isinstance(maybe, dict):
+                    parsed = maybe
+            except ValueError:
+                pass
     if not isinstance(parsed, dict):
         raise ValueError("the model's answer was not the JSON asked for")
 
@@ -527,6 +685,7 @@ def _extract_from_chats_with_llm(
         "open_loops": rows("open_loops", 5),
         "resolved_loop_ids": rows("resolved_loop_ids", MAX_CLOSED_PER_PASS),
         "offers": rows("offers", 2),
+        "watches": rows("watches", 4),
     }, tokens, cost
 
 
@@ -544,6 +703,7 @@ def _new_scan_result() -> Dict[str, Any]:
         "waiting": 0,
         "more": False,
         "held": "",
+        "error": "",
     }
 
 
@@ -621,8 +781,10 @@ def _scan_recent_chats(
                     redact_fn=redact_fn,
                 )
             except Exception as exc:
-                logger.debug("proactive chat scan: model call failed, will read again: %s", exc)
+                err_msg = policy.mask_secrets(f"{type(exc).__name__}: {exc}")[:240]
+                logger.warning("proactive chat scan: model call failed, will read again: %s", err_msg)
                 out["held"] = "model_failed"
+                out["error"] = err_msg
                 out["more"] = True
                 break
             out["tokens_used"] += tok
@@ -634,6 +796,7 @@ def _scan_recent_chats(
             )
         elif radar_on and not use_llm:
             # Zero-cost deterministic fallback only when model scanning is turned off.
+            det_watches = []
             for turn in bundle.turns:
                 turn_dt = datetime.fromtimestamp(turn.timestamp, tz=timezone.utc) if turn.timestamp > 0 else now_utc
                 found = (
@@ -644,6 +807,17 @@ def _scan_recent_chats(
                 for item in found:
                     if _capture(store, item, turn):
                         out["loops_captured"] += 1
+                if turn.role == "user":
+                    det_watches.extend(
+                        watches_mod.extract_from_text(
+                            turn.content,
+                            now_utc=turn_dt,
+                            source="chat_scan",
+                            checkin_time=str(settings.get("checkin_time") or "08:00"),
+                        )
+                    )
+            if det_watches:
+                watches_mod.sync_auto_watches(store, det_watches, now_utc=now_utc)
 
         store.save_scan_marks(bundle.marks, id_marks=bundle.id_marks, now=now_utc)
         store.set_meta("last_chat_scan_at", policy.iso_utc(now_utc))
@@ -716,6 +890,11 @@ def _apply_scan_answer(
                     details={"loop_id": loop_id},
                 )
 
+    if radar_on and extracted.get("watches"):
+        cands = watches_mod.candidates_from_llm_watches(extracted.get("watches") or [], now_utc=now_utc)
+        if cands:
+            watches_mod.sync_auto_watches(store, cands, now_utc=now_utc)
+
     for raw_of in extracted.get("offers", []):
         if not isinstance(raw_of, Mapping):
             continue
@@ -777,6 +956,56 @@ _HELD_WORDS = {
 }
 
 
+def _maybe_retry_timed_out_morning(
+    store: ProactiveStore,
+    *,
+    settings: Mapping[str, Any],
+    door: Any,
+    now_utc: datetime,
+    now_local: datetime,
+    quiet: bool,
+) -> bool:
+    """Retry today's morning check-in AT MOST ONCE if it timed out with zero tool calls."""
+    if door is None or quiet:
+        return False
+    if str(settings.get("autonomy_mode") or "prep").lower() == "observe":
+        return False
+    if not bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True))):
+        return False
+    today = now_local.strftime("%Y-%m-%d")
+    if store.get_meta("morning_retry_date") == today:
+        return False
+    recent = store.list_checkins(limit=8)
+    today_morning = [c for c in recent if c.get("slot") == "morning" and c.get("local_date") == today]
+    if not today_morning:
+        return False
+    # If any morning check-in succeeded or is still running today, do not retry.
+    if any(c.get("outcome") in ("said", "all_clear", "silent", "running") for c in today_morning):
+        return False
+    latest = today_morning[0]
+    if latest.get("outcome") != "timed_out" or int(latest.get("tool_calls") or 0) > 0:
+        return False
+    started = policy.parse_iso(latest.get("started_at"))
+    if started is None or (now_utc - started) > timedelta(hours=MORNING_RETRY_WINDOW_HOURS):
+        return False
+    res = door.say(
+        turns.checkin_envelope("morning"),
+        key=f"morning-retry:{today}",
+        state_db_path=store.resolve_state_db_path(),
+    )
+    if res.get("said"):
+        store.set_meta("morning_retry_date", today)
+        store.log_audit(
+            event_type="checkin_retry",
+            trigger="proactivity",
+            summary="Retried the morning check-in after the first try did not finish.",
+            outcome="retried",
+            details={"failed_checkin_id": latest.get("id"), "delivery_id": res.get("delivery_id", "")},
+        )
+        return True
+    return False
+
+
 def run_signal_sweep(
     store: ProactiveStore,
     *,
@@ -825,9 +1054,10 @@ def run_signal_sweep(
         use_llm = llm_wanted and (not quiet or manual)
         on_page = inbox_mod.describe(store, inbox, door)["goes_to"] == "page"
 
-        # 1. Sync legacy Ideas answers & expire stale unanswered deck cards / zombie offers.
+        # 1. Sync legacy Ideas answers, expire stale unanswered deck cards / zombies, and expire elapsed watches.
         synced = inbox_mod.sync(store, inbox)
         expired_maint = taste.expire_unanswered(store, now=now_utc)
+        watches_mod.expire_elapsed(store, now_utc=now_utc)
 
         # 2. Scan new human messages in private chats (including canonical Bot Chat).
         scan_res = _scan_recent_chats(
@@ -913,8 +1143,15 @@ def run_signal_sweep(
                 now_local=now_local,
             )
             if res.get("ok"):
-                if sig.loop_id and draft_text:
-                    store.update_loop(sig.loop_id, prep_artifact=draft_text, touch=False)
+                if sig.loop_id:
+                    extra_loop_updates: Dict[str, Any] = {}
+                    if draft_text:
+                        extra_loop_updates["prep_artifact"] = draft_text
+                    if sig.kind == "stale_waiting":
+                        cooldown_days = min(14, max(6, int(settings.get("stale_waiting_days", 3)) * 2))
+                        extra_loop_updates["check_after"] = policy.iso_utc(now_utc + timedelta(days=cooldown_days))
+                    if extra_loop_updates:
+                        store.update_loop(sig.loop_id, touch=False, **extra_loop_updates)
                 # Urgent (overdue / due <= 3h) goes to immediate nudge; non-urgent queues for check-in.
                 res["offer"]["shown_in"] = inbox_mod.deliver(
                     store, res["offer"], inbox, door, queue_for_checkin=(not sig.urgent)
@@ -944,6 +1181,11 @@ def run_signal_sweep(
             inbox_mod.move_waiting(store, inbox, door)
             said = {"said": 0, "waiting": 0, "held": "", "titles": []}
 
+        # 4c. Recover today's morning check-in once if it crashed with zero tool calls.
+        morning_retried = _maybe_retry_timed_out_morning(
+            store, settings=settings, door=door, now_utc=now_utc, now_local=now_local, quiet=quiet
+        )
+
         # 5. Refresh summary brief.
         brief = None
         brief_changed = False
@@ -964,6 +1206,7 @@ def run_signal_sweep(
         nothing_new = not (
             created_offers or loops_captured or loops_closed or synced["expired"]
             or eval_out["expired_offers"] or said["said"] or expired_maint["expired_cards"]
+            or morning_retried
         )
 
         parts = []
@@ -1014,6 +1257,8 @@ def run_signal_sweep(
             "scan_waiting": int(scan_res["waiting"]),
             "scan_more": bool(scan_res["more"]),
             "scan_held": scan_res["held"],
+            "scan_error": scan_res.get("error") or "",
+            "morning_retried": morning_retried,
             "quiet_hours": quiet,
         }
         store.note_check(trigger=trigger, summary=summary_text, tokens_used=total_tokens, quiet=nothing_new, now=now_utc)

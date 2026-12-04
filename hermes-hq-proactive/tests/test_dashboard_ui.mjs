@@ -1721,7 +1721,74 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.6.0-beta.6");
+  assert.equal(version, "0.7.0-beta.1");
+});
+
+test("Settings & Watches 0.7.0: night-before look, auto horizon watches, and budget activity in plain words", async () => {
+  const data = overviewOn();
+  data.watches.push(
+    {
+      id: "wt_flt",
+      kind: "flight",
+      label: "Flight UA 412 AUS to DEN",
+      target: "AUS->DEN",
+      condition: { event_at: "2026-03-05T12:45:00Z", auto: true },
+    },
+    {
+      id: "wt_ship",
+      kind: "shipment",
+      label: "UPS package arriving tomorrow",
+      target: "UPS",
+      condition: { event_at: "2026-03-05T18:00:00Z", auto: true },
+    }
+  );
+  data.checkins.unshift({
+    id: "ck_ev",
+    slot: "evening",
+    local_date: "2026-03-04",
+    trigger: "cron",
+    started_at: "2026-03-04T02:30:00Z",
+    finished_at: "2026-03-04T02:30:12Z",
+    outcome: "alerted",
+    tool_calls: 3,
+    blocked_calls: 0,
+    card_ids: ["of_9"],
+  });
+  data.audit.unshift({
+    id: 31,
+    event_type: "fence_budget_reached",
+    summary: "Reached the read limit during a daytime look.",
+    tokens_used: 0,
+    at: "2026-03-04T19:30:00Z",
+    outcome: "budget_reached",
+  });
+
+  // Settings: Night-before look switch & time picker save cleanly with zero jargon.
+  const uiSet = await mount(data, { tab: "settings" });
+  const evSwitch = labelled(uiSet.tree, "Night-before look");
+  assert.ok(evSwitch, "Night-before look switch exists");
+  assert.equal(evSwitch.props["aria-checked"], true);
+  const evTime = labelled(uiSet.tree, "Night-before look time");
+  assert.ok(evTime, "Night-before look time picker exists");
+  await type(uiSet, evTime, "21:00");
+  await press(uiSet, evSwitch, "Night-before look switch");
+  assert.deepEqual(settingsSent(uiSet), [{ evening_time: "21:00" }, { evening_lookahead: false }]);
+  noJargon(uiSet.tree, "settings 0.7.0");
+
+  // Open Items: auto-watched flight & shipment render cleanly in Things to watch.
+  const uiLoops = await mount(data, { tab: "loops" });
+  const pageLoops = text(uiLoops.tree);
+  assert.match(pageLoops, /Flight UA 412 AUS to DEN/);
+  assert.match(pageLoops, /watched automatically/);
+  assert.match(pageLoops, /UPS package arriving tomorrow/);
+  noJargon(uiLoops.tree, "loops 0.7.0");
+
+  // History: Night-before look slot and budget-limit activity render cleanly.
+  const uiHist = await mount(data, { tab: "history" });
+  const pageHist = text(uiHist.tree);
+  assert.match(pageHist, /Night-before look/);
+  assert.match(pageHist, /Reached the read limit during a daytime look\./);
+  noJargon(uiHist.tree, "history 0.7.0");
 });
 
 // ---- Every surface, in plain words --------------------------------------------------------------

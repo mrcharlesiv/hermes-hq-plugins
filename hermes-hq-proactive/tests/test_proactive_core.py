@@ -1382,7 +1382,7 @@ def test_the_brief_job_follows_the_settings(tmp_path):
     cron = _FakeCron()
     assert brief_job.reconcile(st, cron_jobs=cron) == "off" and cron.jobs == {}
 
-    st.update_settings({"enabled": True, "brief_hour": 7})
+    st.update_settings({"enabled": True, "brief_hour": 7, "evening_lookahead": False})
     assert brief_job.reconcile(st, cron_jobs=cron) == "on"
     (job,) = cron.jobs.values()
     assert job["schedule"]["expr"] == "0 7 * * *" and job["deliver"] == "bot-chat" and job["name"] == brief_job.JOB_NAME
@@ -1589,10 +1589,12 @@ def test_the_pages_routes_end_to_end(tmp_path, monkeypatch):
 
     on = client.patch("/api/settings", json={"enabled": True, "autonomy_mode": "prep", "brief_hour": 7})
     assert on.status_code == 200 and on.json()["settings"]["enabled"] is True
-    # Turning it on makes the morning message's job; the page says so.
-    assert [job["schedule"]["expr"] for job in cron.jobs.values()] == ["0 7 * * *"]
+    # Turning it on makes the morning check-in and default silent night-before look; the page says so.
+    assert sorted(job["schedule"]["expr"] for job in cron.jobs.values()) == ["0 7 * * *", "30 20 * * *"]
     assert on.json()["status"]["brief_job"] == "on"
+    assert on.json()["status"]["evening_job"] == "on"
     assert client.patch("/api/settings", json={"quiet_start": "99:99"}).status_code == 400
+    assert client.patch("/api/settings", json={"evening_time": "25:99"}).status_code == 400
 
     made = client.post("/api/loops", json={"kind": "pre_event", "title": "Prepare the architecture walkthrough",
                                            "due_at": "today"})

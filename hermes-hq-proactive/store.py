@@ -7,9 +7,11 @@ explicitly triggered by a settings change.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -62,6 +64,9 @@ def _taste_module():
 
 
 PLUGIN_ID = "hermes-hq-proactive"
+REAP_STALE_MINUTES = 15
+_SETTINGS_CACHE_TTL_SECONDS = 2.0
+_logger = logging.getLogger("hermes-hq-proactive")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "enabled": False,
@@ -75,6 +80,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "checkin_days": "daily",
     "midday_checkin": False,
     "midday_time": "13:00",
+    "evening_lookahead": True,
+    "evening_time": "20:30",
     "live_radar_hours": 0,
     "scout_tools_enabled": True,
     "cli_read_enabled": False,
@@ -409,6 +416,7 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             "daily_brief_enabled",
             "morning_checkin",
             "midday_checkin",
+            "evening_lookahead",
             "scout_tools_enabled",
             "cli_read_enabled",
             "watch_all_bots",
@@ -425,7 +433,7 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             if days not in policy.CHECKIN_DAYS:
                 raise ValueError(f"checkin_days must be one of {', '.join(policy.CHECKIN_DAYS)}")
             clean[key] = days
-        elif key in ("checkin_time", "midday_time"):
+        elif key in ("checkin_time", "midday_time", "evening_time"):
             hh, mm = policy.parse_hhmm(str(val), (-1, -1))
             if hh < 0:
                 raise ValueError(f"{key} must be HH:MM (24-hour)")
@@ -494,6 +502,8 @@ _SETTING_WORDS = {
     "checkin_days": "morning check-in days",
     "midday_checkin": "the midday check-in",
     "midday_time": "midday check-in time",
+    "evening_lookahead": "night-before look",
+    "evening_time": "night-before look time",
     "live_radar_hours": "daytime looks",
     "scout_tools_enabled": "reading connected apps during check-ins",
     "cli_read_enabled": "read-only CLI lookups",
@@ -552,6 +562,19 @@ class ProactiveStore:
         self._explicit_dir = Path(data_dir) if data_dir is not None else None
         self._sync_hermes_config = sync_hermes_config
         self._state_db_path = Path(state_db_path) if state_db_path is not None else None
+        self._settings_cache_lock = threading.Lock()
+        self._settings_cache: Optional[Tuple[Tuple[bool, int, int], float, Dict[str, Any]]] = None
+
+    def clear_settings_cache(self) -> None:
+        with self._settings_cache_lock:
+            self._settings_cache = None
+
+    def _db_stat_key(self) -> Tuple[bool, int, int]:
+        try:
+            st = self.db_path.stat()
+            return (True, int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return (False, 0, 0)
 
     def resolve_state_db_path(self) -> Optional[Path]:
         """Return the active profile's ``state.db`` path for read-only scanning, or None."""
@@ -682,6 +705,17 @@ class ProactiveStore:
         """The settings in force. One rule, per setting: a value saved here that also reached
         config.yaml follows config.yaml (so an edit there or with the Hermes CLI sticks); a value
         that never reached it is kept from here; anything else is the default."""
+        stat_key = self._db_stat_key()
+        now_mono = time.monotonic()
+        with self._settings_cache_lock:
+            cached = self._settings_cache
+            if (
+                cached is not None
+                and cached[0] == stat_key
+                and (not self._sync_hermes_config or (now_mono - cached[1]) < _SETTINGS_CACHE_TTL_SECONDS)
+            ):
+                return dict(cached[2])
+
         merged = dict(DEFAULT_SETTINGS)
         db_vals: Dict[str, Any] = {}
         unmirrored: set[str] = set()
@@ -725,10 +759,16 @@ class ProactiveStore:
             merged["brief_hour"] = hh
         elif "brief_hour" in chosen and "checkin_time" not in chosen:
             merged["checkin_time"] = f"{max(0, min(23, int(merged['brief_hour']))):02d}:00"
+        with self._settings_cache_lock:
+            self._settings_cache = (self._db_stat_key(), time.monotonic(), dict(merged))
         return merged
 
     def is_enabled(self) -> bool:
-        return bool(self.get_settings().get("enabled", False))
+        try:
+            return bool(self.get_settings().get("enabled", False))
+        except (sqlite3.Error, OSError) as exc:
+            _logger.warning("proactive store: could not read enabled setting (%s); treating as disabled", exc)
+            return False
 
     def update_settings(self, patch: Mapping[str, Any], *, actor: str = "user") -> Dict[str, Any]:
         clean = _sanitize_settings_patch(patch)
@@ -764,6 +804,7 @@ class ProactiveStore:
                         (key, json.dumps(val), now, 1 if mirrored[key] else 0),
                     )
                 conn.commit()
+        self.clear_settings_cache()
         self.log_audit(
             event_type="settings_updated",
             trigger=actor,
@@ -915,6 +956,7 @@ class ProactiveStore:
         prep_artifact: Optional[str] = None,
         detail: Optional[str] = None,
         due_at: Optional[str] = None,
+        check_after: Optional[str] = None,
         priority: Optional[int] = None,
         title: Optional[str] = None,
         kind: Optional[str] = None,
@@ -968,6 +1010,8 @@ class ProactiveStore:
                     updates["detail"] = detail.strip()[:1200]
                 if due_at is not None:
                     updates["due_at"] = due_at or None
+                if check_after is not None:
+                    updates["check_after"] = check_after or None
                 if priority is not None:
                     updates["priority"] = max(1, min(3, int(priority)))
 
@@ -1063,6 +1107,7 @@ class ProactiveStore:
                         conn.execute("DELETE FROM calibration")
                         conn.execute("UPDATE taste SET suppressed_until=NULL, consecutive_hides=0")
                     conn.commit()
+        self.clear_settings_cache()
         self.log_audit(
             event_type="calibration_reset",
             category=category or "all",
@@ -1827,20 +1872,37 @@ class ProactiveStore:
                     out.append(d)
                 return out
 
-    def update_watch_state(self, watch_id: str, *, last_state: Optional[str] = None, triggered: bool = False) -> None:
+    def update_watch_state(
+        self,
+        watch_id: str,
+        *,
+        last_state: Optional[str] = None,
+        triggered: bool = False,
+        condition: Optional[Mapping[str, Any]] = None,
+        status: Optional[str] = None,
+    ) -> None:
         now = policy.iso_utc()
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return
             with closing(conn):
-                if triggered and last_state is not None:
-                    conn.execute("UPDATE watches SET last_state=?, last_triggered_at=? WHERE id=?", (last_state, now, watch_id))
-                elif triggered:
-                    conn.execute("UPDATE watches SET last_triggered_at=? WHERE id=?", (now, watch_id))
-                elif last_state is not None:
-                    conn.execute("UPDATE watches SET last_state=? WHERE id=?", (last_state, watch_id))
-                conn.commit()
+                updates: Dict[str, Any] = {}
+                if last_state is not None:
+                    updates["last_state"] = last_state
+                if triggered:
+                    updates["last_triggered_at"] = now
+                if condition is not None:
+                    updates["condition_json"] = json.dumps(dict(condition))
+                if status is not None:
+                    updates["status"] = str(status).strip()[:24]
+                if updates:
+                    cols = ", ".join(f"{k}=?" for k in updates)
+                    conn.execute(f"UPDATE watches SET {cols} WHERE id=?", (*updates.values(), watch_id))
+                    conn.commit()
+
+    def expire_watch(self, watch_id: str) -> None:
+        self.update_watch_state(watch_id, status="expired")
 
     def delete_watch(self, watch_id: str) -> bool:
         with _lock_for(self.db_path):
@@ -2104,6 +2166,7 @@ class ProactiveStore:
             "inbox": dict(inbox) if inbox is not None else None,
             "brief_job": self.get_meta("brief_job_state") or "",
             "midday_job": self.get_meta("midday_job_state") or "",
+            "evening_job": self.get_meta("evening_job_state") or "",
             "radar_job": self.get_meta("radar_job_state") or "",
             "deckCards": True,
             "deckCardsShown": self.deck_cards_enabled(),
@@ -2221,6 +2284,21 @@ class ProactiveStore:
 
     # ── Check-ins & Hand-offs (0.6.0) ──────────────────────────────────────────
 
+    @staticmethod
+    def _reap_stale_checkins_conn(conn: sqlite3.Connection, *, now: Optional[datetime] = None) -> int:
+        """Auto-reap abandoned 'running' check-ins whose post_llm_call never fired.
+
+        Sets `finished_at = started_at` (never advancing the watermark into the future) and
+        marks `outcome = 'timed_out'` so crashed turns never clip the next check-in's delta window.
+        """
+        stale_cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(minutes=REAP_STALE_MINUTES))
+        cur = conn.execute(
+            "UPDATE checkins SET finished_at=started_at, outcome='timed_out' "
+            "WHERE finished_at IS NULL AND outcome='running' AND started_at < ?",
+            (stale_cutoff,),
+        )
+        return cur.rowcount
+
     def open_checkin(
         self,
         *,
@@ -2234,9 +2312,11 @@ class ProactiveStore:
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         ck_id = f"ck_{uuid.uuid4().hex[:12]}"
-        now_iso = policy.iso_utc(now)
+        now_dt = now or policy.utc_now()
+        now_iso = policy.iso_utc(now_dt)
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
+                self._reap_stale_checkins_conn(conn, now=now_dt)
                 conn.execute(
                     """
                     INSERT INTO checkins(
@@ -2339,40 +2419,39 @@ class ProactiveStore:
                 return self._decode_checkin(dict(row)) if row else None
 
     def get_last_finished_checkin(self, *, slots: Optional[Sequence[str]] = None) -> Optional[Dict[str, Any]]:
+        """Most recent successfully completed check-in (excludes timed_out / failed / running)."""
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return None
             with closing(conn):
+                if self._reap_stale_checkins_conn(conn) > 0:
+                    conn.commit()
                 clean_slots = [str(s).strip() for s in (slots or ()) if str(s).strip()]
                 if clean_slots:
                     ph = ",".join("?" for _ in clean_slots)
                     row = conn.execute(
-                        f"SELECT * FROM checkins WHERE finished_at IS NOT NULL AND slot IN ({ph}) "
+                        f"SELECT * FROM checkins WHERE finished_at IS NOT NULL "
+                        f"AND outcome NOT IN ('timed_out', 'failed', 'running') AND slot IN ({ph}) "
                         "ORDER BY finished_at DESC, rowid DESC LIMIT 1",
                         tuple(clean_slots),
                     ).fetchone()
                 else:
                     row = conn.execute(
-                        "SELECT * FROM checkins WHERE finished_at IS NOT NULL ORDER BY finished_at DESC, rowid DESC LIMIT 1"
+                        "SELECT * FROM checkins WHERE finished_at IS NOT NULL "
+                        "AND outcome NOT IN ('timed_out', 'failed', 'running') "
+                        "ORDER BY finished_at DESC, rowid DESC LIMIT 1"
                     ).fetchone()
                 return self._decode_checkin(dict(row)) if row else None
 
     def list_checkins(self, *, limit: int = 20) -> List[Dict[str, Any]]:
-        stale_cutoff = policy.iso_utc(policy.utc_now() - timedelta(minutes=30))
-        now_iso = policy.iso_utc()
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return []
             with closing(conn):
-                # Auto-reap abandoned 'running' checkins whose post_llm_call never fired.
-                conn.execute(
-                    "UPDATE checkins SET finished_at=?, outcome='timed_out' "
-                    "WHERE finished_at IS NULL AND outcome='running' AND started_at < ?",
-                    (now_iso, stale_cutoff),
-                )
-                conn.commit()
+                if self._reap_stale_checkins_conn(conn) > 0:
+                    conn.commit()
                 rows = conn.execute(
                     "SELECT * FROM checkins ORDER BY started_at DESC, rowid DESC LIMIT ?",
                     (max(1, min(100, int(limit))),),
@@ -2514,8 +2593,9 @@ class ProactiveStore:
                         pkt_meta = json.loads(ck["packet_json"] or "{}")
                     except ValueError:
                         pkt_meta = {}
+                    slot_str = str(ck["slot"] or "")
                     return {
-                        "kind": "radar" if str(ck["slot"] or "") == "radar" else "checkin",
+                        "kind": slot_str if slot_str in ("radar", "evening") else "checkin",
                         "ref": str(ck["id"]),
                         "turn_id": tid,
                         "session_id": str(ck["session_id"] or ""),
@@ -2567,8 +2647,9 @@ class ProactiveStore:
                         pkt_meta = json.loads(ck["packet_json"] or "{}")
                     except ValueError:
                         pkt_meta = {}
+                    slot_str = str(ck["slot"] or "")
                     return {
-                        "kind": "radar" if str(ck["slot"] or "") == "radar" else "checkin",
+                        "kind": slot_str if slot_str in ("radar", "evening") else "checkin",
                         "ref": str(ck["id"]),
                         "turn_id": str(ck["turn_id"] or ""),
                         "session_id": sid,
@@ -2750,7 +2831,10 @@ class ProactiveStore:
 
     def deck_cards_enabled(self) -> bool:
         """True once a native Hermes HQ client has announced support for ``proactive_task_deck``."""
-        return self.get_meta("deck_cards_shown") == "1"
+        try:
+            return self.get_meta("deck_cards_shown") == "1"
+        except (sqlite3.Error, OSError):
+            return False
 
     def set_deck_cards_enabled(self, shown: bool = True) -> None:
         self.set_meta("deck_cards_shown", "1" if shown else "0")
@@ -3128,7 +3212,7 @@ class ProactiveStore:
             "pending_offers": self.list_offers(status="pending", limit=40),
             "recent_offers": self.list_offers(status="all", limit=25),
             "loops": self.list_loops(status="all", limit=100),
-            "watches": self.list_watches(active_only=False),
+            "watches": self.list_watches(active_only=True),
             "calibration": self.list_calibration(),
             "audit": self.list_audit(limit=40),
         }

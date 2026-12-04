@@ -1,0 +1,486 @@
+"""Deterministic, strictly read-only pre-fetch & change diffing (hermes-hq-proactive 0.7.0).
+
+Runs at most 3 fast, bounded, secret-masked CLI reads (`cli_read.run`, no shell) when
+`cli_read_enabled` is true so that:
+1. Silent radar and night-before runs can skip with 0 LLM tool calls when nothing changed
+   and no horizon watch is due.
+2. Active check-ins, evening lookaheads, and radar turns receive today's + tomorrow's
+   calendar and recent inbox headers on Turn 0 — freeing the read tool budget for deeper
+   world enrichment (weather/TAF, live flight status, full email threads, invite details).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from . import cli_read, clock, policy
+except ImportError:  # pragma: no cover - loaded via spec_from_file_location
+    import importlib.util
+    import sys
+
+    def _load(mod_name: str, filename: str):
+        existing = sys.modules.get(mod_name)
+        if existing is not None:
+            return existing
+        spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    policy = _load("hermes_hq_proactive_policy", "policy.py")
+    clock = _load("hermes_hq_proactive_clock", "clock.py")
+    cli_read = _load("hermes_hq_proactive_cli_read", "cli_read.py")
+
+PREFETCH_TIMEOUT_SECONDS = 8.0
+MAX_EVENTS_PER_DAY = 12
+MAX_EMAILS = 15
+
+_TIME_12H_RE = re.compile(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\s*(am|pm)\b", re.I)
+_TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+_ISO_DT_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2}))?")
+_TRAVEL_OR_EARLY_RE = re.compile(
+    r"\b(?:flight|fly(?:ing)?|airport|boarding|depart(?:ure|s|ing)?|amtrak|train|"
+    r"ferry|shuttle|check[- ]?in|terminal|gate|early\s+morning|drive\s+to)\b",
+    re.I,
+)
+_LOCATION_HINT_RE = re.compile(r"(?:@\s*|location:\s*|at\s+)([^|\n]{3,80})", re.I)
+_NOISE_LINE_RE = re.compile(r"^\s*(?:[-=─━]{3,}\s*$|total:?|showing\s+\d+|no\s+(?:events|emails|messages)|date\s+time)", re.I)
+
+
+@dataclass(frozen=True)
+class CalendarEvent:
+    title: str
+    start_text: str = ""
+    date_iso: str = ""
+    hour: Optional[int] = None
+    minute: int = 0
+    location: str = ""
+    raw: str = ""
+
+
+@dataclass(frozen=True)
+class EmailHeader:
+    subject: str
+    sender: str = ""
+    snippet: str = ""
+    received: str = ""
+    raw: str = ""
+
+
+@dataclass(frozen=True)
+class PrefetchSnapshot:
+    today_events: Tuple[CalendarEvent, ...] = ()
+    tomorrow_events: Tuple[CalendarEvent, ...] = ()
+    emails: Tuple[EmailHeader, ...] = ()
+    sources_ok: Tuple[str, ...] = ()
+    errors: Tuple[str, ...] = ()
+    fingerprint: str = ""
+    collected_at: str = ""
+
+    @property
+    def available(self) -> bool:
+        return bool(self.sources_ok)
+
+
+EMPTY = PrefetchSnapshot()
+
+
+def _clean(text: Any, limit: int = 140) -> str:
+    s = " ".join(str(text or "").split()).strip()
+    return policy.mask_secrets(s)[:limit]
+
+
+def _extract_time(text: str) -> Tuple[Optional[int], int, str]:
+    m12 = _TIME_12H_RE.search(text)
+    if m12:
+        hh = int(m12.group(1))
+        mm = int(m12.group(2))
+        ampm = m12.group(3).lower()
+        if ampm == "pm" and hh != 12:
+            hh += 12
+        elif ampm == "am" and hh == 12:
+            hh = 0
+        return hh, mm, f"{hh:02d}:{mm:02d}"
+    m24 = _TIME_24H_RE.search(text)
+    if m24:
+        hh = int(m24.group(1))
+        mm = int(m24.group(2))
+        return hh, mm, f"{hh:02d}:{mm:02d}"
+    return None, 0, ""
+
+
+def _parse_json_events(data: Any, default_date: str) -> List[CalendarEvent]:
+    items = data if isinstance(data, list) else (
+        data.get("events") or data.get("items") or [] if isinstance(data, Mapping) else []
+    )
+    out: List[CalendarEvent] = []
+    for raw in items[: MAX_EVENTS_PER_DAY * 2]:
+        if not isinstance(raw, Mapping):
+            continue
+        title = _clean(raw.get("summary") or raw.get("title") or raw.get("subject") or "", 120)
+        if not title:
+            continue
+        start_val = raw.get("start")
+        if isinstance(start_val, Mapping):
+            start_str = str(start_val.get("dateTime") or start_val.get("date") or "")
+        else:
+            start_str = str(start_val or raw.get("start_time") or raw.get("startTime") or "")
+        date_iso = default_date
+        hour: Optional[int] = None
+        minute = 0
+        start_text = ""
+        m_iso = _ISO_DT_RE.search(start_str)
+        if m_iso:
+            date_iso = m_iso.group(1)
+            if m_iso.group(2) is not None:
+                hour = int(m_iso.group(2))
+                minute = int(m_iso.group(3))
+                start_text = f"{hour:02d}:{minute:02d}"
+            else:
+                start_text = "all-day"
+        else:
+            hour, minute, start_text = _extract_time(start_str)
+        loc = _clean(raw.get("location") or "", 80)
+        out.append(
+            CalendarEvent(
+                title=title,
+                start_text=start_text,
+                date_iso=date_iso,
+                hour=hour,
+                minute=minute,
+                location=loc,
+                raw=_clean(f"{date_iso} {start_text} {title} {loc}", 200),
+            )
+        )
+    return out
+
+
+def _parse_text_events(output: str, default_date: str) -> List[CalendarEvent]:
+    out: List[CalendarEvent] = []
+    cur_date = default_date
+    for line in (output or "").splitlines():
+        s = line.strip()
+        if not s or len(s) < 4 or _NOISE_LINE_RE.match(s):
+            continue
+        # Detect date section headings such as "2026-06-11" or "Thursday, 2026-06-11"
+        m_date = re.match(r"^(?:[A-Za-z]+,?\s+)?(20\d{2}-\d{2}-\d{2})\s*:?$", s)
+        if m_date:
+            cur_date = m_date.group(1)
+            continue
+        m_iso = _ISO_DT_RE.search(s)
+        ev_date = m_iso.group(1) if m_iso else cur_date
+        hour, minute, start_text = _extract_time(s)
+        if hour is None and m_iso and m_iso.group(2) is not None:
+            hour = int(m_iso.group(2))
+            minute = int(m_iso.group(3))
+            start_text = f"{hour:02d}:{minute:02d}"
+        # Strip leading bullets / date / time prefix for clean title.
+        title = re.sub(r"^[\-\*•\s]+", "", s)
+        title = re.sub(r"^20\d{2}-\d{2}-\d{2}[T\s]+", "", title)
+        title = re.sub(
+            r"^(?:\d{1,2}:\d{2}\s*(?:am|pm)?(?:\s*[-–to]+\s*\d{1,2}:\d{2}\s*(?:am|pm)?)?)\s*[:|\-–]?\s*",
+            "",
+            title,
+            flags=re.I,
+        ).strip()
+        title = _clean(title or s, 120)
+        if len(title) < 3:
+            continue
+        loc = ""
+        m_loc = _LOCATION_HINT_RE.search(s)
+        if m_loc:
+            loc = _clean(m_loc.group(1), 80)
+        out.append(
+            CalendarEvent(
+                title=title,
+                start_text=start_text,
+                date_iso=ev_date,
+                hour=hour,
+                minute=minute,
+                location=loc,
+                raw=_clean(s, 200),
+            )
+        )
+        if len(out) >= MAX_EVENTS_PER_DAY * 2:
+            break
+    return out
+
+
+def parse_events_output(output: str, *, default_date: str) -> List[CalendarEvent]:
+    text = (output or "").strip()
+    if not text:
+        return []
+    if text[0] in "[{":
+        try:
+            data = json.loads(text)
+            parsed = _parse_json_events(data, default_date)
+            if parsed:
+                return parsed
+        except ValueError:
+            pass
+    return _parse_text_events(text, default_date)
+
+
+def _parse_json_emails(data: Any) -> List[EmailHeader]:
+    items = data if isinstance(data, list) else (
+        data.get("emails") or data.get("messages") or data.get("items") or [] if isinstance(data, Mapping) else []
+    )
+    out: List[EmailHeader] = []
+    for raw in items[:MAX_EMAILS]:
+        if not isinstance(raw, Mapping):
+            continue
+        subj = _clean(raw.get("subject") or raw.get("title") or "", 130)
+        sender = _clean(raw.get("from") or raw.get("sender") or "", 80)
+        snippet = _clean(raw.get("snippet") or raw.get("preview") or "", 120)
+        rec = _clean(raw.get("date") or raw.get("received") or raw.get("time") or "", 40)
+        if not subj and not snippet:
+            continue
+        out.append(
+            EmailHeader(
+                subject=subj or snippet[:80],
+                sender=sender,
+                snippet=snippet,
+                received=rec,
+                raw=_clean(f"{sender}: {subj} {snippet}", 200),
+            )
+        )
+    return out
+
+
+def _parse_text_emails(output: str) -> List[EmailHeader]:
+    out: List[EmailHeader] = []
+    for line in (output or "").splitlines():
+        s = line.strip()
+        if not s or len(s) < 6 or _NOISE_LINE_RE.match(s):
+            continue
+        s_clean = re.sub(r"^[\-\*•\d.)\s]+", "", s).strip()
+        if not s_clean:
+            continue
+        sender = ""
+        subject = s_clean
+        # Common tabular formats: "Sender | Subject | Time" or "From: X — Subject"
+        if " | " in s_clean:
+            parts = [p.strip() for p in s_clean.split(" | ") if p.strip()]
+            if len(parts) >= 2:
+                sender = _clean(parts[0], 70)
+                subject = _clean(parts[1], 130)
+        elif " — " in s_clean or " - " in s_clean:
+            sep = " — " if " — " in s_clean else " - "
+            left, _, right = s_clean.partition(sep)
+            if len(left) <= 50 and len(right) >= 5:
+                sender = _clean(left, 70)
+                subject = _clean(right, 130)
+        out.append(
+            EmailHeader(
+                subject=_clean(subject, 130),
+                sender=sender,
+                snippet="",
+                received="",
+                raw=_clean(s_clean, 200),
+            )
+        )
+        if len(out) >= MAX_EMAILS:
+            break
+    return out
+
+
+def parse_emails_output(output: str) -> List[EmailHeader]:
+    text = (output or "").strip()
+    if not text:
+        return []
+    if text[0] in "[{":
+        try:
+            data = json.loads(text)
+            parsed = _parse_json_emails(data)
+            if parsed:
+                return parsed
+        except ValueError:
+            pass
+    return _parse_text_emails(text)
+
+
+def compute_fingerprint(
+    today_events: Sequence[CalendarEvent],
+    tomorrow_events: Sequence[CalendarEvent],
+    emails: Sequence[EmailHeader],
+) -> str:
+    payload = {
+        "today": [f"{e.date_iso}|{e.start_text}|{e.title.lower()}|{e.location.lower()}" for e in today_events],
+        "tomorrow": [f"{e.date_iso}|{e.start_text}|{e.title.lower()}|{e.location.lower()}" for e in tomorrow_events],
+        "emails": [f"{m.sender.lower()}|{m.subject.lower()}" for m in emails],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def collect(
+    settings: Mapping[str, Any],
+    *,
+    now_utc: Optional[datetime] = None,
+    now_local: Optional[datetime] = None,
+    include_tomorrow: bool = True,
+    cli_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    timeout: float = PREFETCH_TIMEOUT_SECONDS,
+) -> PrefetchSnapshot:
+    """Run deterministic read-only CLI pre-fetch when `cli_read_enabled` is true.
+
+    Never executes a shell, never mutates external state, and degrades silently to
+    ``EMPTY`` if CLI reading is disabled, binaries are absent, or commands time out.
+    """
+    if not bool(settings.get("cli_read_enabled", False)):
+        return EMPTY
+    configured = settings.get("cli_read_programs")
+    available = cli_read.available_programs(configured, which_fn=which_fn)
+    if not available:
+        return EMPTY
+
+    now_utc = now_utc or policy.utc_now()
+    now_local = now_local or clock.to_local(now_utc)
+    today_iso = now_local.strftime("%Y-%m-%d")
+    tomorrow_iso = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
+    run_fn = cli_runner or cli_read.run
+
+    today_events: List[CalendarEvent] = []
+    tomorrow_events: List[CalendarEvent] = []
+    emails: List[EmailHeader] = []
+    sources_ok: List[str] = []
+    errors: List[str] = []
+
+    def _call(prog: str, args: List[str]) -> Dict[str, Any]:
+        try:
+            if cli_runner is not None:
+                return run_fn(prog, args, allowed_programs=available, timeout=timeout)
+            return run_fn(prog, args, allowed_programs=available, which_fn=which_fn, timeout=timeout)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    # 1. Calendar events (today + optional tomorrow).
+    if "spark" in available:
+        r_today = _call("spark", ["events", "--today"])
+        if r_today.get("ok"):
+            sources_ok.append("spark:events:today")
+            today_events.extend(parse_events_output(str(r_today.get("output") or ""), default_date=today_iso)[:MAX_EVENTS_PER_DAY])
+        elif r_today.get("error"):
+            errors.append(f"spark events --today: {str(r_today['error'])[:80]}")
+
+        if include_tomorrow:
+            r_tom = _call("spark", ["events", "--tomorrow"])
+            if r_tom.get("ok"):
+                sources_ok.append("spark:events:tomorrow")
+                tomorrow_events.extend(
+                    parse_events_output(str(r_tom.get("output") or ""), default_date=tomorrow_iso)[:MAX_EVENTS_PER_DAY]
+                )
+            elif r_tom.get("error"):
+                errors.append(f"spark events --tomorrow: {str(r_tom['error'])[:80]}")
+    elif "gws" in available:
+        days_arg = "2" if include_tomorrow else "1"
+        r_cal = _call("gws", ["calendar", "+agenda", "--days", days_arg])
+        if r_cal.get("ok"):
+            sources_ok.append("gws:calendar")
+            parsed = parse_events_output(str(r_cal.get("output") or ""), default_date=today_iso)
+            for ev in parsed:
+                if ev.date_iso == tomorrow_iso:
+                    tomorrow_events.append(ev)
+                else:
+                    today_events.append(ev)
+            today_events = today_events[:MAX_EVENTS_PER_DAY]
+            tomorrow_events = tomorrow_events[:MAX_EVENTS_PER_DAY]
+        elif r_cal.get("error"):
+            errors.append(f"gws calendar: {str(r_cal['error'])[:80]}")
+
+    # 2. Recent inbox headers.
+    if "spark" in available:
+        r_mail = _call("spark", ["emails", "--limit", str(MAX_EMAILS)])
+        if r_mail.get("ok"):
+            sources_ok.append("spark:emails")
+            emails.extend(parse_emails_output(str(r_mail.get("output") or ""))[:MAX_EMAILS])
+        elif r_mail.get("error"):
+            errors.append(f"spark emails: {str(r_mail['error'])[:80]}")
+    elif "gws" in available:
+        r_mail = _call("gws", ["gmail", "+triage"])
+        if r_mail.get("ok"):
+            sources_ok.append("gws:gmail")
+            emails.extend(parse_emails_output(str(r_mail.get("output") or ""))[:MAX_EMAILS])
+        elif r_mail.get("error"):
+            errors.append(f"gws gmail: {str(r_mail['error'])[:80]}")
+
+    fp = compute_fingerprint(today_events, tomorrow_events, emails) if sources_ok else ""
+    return PrefetchSnapshot(
+        today_events=tuple(today_events),
+        tomorrow_events=tuple(tomorrow_events),
+        emails=tuple(emails),
+        sources_ok=tuple(sources_ok),
+        errors=tuple(errors),
+        fingerprint=fp,
+        collected_at=policy.iso_utc(now_utc),
+    )
+
+
+def early_tomorrow_events(
+    snapshot: PrefetchSnapshot,
+    *,
+    checkin_time: str = "08:00",
+    buffer_hours: float = 2.5,
+) -> List[CalendarEvent]:
+    """Tomorrow events before `checkin_time + buffer_hours`, or any tomorrow travel/flight event."""
+    hh, mm = policy.parse_hhmm(checkin_time, (8, 0))
+    cutoff_min = int(round((hh * 60 + mm) + buffer_hours * 60))
+    hits: List[CalendarEvent] = []
+    for ev in snapshot.tomorrow_events:
+        if _TRAVEL_OR_EARLY_RE.search(f"{ev.title} {ev.location}"):
+            hits.append(ev)
+            continue
+        if ev.hour is not None and (ev.hour * 60 + ev.minute) <= cutoff_min:
+            hits.append(ev)
+    return hits
+
+
+def is_unchanged(store: Any, snapshot: PrefetchSnapshot, *, scope: str = "radar") -> bool:
+    """True when pre-fetch succeeded and its content digest matches the previous run's digest."""
+    if not snapshot.available or not snapshot.fingerprint:
+        return False
+    prev = store.get_meta(f"prefetch_hash:{scope}")
+    return bool(prev) and prev == snapshot.fingerprint
+
+
+def save_fingerprint(store: Any, snapshot: PrefetchSnapshot, *, scope: str = "radar") -> None:
+    if snapshot.available and snapshot.fingerprint:
+        store.set_meta(f"prefetch_hash:{scope}", snapshot.fingerprint)
+
+
+def render_for_packet(snapshot: PrefetchSnapshot, *, max_chars: int = 1200) -> str:
+    """Compact, bounded text summary of pre-fetched calendar + mail for the context packet."""
+    if not snapshot.available:
+        return ""
+    lines: List[str] = []
+    if snapshot.today_events:
+        lines.append("Today's calendar (pre-fetched):")
+        for ev in snapshot.today_events[:8]:
+            when = f"{ev.start_text} " if ev.start_text else ""
+            loc = f" @ {ev.location}" if (ev.location and ev.location.lower() not in ev.title.lower()) else ""
+            lines.append(f"- {when}{ev.title}{loc}")
+    if snapshot.tomorrow_events:
+        lines.append("Tomorrow's calendar (pre-fetched):")
+        for ev in snapshot.tomorrow_events[:8]:
+            when = f"{ev.start_text} " if ev.start_text else ""
+            loc = f" @ {ev.location}" if (ev.location and ev.location.lower() not in ev.title.lower()) else ""
+            lines.append(f"- {when}{ev.title}{loc}")
+    if snapshot.emails:
+        lines.append("Recent inbox headers (pre-fetched):")
+        for em in snapshot.emails[:8]:
+            who = f"{em.sender}: " if em.sender else ""
+            lines.append(f"- {who}{em.subject}")
+    if not lines:
+        return "Pre-fetched calendar & inbox: nothing scheduled or new."
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max(64, max_chars - 16)].rstrip() + "\n… [trimmed]"
+    return text

@@ -105,8 +105,21 @@ _BOT_PROMISE_AGAIN_RE = re.compile(
 )
 # "I'll check back if you want" / "let me know if..." are offers of help, not something taken on.
 _BOT_PROMISE_SOFT_RE = re.compile(
-    r"\b(?:if\s+you(?:['’]d)?\s+(?:want|like|need|prefer)|whenever\s+you|just\s+(?:say|ask|let\s+me\s+know))\b", re.I
+    r"\b(?:if\s+you(?:['’]d)?\s+(?:want|like|need|prefer)|whenever\s+you|every\s+time|each\s+time|"
+    r"just\s+(?:say|ask|let\s+me\s+know)|get\s+shrunk|automatically\s+when)\b", re.I
 )
+# Markdown bullet/feature explanations (e.g. "- **Big tasks get shrunk** ... and I'll check back")
+# describe how the bot works generally rather than a specific one-off commitment.
+_BOT_DOC_BULLET_RE = re.compile(r"^\s*(?:[-•*]|\d+[.)])\s+\*\*[^*]{2,80}\*\*")
+# Generic filler tokens that do not identify a concrete subject in a bot promise.
+_VAGUE_PROMISE_TOKENS = frozenset({
+    "it", "this", "that", "them", "they", "you", "your", "me", "my", "us", "we",
+    "back", "again", "later", "soon", "once", "after", "before", "when", "if",
+    "start", "starts", "started", "finish", "finishes", "finished", "done", "ready",
+    "report", "reports", "reported", "update", "updates", "updated", "happen", "happens",
+    "comes", "come", "in", "on", "up", "out", "here", "there", "thing", "things",
+    "something", "anything", "everything", "nothing", "else", "more", "next", "then",
+})
 
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _IN_DAYS_RE = re.compile(r"\bin\s+(\d{1,2})\s+(day|days|week|weeks|hour|hours)\b", re.I)
@@ -282,6 +295,8 @@ def extract_bot_promises(
     cleaned = _URL_RE.sub(" ", _INLINE_CODE_RE.sub(" ", _CODE_FENCE_RE.sub(" ", text)))
     found: List[ExtractedLoop] = []
     for raw_sentence in _SENTENCE_SPLIT_RE.split(cleaned):
+        if _BOT_DOC_BULLET_RE.match(raw_sentence or ""):
+            continue
         sentence = _clean_sentence(raw_sentence)
         if len(sentence) < 18 or len(sentence) > 280 or sentence.endswith("?"):
             continue
@@ -298,6 +313,9 @@ def extract_bot_promises(
                 continue
             verb, _, body = _clean_sentence(m.group("body")).rstrip(",;:").partition(" ")
         if len(body) < 6:
+            continue
+        concrete = [t for t in policy.significant_tokens(body) if t not in _VAGUE_PROMISE_TOKENS]
+        if len(concrete) < 2:
             continue
         found.append(
             ExtractedLoop(

@@ -189,17 +189,27 @@ def _is_excluded_session(source: str, title: str) -> bool:
 
 
 def _is_relayed_notice(text: str) -> bool:
-    """A job's output or system notice handed to the chat as an inbound turn; nobody typed it."""
+    """A job's output, bot-to-bot message, or system notice handed to the chat; nobody typed it."""
     t = (text or "").lstrip()
-    if not t.startswith("["):
+    if not t:
         return False
     head = t[:400].lower()
+    if head.startswith("message from 🤖") or head.startswith("message from @"):
+        return True
+    if not t.startswith("["):
+        return False
     return (
         "not the user" in head
         or head.startswith("[important: background process ")
         or head.startswith("[important: you are running as a scheduled cron")
         or head.startswith("[cron delivery:")
         or head.startswith("[cronjob ")
+        or head.startswith("[context compaction")
+        or head.startswith("[your active task list")
+        or head.startswith("[system:")
+        or head.startswith("[async delegation")
+        or head.startswith("[still in progress")
+        or head.startswith("[background ")
     )
 
 
@@ -843,5 +853,85 @@ def read_unanswered_reports(
 
             out.sort(key=lambda r: r.timestamp)
             return out[-max(1, int(limit)):]
+    except (sqlite3.Error, OSError):
+        return []
+
+
+def read_recent_assistant_lines(
+    state_db_path: Optional[Path],
+    *,
+    hours: float = 6.0,
+    limit: int = 6,
+    max_chars_each: int = 150,
+    now_utc: Optional[datetime] = None,
+) -> List[str]:
+    """Recent non-silent assistant messages in canonical Bot Chat, for anti-duplication.
+
+    Prevents check-ins, evening lookaheads, and radar runs from repeating alerts or
+    briefings that this bot (or another scheduled job) already posted in Bot Chat recently.
+    Strictly read-only; never mutates bookmarks.
+    """
+    if state_db_path is None:
+        return []
+    path = Path(state_db_path)
+    if not path.is_file():
+        return []
+    now_dt = now_utc or datetime.now(timezone.utc)
+    cutoff_ts = (now_dt - timedelta(hours=max(0.5, float(hours)))).timestamp()
+    try:
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True, timeout=2.0)
+    except (sqlite3.Error, OSError):
+        return []
+    try:
+        with closing(conn):
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 2000")
+            s_cols = _table_columns(conn, "sessions")
+            m_cols = _table_columns(conn, "messages")
+            if not {"id", "source", "started_at"}.issubset(s_cols):
+                return []
+            if not {"session_id", "role", "content", "timestamp"}.issubset(m_cols):
+                return []
+            elig, _ = _eligible_sessions(conn, s_cols, cutoff_ts=cutoff_ts, mode="botchat")
+            if not elig:
+                return []
+            sids = [str(r["id"]) for r in elig[:6]]
+            has_dk = "display_kind" in m_cols
+            dk_sel = "COALESCE(display_kind, '') AS display_kind" if has_dk else "'' AS display_kind"
+            vis = _message_visibility_clauses(m_cols)
+            order_desc = "id DESC" if "id" in m_cols else "timestamp DESC"
+            where = [
+                f"session_id IN ({', '.join('?' for _ in sids)})",
+                "role = 'assistant'",
+                "timestamp >= ?",
+                "content IS NOT NULL",
+                "TRIM(content) <> ''",
+                *vis,
+            ]
+            rows = conn.execute(
+                f"SELECT content, timestamp, {dk_sel} FROM messages "
+                f"WHERE {' AND '.join(where)} ORDER BY {order_desc} LIMIT 40",
+                (*sids, cutoff_ts),
+            ).fetchall()
+            out: List[str] = []
+            seen: set[str] = set()
+            for r in rows:
+                dk = str(r["display_kind"] or "").strip().lower()
+                if dk in SKIP_ASSISTANT_DISPLAY_KINDS:
+                    continue
+                body = _extract_message_text(r["content"]).strip()
+                if not body or body.upper() in ("[SILENT]", "SILENT", "ALERTED") or len(body) < 16:
+                    continue
+                compact = _compact_for_digest(body, max_chars_each)
+                norm = compact.lower()[:80]
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                out.append(compact)
+                if len(out) >= max(1, int(limit)):
+                    break
+            out.reverse()
+            return out
     except (sqlite3.Error, OSError):
         return []
