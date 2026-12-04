@@ -433,8 +433,10 @@ def tool_schema(programs: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         "name": "proactive_cli_read",
         "description": (
             "Run one allowlisted, strictly read-only CLI command during a Proactivity check-in "
-            "(no shell, no writes). Examples: program='spark' args=['events','--today'] or ['events','--tomorrow'] "
-            "or ['events','--start','2026-03-04','--end','2026-03-08'] or ['emails','--limit','15']; "
+            "(no shell, no writes). Examples: program='spark' args=['events','--json','--today'] or "
+            "['events','--json','--tomorrow'] or ['events','--json','--week'] or "
+            "['events','--json','--start','2026-03-04','--end','2026-03-08'] or "
+            "['emails','--json','--filter','is:unreplied newer_than:7d','--limit','20']; "
             "program='gh' args=['pr','list','--limit','10']; "
             "program='gws' args=['calendar','+agenda','--days','2'] or ['calendar','events','list']."
         ),

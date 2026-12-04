@@ -42,8 +42,9 @@ _LOOP_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "waiting_on",
         "external",
         re.compile(
-            r"\b(?:(?:i['’]?m\s+|we['’]?re\s+|still\s+)?(?:waiting\s+on|waiting\s+for|blocked\s+on|pending\s+from)|"
-            r"(?:haven['’]?t|have\s+not)\s+heard\s+back\s+from)\s+"
+            r"\b(?:(?:i['’]?m\s+|we['’]?re\s+|still\s+)?(?:waiting\s+on|waiting\s+for|waiting\s+to\s+hear\s+(?:back\s+)?from|"
+            r"blocked\s+on|pending\s+from)|(?:haven['’]?t|have\s+not)\s+heard\s+back\s+from|"
+            r"still\s+hasn['’]?t\s+(?:replied|sent|confirmed|paid))\s+"
             r"(?P<body>[^.!?\n]{8,140})",
             re.I,
         ),
@@ -54,7 +55,7 @@ _LOOP_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:need\s+to|should|gotta|have\s+to|remind\s+me\s+to|don['’]?t\s+(?:let\s+me\s+)?forget\s+to|"
             r"i['’]?ll|we\s+should|let['’]?s)\s+(?:follow\s+up\s+(?:with|on)|get\s+back\s+to|"
-            r"check\s+(?:back\s+)?(?:in\s+)?(?:with|on)|circle\s+back\s+(?:with|on)|ping|revisit)\s+"
+            r"reply\s+to|respond\s+to|check\s+(?:back\s+)?(?:in\s+)?(?:with|on)|circle\s+back\s+(?:with|on)|ping|revisit)\s+"
             r"(?P<body>[^.!?\n]{6,140})",
             re.I,
         ),
@@ -64,7 +65,8 @@ _LOOP_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "user",
         re.compile(
             r"\b(?:before|ahead\s+of|prep\s+for|prepare\s+for)\s+(?:my|our|the)\s+"
-            r"(?P<body>(?:meeting|call|demo|review|presentation|interview|trip|flight|launch|release|deadline)[^.!?\n]{0,110})",
+            r"(?P<body>(?:meeting|call|demo|review|presentation|interview|trip|flight|launch|release|deadline|"
+            r"appointment|dentist|doctor|tour|conference|dinner|event|travel)[^.!?\n]{0,110})",
             re.I,
         ),
     ),
@@ -72,8 +74,10 @@ _LOOP_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "commitment",
         "user",
         re.compile(
-            r"\b(?:i['’]?ll|i\s+will|i\s+need\s+to|remind\s+me\s+to|don['’]?t\s+forget\s+to|let['’]?s\s+make\s+sure\s+to)\s+"
-            r"(?P<body>(?:send|review|finish|ship|submit|draft|update|renew|cancel|schedule|compare|verify|audit)\s+[^.!?\n]{6,130})",
+            r"\b(?:i['’]?ll|i\s+will|i\s+need\s+to|need\s+to|gotta|have\s+to|remind\s+me\s+to|"
+            r"don['’]?t\s+forget\s+to|let['’]?s\s+make\s+sure\s+to)\s+"
+            r"(?P<body>(?:send|review|finish|ship|submit|draft|update|renew|cancel|schedule|compare|verify|audit|"
+            r"pay|email|call|text|book|sign|approve|confirm|order|file|register|rsvp)\s+[^.!?\n]{6,130})",
             re.I,
         ),
     ),

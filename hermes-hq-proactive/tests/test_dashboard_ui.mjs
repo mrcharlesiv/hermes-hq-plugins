@@ -1721,7 +1721,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.7.0-beta.1");
+  assert.equal(version, "0.7.0-beta.2");
 });
 
 test("Settings & Watches 0.7.0: night-before look, auto horizon watches, and budget activity in plain words", async () => {

@@ -128,6 +128,12 @@ Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
 
 Upgraded Proactivity from a reactive reminder loop into a horizon-aware, world-enriching Chief-of-Staff engine and fixed six reliability issues uncovered in live logs:
 
+### 0.7.0-beta.2 — Full-coverage Open Items & structured Spark JSON
+- **Per-message Bot Chat settling (`session_scan.py`):** A fresh message in an active long-running Bot Chat no longer blocks older settled turns in the same session from being scanned. Raised default digest/turn budgets and scan passes so chat backlogs clear cleanly.
+- **Teammate bot Open Items scanning (`sweep.py`):** Watched teammate bots now have both their 1:1 chats (via namespaced scan marks) and unacknowledged scheduled job reports scanned into Open Items.
+- **Content-hash-gated mail & calendar Open Items scanning (`prefetch.py`, `sweep.py`):** Uses `spark --json` (with UTC→local conversion, `all_day` handling, structured `from` lists, and `is:unreplied newer_than:7d`) and `gws` to extract replies owed, invoices/renewals, deadlines, pre-event prep, and clean horizon watches at zero extra LLM cost when unchanged.
+- **Higher extraction ceilings & broader in-turn capture (`sweep.py`, `radar.py`):** Raised per-pass extraction caps (15 open items, 8 watches, 1600 max tokens), documented `watches` in the scan prompt, and broadened deterministic in-turn commitment/waiting-on patterns.
+
 ### Reliability fixes
 - **Never trips Hermes's 10,000-char `pre_llm_call` spill limit:** `render_checkin_context`, `render_radar_context`, and `render_evening_context` now budget instructions + packet together strictly under `8,800` chars (leaving headroom for other `pre_llm_call` plugins), so check-in context is never spilled to disk and replaced with a stub.
 - **Strict JSON schemas & fallback for hourly chat scan:** Every object schema in `sweep.py` now explicitly sets `additionalProperties: false` (required by Anthropic native structured outputs and strict OpenAI schemas), logs scan failures at `WARNING` with a sanitized error in details, and falls back once to `json_mode` if a provider rejects a schema.

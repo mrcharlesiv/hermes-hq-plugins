@@ -23,7 +23,20 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 try:
-    from . import chat as chat_mod, clock, inbox as inbox_mod, policy, radar, session_scan, tasks_link, taste, turns, watches as watches_mod
+    from . import (
+        chat as chat_mod,
+        clock,
+        inbox as inbox_mod,
+        packet as packet_mod,
+        policy,
+        prefetch as prefetch_mod,
+        radar,
+        session_scan,
+        tasks_link,
+        taste,
+        turns,
+        watches as watches_mod,
+    )
     from .store import ProactiveStore
 except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     import importlib.util
@@ -50,6 +63,8 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     taste = _load("hermes_hq_proactive_taste", "taste.py")
     turns = _load("hermes_hq_proactive_turns", "turns.py")
     watches_mod = _load("hermes_hq_proactive_watches", "watches.py")
+    prefetch_mod = _load("hermes_hq_proactive_prefetch", "prefetch.py")
+    packet_mod = _load("hermes_hq_proactive_packet", "packet.py")
 
 logger = logging.getLogger("hermes-hq-proactive")
 
@@ -57,10 +72,12 @@ _SWEEP_LOCKS: Dict[str, threading.Lock] = {}
 _SWEEP_LOCKS_GUARD = threading.Lock()
 
 SETTLE_MINUTES = 20.0
-SCAN_PASSES_IDLE = 2
-SCAN_PASSES_MANUAL = 4
+SCAN_PASSES_IDLE = 4
+SCAN_PASSES_MANUAL = 6
 MAX_SIGNALS_PER_CHECK = 4
-MAX_CLOSED_PER_PASS = 5
+MAX_CLOSED_PER_PASS = 10
+MAX_LOOPS_PER_LLM_PASS = 15
+MAX_WATCHES_PER_LLM_PASS = 8
 URGENT_DUE_HOURS = 3.0
 PRE_EVENT_ELAPSED_HOURS = 4.0
 MORNING_RETRY_WINDOW_HOURS = 3.0
@@ -626,30 +643,61 @@ def _extract_from_chats_with_llm(
     skip_note: str = "",
     hidden_topics: Sequence[str] = (),
     redact_fn: Optional[Callable[[str], str]] = None,
+    source_kind: str = "chats",
 ) -> tuple[Dict[str, Any], int, Optional[float]]:
-    listed = "\n".join(f"- {lp['id']}: ({lp['kind']}) {lp['title']}" for lp in open_loops[:40]) or "(none)"
-    payload = f"ALREADY OPEN:\n{listed}\n\nNEW CHAT TEXT:\n{digest_text}"
+    listed = "\n".join(f"- {lp['id']}: ({lp['kind']}) {lp['title']}" for lp in open_loops[:60]) or "(none)"
+    section_hdr = {
+        "inbox_and_calendar": "INBOX & CALENDAR SNAPSHOT",
+        "teammate_bots": "NEW TEAMMATE BOT CHATS & REPORTS",
+    }.get(source_kind, "NEW CHAT TEXT")
+    payload = f"ALREADY OPEN:\n{listed}\n\n{section_hdr}:\n{digest_text}"
     if redact_fn is not None:
         payload = redact_fn(payload)
 
+    source_intro = {
+        "inbox_and_calendar": (
+            "You review upcoming calendar events plus unreplied and recent inbox email headers, alongside the list "
+            "of items already tracked as open. Extract ALL real actionable open items — especially: "
+            "(1) replies or decisions the user owes someone (`follow_up` or `commitment`, set `counterparty`), "
+            "(2) invoices, bills, renewals, forms, approvals, or deadlines (`commitment`, set ISO `due_at` if dated), "
+            "(3) things the user is waiting on from someone else (`waiting_on`, set `counterparty`), "
+            "(4) upcoming flights, appointments, meetings, or travel needing prep (`pre_event`, set ISO `due_at`). "
+            "Ignore newsletters, marketing promos, bulk notifications, and routine automated receipts with no action required. "
+        ),
+        "teammate_bots": (
+            "You review new chats and unacknowledged scheduled reports from the user's teammate bots (such as inbox, "
+            "finance, home, or project bots), alongside the list of items already tracked as open. Extract ALL genuine "
+            "unresolved open items surfaced by those chats or reports — replies owed, invoices/renewals, waiting-on "
+            "threads, decisions, pre-event prep, and unfinished promises (include the @bot name in `detail`). "
+        ),
+    }.get(
+        source_kind,
+        (
+            "You review new 1:1 chat text between a user and their assistant, plus the list of things already tracked "
+            "as open. Extract ALL genuine unresolved items — don't be overly timid: capture replies/decisions the user "
+            "owes someone, things the user is waiting on (`waiting_on`, set `counterparty`), bills/invoices/renewals/"
+            "approvals/deadlines (`commitment`, set ISO `due_at` if dated), upcoming meetings/travel/appointments "
+            "needing prep (`pre_event`), and promises the assistant made (`owner: 'bot'`). "
+        ),
+    )
+
     instructions = (
-        "You review new 1:1 chat text between a user and their assistant, plus the list of things already tracked "
-        "as open. Return three lists. "
-        "`open_loops`: genuine unresolved commitments, waiting-on items, pre-event prep, or promises the assistant "
-        "made (owner `bot`) NOT on the list already. Leave out anything finished or already answered. "
-        "`resolved_loop_ids`: ids from the list that this chat text clearly shows are done or no longer wanted. "
-        "`offers`: normally EMPTY. The user just had this conversation, so a next step from it is not news to them; "
-        "open items go in `open_loops` and the scheduled check-in picks them up when their date is near or they go "
-        "quiet. Add an offer (at most 2, with `urgent: true`) ONLY for something that cannot wait for the next "
-        "check-in because it matters within a few hours today. "
-        "Set `about_loop` to the id from the list or exact title of one of your `open_loops`. "
-        "Return empty lists for casual chat or settled work. Never propose sending, paying, booking, posting or "
-        "deleting without the user's OK."
+        f"{source_intro}"
+        "Return four lists: `open_loops`, `resolved_loop_ids`, `offers`, and `watches`. "
+        "`open_loops`: every genuine unresolved item NOT on ALREADY OPEN (leave out completed work or casual chat). "
+        "`resolved_loop_ids`: ids from ALREADY OPEN that this text clearly shows are done or no longer wanted. "
+        "`watches`: upcoming flights (`flight`), early/offsite/weather-sensitive events (`event_logistics`), "
+        "expected package deliveries (`shipment`), or time-bounded replies (`reply_watch`) with ISO `event_at`. "
+        "`offers`: normally EMPTY; open items go in `open_loops` and scheduled check-ins surface them. "
+        "Add an offer (at most 2, with `urgent: true`) ONLY for something that cannot wait for the next check-in "
+        "because it matters within a few hours today. "
+        "Set `about_loop` to the id from ALREADY OPEN or exact title of one of your `open_loops`. "
+        "Never propose sending, paying, booking, posting or deleting without the user's OK."
     )
     if hidden_topics:
         instructions += " Skip topics the user recently hid: " + "; ".join(hidden_topics[:6]) + "."
     if focus_note:
-        instructions += f" The user wants a heads-up about: {focus_note[:200]}"
+        instructions += f" HIGH PRIORITY — the user specifically wants to catch: {focus_note[:240]}"
     if skip_note:
         instructions += f" The user does NOT want anything about: {skip_note[:200]}"
 
@@ -658,9 +706,9 @@ def _extract_from_chats_with_llm(
         instructions=instructions,
         input_blocks=[{"type": "text", "text": payload}],
         json_schema=_SCAN_SCHEMA,
-        max_tokens=650,
-        timeout=30.0,
-        purpose="proactive_chat_scan",
+        max_tokens=1600,
+        timeout=35.0,
+        purpose="proactive_chat_scan" if source_kind == "chats" else f"proactive_{source_kind}_scan",
         task="proactive_sweep",
     )
     tokens, cost = _usage(res)
@@ -682,10 +730,10 @@ def _extract_from_chats_with_llm(
         return value[:cap] if isinstance(value, list) else []
 
     return {
-        "open_loops": rows("open_loops", 5),
+        "open_loops": rows("open_loops", MAX_LOOPS_PER_LLM_PASS),
         "resolved_loop_ids": rows("resolved_loop_ids", MAX_CLOSED_PER_PASS),
         "offers": rows("offers", 2),
-        "watches": rows("watches", 4),
+        "watches": rows("watches", MAX_WATCHES_PER_LLM_PASS),
     }, tokens, cost
 
 
@@ -693,6 +741,8 @@ def _new_scan_result() -> Dict[str, Any]:
     return {
         "sessions_scanned": 0,
         "messages_scanned": 0,
+        "bots_scanned": 0,
+        "inbox_calendar_scanned": False,
         "loops_captured": 0,
         "loops_closed": 0,
         "offers_created": [],
@@ -769,7 +819,7 @@ def _scan_recent_chats(
         out["messages_scanned"] += bundle.messages_scanned
 
         if use_llm and bundle.digest_text:
-            open_loops = store.list_loops(status="open", limit=40)
+            open_loops = store.list_loops(status="open", limit=60)
             try:
                 extracted, tok, cost = _extract_from_chats_with_llm(
                     llm,
@@ -779,6 +829,7 @@ def _scan_recent_chats(
                     skip_note=str(settings.get("skip_note") or ""),
                     hidden_topics=hidden_topics,
                     redact_fn=redact_fn,
+                    source_kind="chats",
                 )
             except Exception as exc:
                 err_msg = policy.mask_secrets(f"{type(exc).__name__}: {exc}")[:240]
@@ -793,6 +844,7 @@ def _scan_recent_chats(
             _apply_scan_answer(
                 store, extracted, open_loops, out, radar_on=radar_on, trigger=trigger,
                 now_utc=now_utc, now_local=now_local, inbox=inbox, door=door,
+                source_session="chat_scan",
             )
         elif radar_on and not use_llm:
             # Zero-cost deterministic fallback only when model scanning is turned off.
@@ -826,6 +878,307 @@ def _scan_recent_chats(
     return out
 
 
+def _scan_teammate_bots(
+    store: ProactiveStore,
+    out: Dict[str, Any],
+    *,
+    settings: Mapping[str, Any],
+    home: Optional[Path],
+    profile: str,
+    llm_wanted: bool,
+    use_llm: bool,
+    llm: Any,
+    redact_fn: Optional[Callable[[str], str]],
+    trigger: str,
+    now_utc: datetime,
+    now_local: datetime,
+    inbox: Any,
+    door: Any = None,
+) -> None:
+    """Scan watched teammate bots' 1:1 chats and unacknowledged scheduled reports for Open Items."""
+    if home is None or not settings.get("scan_recent_chats", True):
+        return
+    if llm_wanted and not use_llm:
+        return
+    bots = packet_mod.watched_bots(settings, profile, home)
+    if not bots:
+        return
+
+    manual = trigger == "manual"
+    radar_on = bool(settings.get("loop_radar_enabled", True))
+    lookback_h = int(settings.get("scan_lookback_hours", 72))
+    hidden_topics = taste.digest(store, now=now_utc).hidden
+    all_ts_marks = store.get_scan_marks()
+    all_id_marks = store.get_scan_id_marks()
+
+    # Collect unread chat digests + unacknowledged scheduled reports across watched teammate bots,
+    # batching them into bounded chunks (<= 13,000 chars) so scanning 6 bots costs 1-2 LLM calls total.
+    chunks: List[Dict[str, Any]] = []
+    cur_sections: List[str] = []
+    cur_len = 0
+    cur_ts_marks: Dict[str, float] = {}
+    cur_id_marks: Dict[str, int] = {}
+    cur_report_marks: Dict[str, float] = {}
+    cur_turns: List[Any] = []
+    cur_bots: set[str] = set()
+    cur_sessions = 0
+    cur_messages = 0
+
+    def _flush_chunk() -> None:
+        nonlocal cur_sections, cur_len, cur_ts_marks, cur_id_marks, cur_report_marks, cur_turns, cur_bots, cur_sessions, cur_messages
+        if not (cur_sections or cur_ts_marks or cur_id_marks or cur_report_marks):
+            return
+        chunks.append({
+            "digest": "\n\n".join(cur_sections),
+            "ts_marks": dict(cur_ts_marks),
+            "id_marks": dict(cur_id_marks),
+            "report_marks": dict(cur_report_marks),
+            "turns": list(cur_turns),
+            "bots": set(cur_bots),
+            "sessions": cur_sessions,
+            "messages": cur_messages,
+        })
+        cur_sections = []
+        cur_len = 0
+        cur_ts_marks = {}
+        cur_id_marks = {}
+        cur_report_marks = {}
+        cur_turns = []
+        cur_bots = set()
+        cur_sessions = 0
+        cur_messages = 0
+
+    for bot in bots[:6]:
+        bot_db = Path(home) / "profiles" / bot / "state.db"
+        if not bot_db.is_file():
+            continue
+        prefix = f"bot:{bot}:"
+        bot_ts = {k[len(prefix):]: v for k, v in all_ts_marks.items() if k.startswith(prefix)}
+        bot_id = {k[len(prefix):]: v for k, v in all_id_marks.items() if k.startswith(prefix)}
+        bundle = session_scan.read_recent_chats(
+            bot_db,
+            lookback_hours=lookback_h,
+            marks=bot_ts,
+            id_marks=bot_id,
+            now_utc=now_utc,
+            settle_minutes=0.0 if manual else SETTLE_MINUTES,
+            max_sessions=6,
+            max_turns_per_session=40,
+            max_total_messages=80,
+            max_digest_chars=5500,
+            bot_label=bot,
+        )
+        out["waiting"] += bundle.waiting
+        if bundle.more:
+            out["more"] = True
+
+        # Also read unacknowledged scheduled job reports from this teammate bot (e.g. @inbox, @finance, @home).
+        rep_key = f"bot_report_ts:{bot}"
+        try:
+            last_rep_ts = float(store.get_meta(rep_key) or 0.0)
+        except ValueError:
+            last_rep_ts = 0.0
+        min_rep_ts = max(last_rep_ts, (now_utc - timedelta(hours=min(lookback_h, 72))).timestamp())
+        reports = [
+            r for r in session_scan.read_unanswered_reports(
+                bot_db, since_ts=min_rep_ts, limit=4, max_chars=360
+            )
+            if r.timestamp > last_rep_ts
+        ]
+
+        bot_parts: List[str] = []
+        if bundle.digest_text:
+            bot_parts.append(bundle.digest_text)
+        if reports:
+            rep_lines = [f"--- Teammate @{bot} scheduled job reports (unacknowledged) ---"]
+            for rep in reports:
+                job_lbl = f"[{rep.job}] " if rep.job else ""
+                rep_lines.append(f"- {job_lbl}{rep.text}")
+            bot_parts.append("\n".join(rep_lines))
+
+        block = "\n\n".join(bot_parts)
+        if block and cur_sections and (cur_len + len(block) > 13_000):
+            _flush_chunk()
+        if block:
+            cur_sections.append(block)
+            cur_len += len(block) + 2
+            cur_bots.add(bot)
+        for sid, ts_val in bundle.marks.items():
+            cur_ts_marks[f"{prefix}{sid}"] = ts_val
+        for sid, id_val in bundle.id_marks.items():
+            cur_id_marks[f"{prefix}{sid}"] = id_val
+        if reports:
+            cur_report_marks[rep_key] = max(r.timestamp for r in reports)
+        cur_turns.extend(bundle.turns)
+        cur_sessions += bundle.sessions_scanned
+        cur_messages += bundle.messages_scanned
+
+    _flush_chunk()
+
+    bots_seen: set[str] = set()
+    for chunk in chunks[:2]:
+        if use_llm and chunk["digest"]:
+            open_loops = store.list_loops(status="open", limit=60)
+            try:
+                extracted, tok, cost = _extract_from_chats_with_llm(
+                    llm,
+                    chunk["digest"],
+                    open_loops=open_loops,
+                    focus_note=str(settings.get("focus_note") or ""),
+                    skip_note=str(settings.get("skip_note") or ""),
+                    hidden_topics=hidden_topics,
+                    redact_fn=redact_fn,
+                    source_kind="teammate_bots",
+                )
+            except Exception as exc:
+                err_msg = policy.mask_secrets(f"{type(exc).__name__}: {exc}")[:240]
+                logger.warning("proactive teammate scan: model call failed, will retry: %s", err_msg)
+                out["more"] = True
+                if not out["error"]:
+                    out["error"] = err_msg
+                break
+            out["tokens_used"] += tok
+            if cost is not None:
+                out["cost_usd"] = float(out["cost_usd"] or 0.0) + float(cost)
+            _apply_scan_answer(
+                store, extracted, open_loops, out, radar_on=radar_on, trigger=trigger,
+                now_utc=now_utc, now_local=now_local, inbox=inbox, door=door,
+                source_session="teammate_scan",
+            )
+        elif radar_on and not use_llm:
+            det_watches = []
+            for turn in chunk["turns"]:
+                turn_dt = datetime.fromtimestamp(turn.timestamp, tz=timezone.utc) if turn.timestamp > 0 else now_utc
+                found = (
+                    radar.extract_loops_from_text(turn.content, now=turn_dt, max_items=2)
+                    if turn.role == "user"
+                    else radar.extract_bot_promises(turn.content, now=turn_dt, max_items=1)
+                )
+                for item in found:
+                    if _capture(store, item, turn):
+                        out["loops_captured"] += 1
+                if turn.role == "user":
+                    det_watches.extend(
+                        watches_mod.extract_from_text(
+                            turn.content,
+                            now_utc=turn_dt,
+                            source="teammate_scan",
+                            checkin_time=str(settings.get("checkin_time") or "08:00"),
+                        )
+                    )
+            if det_watches:
+                watches_mod.sync_auto_watches(store, det_watches, now_utc=now_utc)
+
+        if chunk["ts_marks"] or chunk["id_marks"]:
+            store.save_scan_marks(chunk["ts_marks"], id_marks=chunk["id_marks"], now=now_utc)
+        for rep_k, rep_ts in chunk["report_marks"].items():
+            store.set_meta(rep_k, str(rep_ts))
+        out["sessions_scanned"] += chunk["sessions"]
+        out["messages_scanned"] += chunk["messages"]
+        bots_seen.update(chunk["bots"])
+
+    out["bots_scanned"] = len(bots_seen)
+
+
+def _scan_inbox_and_calendar(
+    store: ProactiveStore,
+    out: Dict[str, Any],
+    *,
+    settings: Mapping[str, Any],
+    use_llm: bool,
+    llm: Any,
+    redact_fn: Optional[Callable[[str], str]],
+    trigger: str,
+    now_utc: datetime,
+    now_local: datetime,
+    quiet: bool,
+    manual: bool,
+    inbox: Any,
+    door: Any = None,
+) -> None:
+    """Scan unreplied/recent emails and this week's calendar for Open Items & horizon watches.
+
+    Content-hash gated via `prefetch.is_unchanged(..., scope='sweep_open_items')` so unchanged
+    inbox/calendar snapshots cost 0 LLM calls.
+    """
+    if not settings.get("cli_read_enabled", False):
+        return
+    if quiet and not manual:
+        return
+    radar_on = bool(settings.get("loop_radar_enabled", True))
+    if not radar_on:
+        return
+
+    try:
+        pf = prefetch_mod.collect(
+            settings,
+            now_utc=now_utc,
+            now_local=now_local,
+            include_tomorrow=True,
+            include_week=True,
+            include_unreplied=True,
+        )
+    except Exception as exc:
+        logger.debug("proactive inbox/calendar sweep prefetch skipped: %s", exc)
+        return
+    if not pf.available:
+        return
+
+    # Deterministic horizon watches (flights, early/offsite events, deliveries) always sync at 0 tokens.
+    try:
+        cands = watches_mod.extract_from_prefetch(
+            pf,
+            now_utc=now_utc,
+            tz=now_local.tzinfo,
+            checkin_time=str(settings.get("checkin_time") or "08:00"),
+        )
+        if cands:
+            watches_mod.sync_auto_watches(store, cands, now_utc=now_utc)
+    except Exception as exc:
+        logger.debug("proactive inbox/calendar watch sync skipped: %s", exc)
+
+    if not use_llm:
+        return
+    if not manual and prefetch_mod.is_unchanged(store, pf, scope="sweep_open_items"):
+        return
+
+    digest = prefetch_mod.render_for_sweep(pf, max_chars=5500)
+    if not digest:
+        prefetch_mod.save_fingerprint(store, pf, scope="sweep_open_items")
+        return
+
+    open_loops = store.list_loops(status="open", limit=60)
+    hidden_topics = taste.digest(store, now=now_utc).hidden
+    try:
+        extracted, tok, cost = _extract_from_chats_with_llm(
+            llm,
+            digest,
+            open_loops=open_loops,
+            focus_note=str(settings.get("focus_note") or ""),
+            skip_note=str(settings.get("skip_note") or ""),
+            hidden_topics=hidden_topics,
+            redact_fn=redact_fn,
+            source_kind="inbox_and_calendar",
+        )
+    except Exception as exc:
+        err_msg = policy.mask_secrets(f"{type(exc).__name__}: {exc}")[:240]
+        logger.warning("proactive inbox/calendar scan: model call failed, will retry: %s", err_msg)
+        if not out["error"]:
+            out["error"] = err_msg
+        return
+
+    out["tokens_used"] += tok
+    if cost is not None:
+        out["cost_usd"] = float(out["cost_usd"] or 0.0) + float(cost)
+    _apply_scan_answer(
+        store, extracted, open_loops, out, radar_on=radar_on, trigger=trigger,
+        now_utc=now_utc, now_local=now_local, inbox=inbox, door=door,
+        source_session="inbox_calendar_scan",
+    )
+    prefetch_mod.save_fingerprint(store, pf, scope="sweep_open_items")
+    out["inbox_calendar_scanned"] = True
+
+
 def _apply_scan_answer(
     store: ProactiveStore,
     extracted: Mapping[str, Any],
@@ -838,6 +1191,7 @@ def _apply_scan_answer(
     now_local: datetime,
     inbox: Any,
     door: Any = None,
+    source_session: str = "chat_scan",
 ) -> None:
     by_title: Dict[str, str] = {}
     shown_ids = {str(lp["id"]) for lp in shown_loops}
@@ -868,7 +1222,7 @@ def _apply_scan_answer(
                 counterparty=str(raw_lp.get("counterparty") or "").strip(),
                 priority=1 if kind == "pre_event" else 2,
                 due_at=due_iso,
-                source_session="chat_scan",
+                source_session=source_session,
             )
             by_title[title.lower()] = str(loop["id"])
             if created:
@@ -1018,6 +1372,7 @@ def run_signal_sweep(
     now_local: Optional[datetime] = None,
     state_db_path: Optional[Path] = None,
     tasks_db_path: Optional[Path] = None,
+    home: Optional[Path] = None,
     profile: str = "default",
     inbox: Any = None,
     door: Any = None,
@@ -1059,7 +1414,8 @@ def run_signal_sweep(
         expired_maint = taste.expire_unanswered(store, now=now_utc)
         watches_mod.expire_elapsed(store, now_utc=now_utc)
 
-        # 2. Scan new human messages in private chats (including canonical Bot Chat).
+        # 2. Scan new human messages in private chats (including canonical Bot Chat),
+        #    watched teammate bots (chats + unacknowledged scheduled reports), and inbox/calendar.
         scan_res = _scan_recent_chats(
             store,
             settings=settings,
@@ -1071,6 +1427,37 @@ def run_signal_sweep(
             trigger=trigger,
             now_utc=now_utc,
             now_local=now_local,
+            inbox=inbox,
+            door=door,
+        )
+        _scan_teammate_bots(
+            store,
+            scan_res,
+            settings=settings,
+            home=home,
+            profile=profile,
+            llm_wanted=llm_wanted,
+            use_llm=use_llm,
+            llm=llm,
+            redact_fn=redact_fn,
+            trigger=trigger,
+            now_utc=now_utc,
+            now_local=now_local,
+            inbox=inbox,
+            door=door,
+        )
+        _scan_inbox_and_calendar(
+            store,
+            scan_res,
+            settings=settings,
+            use_llm=use_llm,
+            llm=llm,
+            redact_fn=redact_fn,
+            trigger=trigger,
+            now_utc=now_utc,
+            now_local=now_local,
+            quiet=quiet,
+            manual=manual,
             inbox=inbox,
             door=door,
         )
@@ -1212,6 +1599,11 @@ def run_signal_sweep(
         parts = []
         if chats_scanned:
             parts.append(f"read {messages_scanned} new message{'s' if messages_scanned != 1 else ''} in {chats_scanned} chat{'s' if chats_scanned != 1 else ''}")
+        bots_scanned = int(scan_res.get("bots_scanned") or 0)
+        if bots_scanned:
+            parts.append(f"checked {bots_scanned} teammate bot{'s' if bots_scanned != 1 else ''}")
+        if scan_res.get("inbox_calendar_scanned"):
+            parts.append("checked mail and calendar")
         if scan_res["held"] == "quiet_hours":
             parts.append("left new chat messages for after quiet hours")
         elif scan_res["held"] == "model_failed":
@@ -1240,6 +1632,8 @@ def run_signal_sweep(
         details = {
             "chats_scanned": chats_scanned,
             "messages_scanned": messages_scanned,
+            "bots_scanned": bots_scanned,
+            "inbox_calendar_scanned": bool(scan_res.get("inbox_calendar_scanned")),
             "loops_captured": loops_captured,
             "loops_closed": loops_closed,
             "tasks_reconciled": reconciled,

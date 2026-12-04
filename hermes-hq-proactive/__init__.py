@@ -1468,6 +1468,7 @@ def register(ctx) -> None:
             emit_fn=ctx.emit,
             force_brief=force_brief,
             trigger=trigger,
+            home=home,
             profile=profile,
             inbox=ideas_inbox,
             door=chat_door,

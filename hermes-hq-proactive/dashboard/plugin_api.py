@@ -484,6 +484,7 @@ def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
             redact_fn=_optional_redact,
             force_brief=force_brief,
             trigger="manual",
+            home=_checkin().bot_home(),
             profile=profile,
             inbox=_inbox(),
             door=_door(),

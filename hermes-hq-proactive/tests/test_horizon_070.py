@@ -1028,3 +1028,288 @@ def test_gws_prefetch_dashboard_evening_preview_and_anthropic_schema_subset(tmp_
 
     _check_anthropic_strict(sweep._SCAN_SCHEMA, "SCAN_SCHEMA")
     _check_anthropic_strict(sweep._DRAFT_SCHEMA, "DRAFT_SCHEMA")
+
+
+# ── 13. Spark --json UTC->local parsing, all_day, from-lists & metadata guard ──
+
+def test_spark_json_prefetch_utc_conversion_and_text_metadata_guard(tmp_path: Path):
+    # Spark --json returns UTC ISO start timestamps, all_day flag, and from=[{name, email}]!
+    spark_week = json.dumps({
+        "start": "2026-06-10T00:00:00Z",
+        "end": "2026-06-17T00:00:00Z",
+        "events": [
+            {
+                "title": "Flight UA 900 ORD to BOS",
+                "start": "2026-06-11T12:15:00Z",  # 07:15 AM America/Chicago (CDT = UTC-5)
+                "end": "2026-06-11T15:30:00Z",
+                "all_day": False,
+                "location": "ORD Terminal 1",
+            },
+            {
+                "title": "Quarterly planning dinner",
+                "start": "2026-06-11T00:30:00Z",  # 19:30 PM on 2026-06-10 America/Chicago!
+                "end": "2026-06-11T02:00:00Z",
+                "all_day": False,
+                "location": "Harbor Bistro",
+            },
+            {
+                "title": "Company holiday",
+                "start": "2026-06-12T00:00:00Z",
+                "end": "2026-06-13T00:00:00Z",
+                "all_day": True,
+                "location": "",
+            },
+        ],
+    })
+    spark_unreplied = json.dumps({
+        "emails": [
+            {
+                "id": 101,
+                "from": [{"name": "Jordan Lee", "email": "jordan@example.com"}],
+                "subject": "Invoice #4821 due Friday — please confirm",
+                "date": "2026-06-10T14:00:00Z",
+                "flags": ["unread"],
+            }
+        ]
+    })
+    spark_recent = json.dumps({
+        "emails": [
+            {
+                "id": 101,
+                "from": [{"name": "Jordan Lee", "email": "jordan@example.com"}],
+                "subject": "Invoice #4821 due Friday — please confirm",
+                "date": "2026-06-10T14:00:00Z",
+                "flags": ["unread"],
+            },
+            {
+                "id": 102,
+                "from": [{"name": "UPS", "email": "notify@example.com"}],
+                "subject": "UPS package arriving tomorrow 2026-06-11",
+                "date": "2026-06-10T14:30:00Z",
+                "flags": [],
+            },
+        ]
+    })
+
+    def _fake_spark(prog, args, **kw):
+        assert prog == "spark" and "--json" in args
+        if args[0] == "events" and "--week" in args:
+            return {"ok": True, "output": spark_week}
+        if args[0] == "emails" and "--filter" in args:
+            return {"ok": True, "output": spark_unreplied}
+        if args[0] == "emails":
+            return {"ok": True, "output": spark_recent}
+        return {"ok": False, "error": f"unexpected {args}"}
+
+    st = ProactiveStore(data_dir=tmp_path / "sp_json", sync_hermes_config=False)
+    st.update_settings({"enabled": True, "cli_read_enabled": True, "cli_read_programs": ["spark"]})
+    snap = prefetch.collect(
+        st.get_settings(),
+        now_utc=NOW_UTC,
+        now_local=NOW_UTC.astimezone(CHICAGO),
+        include_tomorrow=True,
+        include_week=True,
+        include_unreplied=True,
+        cli_runner=_fake_spark,
+        which_fn=lambda p: "/usr/local/bin/spark" if p == "spark" else None,
+    )
+    assert snap.available is True
+    assert len(snap.week_events) == 3
+    # 2026-06-11T00:30:00Z converted to America/Chicago (CDT -5h) is 2026-06-10 19:30 -> TODAY, NOT tomorrow!
+    assert len(snap.today_events) == 1 and snap.today_events[0].start_text == "19:30"
+    # 2026-06-11T12:15:00Z converted to America/Chicago is 2026-06-11 07:15 -> TOMORROW!
+    assert len(snap.tomorrow_events) == 1 and snap.tomorrow_events[0].start_text == "07:15"
+    # All-day event parsed cleanly.
+    all_day_ev = next(e for e in snap.week_events if "holiday" in e.title.lower())
+    assert all_day_ev.start_text == "all-day" and all_day_ev.hour is None
+    # Deduplicated emails preserve sender name + email and unreplied tag!
+    assert len(snap.emails) == 2
+    inv = next(e for e in snap.emails if "Invoice" in e.subject)
+    assert inv.unreplied is True and "Jordan Lee <jordan@example.com>" == inv.sender
+    sweep_digest = prefetch.render_for_sweep(snap)
+    assert "[unreplied]" in sweep_digest and "Flight UA 900" in sweep_digest
+
+    # Plain-text fallback strictly ignores Spark multi-line metadata lines (zero garbage watches!).
+    spark_plain = (
+        "Calendar Events (2026-06-11 00:00 - 2026-06-12 00:00)\n"
+        "  Calendar: person@example.com\n"
+        "  Location: Harbor Hotel, 200 Main St\n"
+        "  Organizer: alex@example.com\n"
+        "  Notes: Bring badge\n"
+        "07:15 Flight UA 900 ORD to BOS\n"
+    )
+    parsed_plain = prefetch.parse_events_output(spark_plain, default_date="2026-06-11", tz=CHICAGO)
+    assert len(parsed_plain) == 1 and "Flight UA 900" in parsed_plain[0].title
+
+
+# ── 14. Active Bot Chat Settle-Slicing (Never Starves Older History) ───────────
+
+def test_active_bot_chat_scans_older_settled_turns_while_leaving_fresh_tail(tmp_path: Path):
+    db = tmp_path / "state.db"
+    conn = base._make_state_db(db)
+    t_old = (NOW_UTC - timedelta(hours=3)).timestamp()
+    t_fresh = (NOW_UTC - timedelta(minutes=3)).timestamp()
+    conn.execute("INSERT INTO sessions(id, source, title, hidden, archived, started_at) VALUES ('bc_live', 'tui', 'Bot Chat', 1, 0, ?)", (t_old,))
+    conn.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('bc_live', 'user', ?, ?, '', 1)",
+                 ("I need to pay the studio insurance invoice by Friday.", t_old))
+    conn.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('bc_live', 'assistant', ?, ?, '', 1)",
+                 ("Got it, noted for Friday.", t_old + 5))
+    conn.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('bc_live', 'user', ?, ?, '', 1)",
+                 ("Hey quick question right now.", t_fresh))
+    conn.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('bc_live', 'assistant', ?, ?, '', 1)",
+                 ("Sure, what's up?", t_fresh + 5))
+    # Also a brand-new session where EVERY message is fresh -> stays completely waiting!
+    conn.execute("INSERT INTO sessions(id, source, title, hidden, archived, started_at) VALUES ('fresh_chat', 'desktop', 'Quick chat', 0, 0, ?)", (t_fresh,))
+    conn.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('fresh_chat', 'user', ?, ?, '', 1)",
+                 ("Just started typing this 3 minutes ago.", t_fresh))
+    conn.commit()
+    conn.close()
+
+    bundle = session_scan.read_recent_chats(db, now_utc=NOW_UTC, settle_minutes=20.0)
+    # Older settled Bot Chat turn WAS scanned immediately, while fresh tail + brand-new chat wait!
+    assert bundle.sessions_scanned == 1
+    assert bundle.waiting == 2
+    assert "studio insurance invoice" in bundle.digest_text
+    assert "quick question right now" not in bundle.digest_text
+
+    # 30 minutes later, the fresh tail in Bot Chat AND the brand-new chat have settled and scan cleanly!
+    later = session_scan.read_recent_chats(
+        db, marks=bundle.marks, id_marks=bundle.id_marks, now_utc=NOW_UTC + timedelta(minutes=30), settle_minutes=20.0
+    )
+    assert later.sessions_scanned == 2
+    assert "quick question right now" in later.digest_text
+    assert "Just started typing" in later.digest_text
+
+
+# ── 15. Multi-Bot + Inbox/Calendar Open-Item Extraction & High-Cap Sweeps ──────
+
+def test_teammate_bots_and_inbox_calendar_open_item_extraction(tmp_path: Path):
+    home = tmp_path / "home"
+    main_db = home / "state.db"
+    home.mkdir(parents=True)
+    mconn = base._make_state_db(main_db)
+    mconn.commit()
+    mconn.close()
+
+    # Create two watched teammate bots: @mailbot (scheduled report) and @opsbot (1:1 human chat).
+    t_old = (NOW_UTC - timedelta(hours=2)).timestamp()
+    mail_dir = home / "profiles" / "mailbot"
+    mail_dir.mkdir(parents=True)
+    b1 = base._make_state_db(mail_dir / "state.db")
+    b1.execute("INSERT INTO sessions(id, source, title, hidden, archived, started_at) VALUES ('mb_bc', 'desktop', 'Bot Chat', 1, 0, ?)", (t_old,))
+    b1.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('mb_bc', 'user', ?, ?, 'internal_notification', 1)",
+               ('[Cronjob "Inbox Triage" output — scheduled job, not the user.] Check inbox.', t_old))
+    b1.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('mb_bc', 'assistant', ?, ?, '', 1)",
+               ("Flagged 2 urgent items: renewal notice from Northstar Hosting due June 15, and Chris is waiting on a signed W-9.", t_old + 5))
+    b1.commit()
+    b1.close()
+
+    ops_dir = home / "profiles" / "opsbot"
+    ops_dir.mkdir(parents=True)
+    b2 = base._make_state_db(ops_dir / "state.db")
+    b2.execute("INSERT INTO sessions(id, source, title, hidden, archived, started_at) VALUES ('ob_1', 'desktop', 'Quarterly ops', 0, 0, ?)", (t_old,))
+    b2.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('ob_1', 'user', ?, ?, '', 1)",
+               ("We still need to approve the Q3 vendor contract before Thursday.", t_old))
+    b2.execute("INSERT INTO messages(session_id, role, content, timestamp, display_kind, active) VALUES ('ob_1', 'assistant', ?, ?, '', 1)",
+               ("Noted — I'll track the Q3 vendor contract approval.", t_old + 5))
+    b2.commit()
+    b2.close()
+
+    pf_snap = prefetch.PrefetchSnapshot(
+        today_events=(prefetch.CalendarEvent(title="Budget sync", start_text="14:00", date_iso="2026-06-10", hour=14),),
+        tomorrow_events=(prefetch.CalendarEvent(title="Flight DL 402 ORD to DEN", start_text="07:00", date_iso="2026-06-11", hour=7, location="ORD"),),
+        week_events=(
+            prefetch.CalendarEvent(title="Budget sync", start_text="14:00", date_iso="2026-06-10", hour=14),
+            prefetch.CalendarEvent(title="Flight DL 402 ORD to DEN", start_text="07:00", date_iso="2026-06-11", hour=7, location="ORD"),
+        ),
+        emails=(
+            prefetch.EmailHeader(subject="Reply needed: Lease addendum signature", sender="Taylor <taylor@example.com>", unreplied=True),
+            prefetch.EmailHeader(subject="Annual domain renewal due June 14", sender="Registrar <billing@example.com>", unreplied=True),
+        ),
+        sources_ok=("spark:events:week", "spark:emails:unreplied"),
+        fingerprint="inbox_fp_1",
+        collected_at=policy.iso_utc(NOW_UTC),
+    )
+
+    class _CapturingLlm:
+        def __init__(self):
+            self.purposes: List[str] = []
+            self.payloads: List[str] = []
+
+        def complete_structured(self, *args, **kwargs):
+            purpose = kwargs.get("purpose", "")
+            self.purposes.append(purpose)
+            blocks = kwargs.get("input_blocks") or (args[1] if len(args) > 1 else [])
+            text_in = blocks[0]["text"] if blocks else ""
+            self.payloads.append(text_in)
+            if purpose == "proactive_teammate_bots_scan":
+                # Return 8 items to prove the old 5-item cap is lifted!
+                loops_out = [
+                    {"kind": "commitment", "title": "Review Northstar Hosting renewal notice", "detail": "@mailbot flagged due June 15", "due_at": "2026-06-15T17:00:00Z"},
+                    {"kind": "waiting_on", "title": "Send signed W-9 to Chris", "counterparty": "Chris", "detail": "@mailbot triage"},
+                    {"kind": "commitment", "title": "Approve Q3 vendor contract", "detail": "@opsbot chat"},
+                    {"kind": "follow_up", "title": "Confirm warehouse insurance binder", "detail": "item 4"},
+                    {"kind": "follow_up", "title": "Verify quarterly tax filing receipt", "detail": "item 5"},
+                    {"kind": "follow_up", "title": "Reply to facilities maintenance quote", "detail": "item 6"},
+                    {"kind": "follow_up", "title": "Check prototype shipment customs hold", "detail": "item 7"},
+                ]
+                return _FakeRes(text=json.dumps({"open_loops": loops_out, "resolved_loop_ids": [], "offers": [], "watches": []}), parsed={"open_loops": loops_out, "resolved_loop_ids": [], "offers": [], "watches": []})
+            if purpose == "proactive_inbox_and_calendar_scan":
+                loops_out = [
+                    {"kind": "follow_up", "title": "Reply to Taylor on lease addendum signature", "counterparty": "Taylor"},
+                    {"kind": "commitment", "title": "Renew annual domain before June 14", "due_at": "2026-06-14T17:00:00Z"},
+                ]
+                w_out = [{"kind": "reply_watch", "label": "Reply to Taylor on lease addendum", "event_at": "2026-06-11T22:00:00Z"}]
+                return _FakeRes(text=json.dumps({"open_loops": loops_out, "resolved_loop_ids": [], "offers": [], "watches": w_out}), parsed={"open_loops": loops_out, "resolved_loop_ids": [], "offers": [], "watches": w_out})
+            return _FakeRes(text='{"open_loops": [], "resolved_loop_ids": [], "offers": [], "watches": []}', parsed={"open_loops": [], "resolved_loop_ids": [], "offers": [], "watches": []})
+
+    st = ProactiveStore(data_dir=tmp_path / "multi_open", sync_hermes_config=False, state_db_path=main_db)
+    st.update_settings({
+        "enabled": True,
+        "cli_read_enabled": True,
+        "watch_bots": ["mailbot", "opsbot"],
+        "focus_note": "Replies I owe people, invoices and renewals",
+    })
+    fake_llm = _CapturingLlm()
+    with mock.patch.object(prefetch, "collect", return_value=pf_snap):
+        res1 = sweep.run_signal_sweep(
+            st, llm=fake_llm, home=home, profile="default",
+            trigger="idle_task", now_utc=NOW_UTC, now_local=NOW_UTC.astimezone(CHICAGO),
+        )
+        assert res1["ran"] is True
+        assert res1["bots_scanned"] == 2
+        assert res1["inbox_calendar_scanned"] is True
+        # Captured ALL 7 teammate items (> old cap of 5!) + 2 inbox items = 9 open items!
+        assert res1["loops_captured"] == 9
+        open_titles = [lp["title"] for lp in st.list_loops(status="open", limit=30)]
+        assert any("Northstar Hosting" in t for t in open_titles)
+        assert any("Q3 vendor contract" in t for t in open_titles)
+        assert any("lease addendum" in t for t in open_titles)
+        # Watches include both deterministic flight from calendar AND reply_watch from LLM!
+        w_kinds = {w["kind"] for w in st.list_watches(active_only=True)}
+        assert {"flight", "reply_watch"}.issubset(w_kinds)
+
+        # Second idle sweep with NO new bot chats & unchanged inbox fingerprint -> ZERO LLM calls!
+        calls_before = len(fake_llm.purposes)
+        res2 = sweep.run_signal_sweep(
+            st, llm=fake_llm, home=home, profile="default",
+            trigger="idle_task", now_utc=NOW_UTC + timedelta(minutes=30), now_local=(NOW_UTC + timedelta(minutes=30)).astimezone(CHICAGO),
+        )
+        assert len(fake_llm.purposes) == calls_before
+        assert res2["bots_scanned"] == 0 and res2["inbox_calendar_scanned"] is False
+
+
+# ── 16. Broadened High-Precision In-Turn Radar Patterns ────────────────────────
+
+def test_broadened_radar_in_turn_patterns():
+    loops = radar.extract_loops_from_text(
+        "I need to pay the electric invoice by Friday. "
+        "Also gotta reply to Morgan about the lease renewal. "
+        "Still waiting to hear back from Summit Roofing on the quote.",
+        now=NOW_UTC,
+        max_items=5,
+    )
+    kinds = [lp.kind for lp in loops]
+    assert "commitment" in kinds
+    assert "follow_up" in kinds
+    assert "waiting_on" in kinds
