@@ -52,6 +52,34 @@ CARD_EXPIRE_HOURS = 72.0
 
 _WORD_RE = re.compile(r"[a-z0-9]{2,}")
 
+# Explicit conversational feedback right after a proactive check-in or alert so taste memory
+# learns even when no interactive card was tapped. Kept intentionally conservative.
+_NEG_FEEDBACK_RE = re.compile(
+    r"^\s*(?:no\s+need(?:\s+to|\s+for|\b)|not\s+helpful\b|stop\s+(?:alerting|reminding|telling|bringing|flagging)\b|"
+    r"don['’]?t\s+(?:alert|remind|bother|bring\s+this\s+up|flag|worry\s+about)\b|"
+    r"skip\s+(?:this|these|that)\s+(?:next\s+time|going\s+forward)|never\s+mind\s+about\s+that|"
+    r"please\s+(?:stop|don['’]?t)\s+(?:alert|remind|bring))",
+    re.I,
+)
+_POS_FEEDBACK_RE = re.compile(
+    r"^\s*(?:(?:thanks|thank\s+you|thx)[,!.\s]+(?:good|great|nice|helpful)\s+(?:catch|heads[- ]?up|call|reminder)|"
+    r"(?:good|great|nice|helpful)\s+(?:catch|heads[- ]?up|call)\b|"
+    r"yes[,!\s]+(?:go\s+ahead|please\s+do|do\s+that)\b)",
+    re.I,
+)
+
+
+def detect_chat_feedback(user_message: str) -> Optional[str]:
+    """Return ``'hidden'`` or ``'started'`` if *user_message* is clear direct feedback on a proactive alert."""
+    text = " ".join(str(user_message or "").split()).strip()
+    if not text or len(text) > 220 or text.endswith("?"):
+        return None
+    if _NEG_FEEDBACK_RE.search(text):
+        return "hidden"
+    if _POS_FEEDBACK_RE.search(text):
+        return "started"
+    return None
+
 
 @dataclass(frozen=True)
 class TasteDigest:

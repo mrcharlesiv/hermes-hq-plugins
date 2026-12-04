@@ -41,17 +41,37 @@ def is_background_source(source: str) -> bool:
     return src in BACKGROUND_SOURCES or any(src.startswith(p) for p in _BACKGROUND_PREFIXES)
 
 
+_BOT_RELAY_PREFIXES = (
+    "message from 🤖",
+    "message from @",
+)
+_SYSTEM_RELAY_PREFIXES = (
+    "[important: background process ",
+    "[important: you are running as a scheduled cron",
+    "[cron delivery:",
+    "[cronjob ",
+    "[context compaction",
+    "[your active task list",
+    "[system:",
+    "[async delegation",
+    "[still in progress",
+    "[background ",
+)
+
+
 def is_relayed_notice(user_message: str) -> bool:
-    """True for a system-injected turn nobody typed (cron output, background process completion, etc.)."""
+    """True for a system-injected or bot-to-bot turn nobody typed."""
     text = (user_message or "").lstrip()
-    if not text.startswith("["):
+    if not text:
         return False
     head = text[:400].lower()
+    if any(head.startswith(p) for p in _BOT_RELAY_PREFIXES):
+        return True
+    if not text.startswith("["):
+        return False
     if "not the user" in head:
         return True
-    if head.startswith("[important: background process ") or head.startswith("[important: you are running as a scheduled cron"):
-        return True
-    if head.startswith("[cron delivery:") or head.startswith("[cronjob "):
+    if any(head.startswith(p) for p in _SYSTEM_RELAY_PREFIXES):
         return True
     return False
 
@@ -105,9 +125,13 @@ def classify_turn(
     state_db_path: Optional[Path] = None,
     extra: Optional[Dict[str, Any]] = None,
     fresh: bool = False,
+    display_kind: str = "",
 ) -> str:
     """Place one turn as ``private``, ``background`` or ``shared``."""
     plat = (platform or "").strip().lower()
+    dk = (display_kind or str((extra or {}).get("display_kind") or "")).strip().lower()
+    if dk and dk not in ("steer",):
+        return BACKGROUND
     if in_cron_run or is_background_source(plat) or is_relayed_notice(user_message):
         return BACKGROUND
     hinted = str((extra or {}).get("chat_type") or "").strip().lower()

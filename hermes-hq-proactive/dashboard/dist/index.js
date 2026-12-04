@@ -76,6 +76,7 @@
     idea_dismissed: "you, by dismissing it in Tasks › Ideas",
     offer: "you, by marking its suggestion done",
     not_wanted: "you, by telling the bot you did not want it brought up",
+    elapsed: "the time passing",
   };
 
   // Where a find goes. The value is the setting's; the words are the choice as the page offers it.
@@ -90,6 +91,12 @@
     file_change: { label: "A file changing", icon: "doc", sub: "Tells you when it is edited." },
     custom_timer: { label: "On repeat", icon: "repeat", sub: "Brings it up again and again." },
   };
+  const WATCH_DISPLAY = Object.assign({}, WATCH_KINDS, {
+    flight: { label: "Flight", icon: "calendar", sub: "Checks weather, flight status and timing." },
+    event_logistics: { label: "Upcoming event", icon: "calendar", sub: "Checks weather, location and details." },
+    shipment: { label: "Delivery", icon: "doc", sub: "Watches for delivery updates." },
+    reply_watch: { label: "Waiting on a reply", icon: "return", sub: "Watches until a reply arrives." },
+  });
 
   const REMIND = [[0, "On the day"], [24, "1 day before"], [72, "3 days before"], [168, "1 week before"]];
   const CADENCE = [[24, "Every day"], [48, "Every 2 days"], [168, "Every week"], [720, "Every month"]];
@@ -101,6 +108,7 @@
   const SLOT_LABELS = {
     morning: "Morning check-in",
     midday: "Midday check-in",
+    evening: "Night-before look",
     manual: "Check-in you started",
     radar: "Daytime look",
   };
@@ -137,12 +145,16 @@
     scout_started: { group: "messages", icon: "sunrise", tone: "tint" },
     checkin_started: { group: "messages", icon: "sunrise", tone: "tint" },
     checkin_finished: { group: "messages", icon: "sunrise", tone: "tint" },
+    checkin_retry: { group: "messages", icon: "sunrise", tone: "tint" },
     fence_blocked_tool: { group: "stopped", icon: "shield-check", tone: "orange" },
+    fence_budget_reached: { group: "other", icon: "clock", tone: "grey" },
     offer_blocked_safety: { group: "stopped", icon: "shield-check", tone: "orange" },
     offer_suppressed: { group: "stopped", icon: "eye-slash", tone: "grey" },
     settings_updated: { group: "settings", icon: "sliders", tone: "grey" },
     calibration_reset: { group: "settings", icon: "sliders", tone: "grey" },
     taste_reset: { group: "settings", icon: "sliders", tone: "grey" },
+    taste_chat_feedback: { group: "other", icon: "check", tone: "tint" },
+    watch_auto_added: { group: "found", icon: "eye", tone: "tint" },
     offer_answered: { group: "other", icon: "check", tone: "green" },
     offer_closed: { group: "other", icon: "check", tone: "grey" },
     deck_task_started: { group: "other", icon: "play", tone: "green" },
@@ -2186,6 +2198,13 @@
       const named = CADENCE.filter(function (c) { return c[0] === every; })[0];
       facts.push(named ? named[1] : every > 0 ? "Every " + plural(every, "hour") : "On repeat");
       if (w.target) facts.push(w.target);
+    } else if (w.kind === "flight" || w.kind === "event_logistics" || w.kind === "shipment" || w.kind === "reply_watch") {
+      const kindInfo = WATCH_DISPLAY[w.kind];
+      if (kindInfo) facts.push(kindInfo.label);
+      const when = validDate(cond.event_at);
+      if (when) facts.push(shortDay(when) + ", " + timeOfDay(when));
+      else if (w.target) facts.push(w.target);
+      if (cond.auto) facts.push("watched automatically");
     } else {
       facts.push(w.target || "A file");
     }
@@ -2208,7 +2227,7 @@
         watches.length === 0
           ? h(Empty, { title: "Nothing is being watched.", sub: "Add a date, a file or something to bring up on repeat." })
           : watches.map(function (w) {
-              const kind = WATCH_KINDS[w.kind] || WATCH_KINDS.deadline;
+              const kind = WATCH_DISPLAY[w.kind] || WATCH_KINDS.deadline;
               return h(
                 Row,
                 { key: w.id, icon: kind.icon, tone: "tint", title: w.label, sub: watchSchedule(w) },
@@ -3365,6 +3384,22 @@
                     label: "Midday check-in time",
                     value: cfg.midday_time || "13:00",
                     onChange: function (next) { app.set("midday_time", next, "schedule"); },
+                  })
+                )
+              : null,
+          }),
+          toggle("evening_lookahead", "Night-before look", "Checks tomorrow morning the evening before. Silent unless travel, weather or an early plan needs a heads-up.", "schedule", {
+            icon: "moon",
+            tone: "ink",
+            checked: cfg.evening_lookahead !== false,
+            below: cfg.evening_lookahead !== false
+              ? h(
+                  "div",
+                  { className: "hq-pro-inline" },
+                  h(TimePick, {
+                    label: "Night-before look time",
+                    value: cfg.evening_time || "20:30",
+                    onChange: function (next) { app.set("evening_time", next, "schedule"); },
                   })
                 )
               : null,

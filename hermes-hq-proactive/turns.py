@@ -13,6 +13,8 @@ from typing import Any, Dict, Literal, Optional, Tuple
 
 CHECKIN_JOB_MORNING = "Proactivity"
 CHECKIN_JOB_MIDDAY = "Proactivity midday"
+EVENING_JOB_NAME = "Proactivity night-before look"
+EVENING_MARK = "[hermes-hq-proactive:evening]"
 RADAR_JOB_NAME = "Proactivity live radar"
 RADAR_MARK = "[hermes-hq-proactive:radar]"
 
@@ -25,6 +27,8 @@ _CHECKIN_RE = re.compile(
 )
 _RADAR_RE = re.compile(r'^\[hermes-hq-proactive:radar\]', re.I)
 _RADAR_LINE_RE = re.compile(r'^\[hermes-hq-proactive:radar\]\s*$', re.I | re.M)
+_EVENING_RE = re.compile(r'^\[hermes-hq-proactive:evening\]', re.I)
+_EVENING_LINE_RE = re.compile(r'^\[hermes-hq-proactive:evening\]\s*$', re.I | re.M)
 _CRON_WRAPPER_RE = re.compile(r'^\[IMPORTANT:\s+You are running as a scheduled cron job\.', re.I)
 _NUDGE_RE = re.compile(
     r'^\[Cronjob "Proactivity" output\b[^\]\n]*From the Proactivity plugin:\s*nudge\s+([a-z0-9_-]{4,40})\.?\]',
@@ -45,8 +49,8 @@ STALE_FENCE_SECONDS = 60 * 60.0
 
 @dataclass(frozen=True)
 class Marker:
-    kind: Literal["checkin", "radar", "nudge", "legacy_handoff", "card"]
-    slot: str = ""      # morning | midday | manual | radar
+    kind: Literal["checkin", "radar", "evening", "nudge", "legacy_handoff", "card"]
+    slot: str = ""      # morning | midday | evening | manual | radar
     ref: str = ""       # hand_off_id or card_id
     action: str = ""    # start | hide
 
@@ -55,14 +59,17 @@ class Marker:
 class FencedTurn:
     turn_id: str
     session_id: str
-    kind: Literal["checkin", "radar", "nudge"]
+    kind: Literal["checkin", "radar", "evening", "nudge"]
     ref: str            # checkin_id or hand_off_id
     opened_at: float
     last_active_at: float = 0.0
     allowed_calls: int = 0
+    meta_calls: int = 0
     blocked_calls: int = 0
     deck_calls: int = 0
     deny_all: bool = False
+    allow_deck: bool = True
+    horizon_triggers: Tuple[Tuple[str, str], ...] = ()
 
 
 def assert_bracket_safe(head: str) -> str:
@@ -97,8 +104,13 @@ def radar_prompt() -> str:
     return f"{RADAR_MARK}\nSilent daytime live-radar check. Follow the Proactivity plugin instructions."
 
 
+def evening_prompt() -> str:
+    """Cron prompt for the silent night-before horizon lookahead (`deliver='local'`)."""
+    return f"{EVENING_MARK}\nSilent night-before horizon lookahead. Follow the Proactivity plugin instructions."
+
+
 def parse_marker(user_message: str) -> Optional[Marker]:
-    """Identify whether *user_message* is a Proactivity check-in, live radar, nudge, legacy hand-off, or card tap."""
+    """Identify whether *user_message* is a Proactivity check-in, live radar, evening lookahead, nudge, legacy hand-off, or card tap."""
     text = (user_message or "").lstrip()
     if not text:
         return None
@@ -108,6 +120,9 @@ def parse_marker(user_message: str) -> Optional[Marker]:
 
     if _RADAR_RE.match(text) or (_CRON_WRAPPER_RE.match(text) and _RADAR_LINE_RE.search(text)):
         return Marker(kind="radar", slot="radar")
+
+    if _EVENING_RE.match(text) or (_CRON_WRAPPER_RE.match(text) and _EVENING_LINE_RE.search(text)):
+        return Marker(kind="evening", slot="evening")
 
     m_chk = _CHECKIN_RE.match(text)
     if m_chk:
@@ -158,9 +173,11 @@ class Fence:
         *,
         turn_id: str,
         session_id: str,
-        kind: Literal["checkin", "radar", "nudge"],
+        kind: Literal["checkin", "radar", "evening", "nudge"],
         ref: str,
         deny_all: bool = False,
+        allow_deck: bool = True,
+        horizon_triggers: Tuple[Tuple[str, str], ...] = (),
     ) -> FencedTurn:
         now = time.monotonic()
         tid = (turn_id or "").strip()
@@ -173,6 +190,8 @@ class Fence:
             opened_at=now,
             last_active_at=now,
             deny_all=deny_all,
+            allow_deck=allow_deck,
+            horizon_triggers=tuple(horizon_triggers),
         )
         with self._lock:
             self._prune_locked(now)
@@ -181,6 +200,24 @@ class Fence:
             if sid:
                 self._by_session[sid] = ft
         return ft
+
+    def lookup_memory(self, *, turn_id: str = "", session_id: str = "") -> Optional[FencedTurn]:
+        """Fast in-memory-only active fence check (zero SQLite I/O)."""
+        now = time.monotonic()
+        tid = (turn_id or "").strip()
+        sid = (session_id or "").strip()
+        with self._lock:
+            self._prune_locked(now)
+            if tid and tid in self._by_turn:
+                hit = self._by_turn[tid]
+                hit.last_active_at = now
+                return hit
+            if sid and sid in self._by_session:
+                cand = self._by_session[sid]
+                if not tid or not cand.turn_id or cand.turn_id == tid:
+                    cand.last_active_at = now
+                    return cand
+        return None
 
     def clear_session(self, session_id: str, *, turn_id: str = "") -> None:
         """Called when a new non-fenced user turn begins on *session_id*.
@@ -202,30 +239,23 @@ class Fence:
             self._by_session.pop(sid, None)
 
     def lookup(self, *, turn_id: str = "", session_id: str = "") -> Optional[FencedTurn]:
+        hit = self.lookup_memory(turn_id=turn_id, session_id=session_id)
+        if hit is not None:
+            return hit
         now = time.monotonic()
         tid = (turn_id or "").strip()
         sid = (session_id or "").strip()
-        with self._lock:
-            self._prune_locked(now)
-            if tid and tid in self._by_turn:
-                hit = self._by_turn[tid]
-                hit.last_active_at = now
-                return hit
-            if sid and sid in self._by_session:
-                cand = self._by_session[sid]
-                # Only use session fallback if no mismatched turn_id is present.
-                if not tid or not cand.turn_id or cand.turn_id == tid:
-                    cand.last_active_at = now
-                    return cand
+
+        def _restore_kind(raw_kind: str) -> Literal["checkin", "radar", "evening", "nudge"]:
+            if raw_kind in ("radar", "evening", "checkin"):
+                return raw_kind  # type: ignore[return-value]
+            return "nudge"
 
         # Store-backed fallback (survives cross-process hook execution, restart, or session compaction).
         if tid and hasattr(self._store, "find_active_fence_by_turn"):
             row = self._store.find_active_fence_by_turn(tid)
             if row is not None:
-                raw_kind = str(row.get("kind") or "nudge")
-                restored_kind: Literal["checkin", "radar", "nudge"] = (
-                    "radar" if raw_kind == "radar" else ("checkin" if raw_kind == "checkin" else "nudge")
-                )
+                restored_kind = _restore_kind(str(row.get("kind") or "nudge"))
                 ft = FencedTurn(
                     turn_id=tid,
                     session_id=str(row.get("session_id") or sid),
@@ -246,10 +276,7 @@ class Fence:
         if not tid and sid and hasattr(self._store, "find_active_fence_by_session"):
             row = self._store.find_active_fence_by_session(sid)
             if row is not None:
-                raw_kind = str(row.get("kind") or "nudge")
-                restored_kind = (
-                    "radar" if raw_kind == "radar" else ("checkin" if raw_kind == "checkin" else "nudge")
-                )
+                restored_kind = _restore_kind(str(row.get("kind") or "nudge"))
                 ft = FencedTurn(
                     turn_id=str(row.get("turn_id") or ""),
                     session_id=sid,
@@ -269,18 +296,31 @@ class Fence:
                 return ft
         return None
 
-    def note_call(self, ft: FencedTurn, *, allowed: bool, is_deck: bool = False) -> Tuple[int, int, int]:
+    def note_call(
+        self,
+        ft: FencedTurn,
+        *,
+        allowed: bool,
+        is_deck: bool = False,
+        is_meta: bool = False,
+        is_budget: bool = False,
+    ) -> Tuple[int, int, int]:
         now = time.monotonic()
         with self._lock:
             ft.last_active_at = now
             if allowed:
-                ft.allowed_calls += 1
-                if is_deck:
-                    ft.deck_calls += 1
-            else:
+                if is_meta:
+                    ft.meta_calls += 1
+                else:
+                    ft.allowed_calls += 1
+                    if is_deck:
+                        ft.deck_calls += 1
+            elif not is_budget:
                 ft.blocked_calls += 1
             counts = (ft.allowed_calls, ft.blocked_calls, ft.deck_calls)
-        if ft.kind in ("checkin", "radar") and ft.ref and hasattr(self._store, "increment_checkin_calls"):
+        if is_meta or is_budget:
+            return counts
+        if ft.kind in ("checkin", "radar", "evening") and ft.ref and hasattr(self._store, "increment_checkin_calls"):
             try:
                 self._store.increment_checkin_calls(ft.ref, allowed=allowed)
             except Exception:

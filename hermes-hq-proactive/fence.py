@@ -24,20 +24,33 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 
 MAX_CALLS_DEFAULT = 10
+MAX_META_CALLS_DEFAULT = 8
 MAX_BLOCKED_DEFAULT = 3
+
+# Read-only discovery/schema tools: allowed without spending the primary read-call budget
+# (capped separately by `max_meta_calls` so tool discovery never starves real data reads).
+META_DISCOVERY_TOOLS = frozenset({
+    "tool_search",
+    "tool_describe",
+    "skills_list",
+    "skill_view",
+})
 
 
 @dataclass(frozen=True)
 class Verdict:
     allowed: bool
     reason: str = ""
+    budget_exceeded: bool = False
+    is_meta: bool = False
 
 
 @dataclass(frozen=True)
 class FenceConfig:
-    kind: str = "checkin"  # "checkin" | "radar" | "nudge" | "brief"
+    kind: str = "checkin"  # "checkin" | "radar" | "evening" | "nudge" | "brief"
     cli_read: bool = False
     max_calls: int = MAX_CALLS_DEFAULT
+    max_meta_calls: int = MAX_META_CALLS_DEFAULT
     max_blocked: int = MAX_BLOCKED_DEFAULT
     allow_deck: bool = True
     allow_resolve: bool = True
@@ -274,6 +287,8 @@ def _check_composio(name: str, args: Optional[Mapping[str, Any]], run: str) -> V
 def _run_label(cfg: FenceConfig) -> str:
     if cfg.kind == "checkin":
         return "this Proactivity check-in"
+    if cfg.kind == "evening":
+        return "this Proactivity night-before look"
     if cfg.kind == "radar":
         return "this Proactivity live-radar check"
     if cfg.kind == "nudge":
@@ -287,6 +302,7 @@ def check(
     cfg: Optional[FenceConfig] = None,
     *,
     calls: int = 0,
+    meta_calls: int = 0,
     blocked: int = 0,
     deck_calls: int = 0,
     run_override: str = "",
@@ -299,21 +315,36 @@ def check(
         return Verdict(False, f"A tool with no name is not allowed in {run}.")
 
     if cfg.deny_all:
-        return Verdict(False, f"Tools are disabled in {run} (quiet hours or daily limit reached). Reply SILENT.")
+        return Verdict(False, f"Tools are disabled in {run} (quiet hours, nothing changed, or daily limit reached). Reply SILENT.")
 
-    # 1. Per-turn call & block budgets (exempt final card/alert emission so the bot can still report).
+    low = name.lower()
+    is_meta = low in META_DISCOVERY_TOOLS
+
+    # 1. Per-turn call & block budgets (exempt final card/alert emission so the bot can still report;
+    # discovery/meta tools have their own separate cap so describing a tool never starves live reads).
     if name not in ("proactive_task_deck", "proactive_radar_alert"):
-        if cfg.max_calls > 0 and calls >= cfg.max_calls:
+        if is_meta:
+            if cfg.max_meta_calls > 0 and meta_calls >= cfg.max_meta_calls:
+                return Verdict(
+                    False,
+                    f"Discovery tool budget reached ({meta_calls}/{cfg.max_meta_calls}) in {run}. "
+                    "Finish now with what you have.",
+                    budget_exceeded=True,
+                    is_meta=True,
+                )
+        elif cfg.max_calls > 0 and calls >= cfg.max_calls:
             return Verdict(
                 False,
                 f"Tool budget reached ({calls}/{cfg.max_calls}) in {run}. "
                 "Finish now with what you have.",
+                budget_exceeded=True,
             )
         if cfg.max_blocked > 0 and blocked >= cfg.max_blocked:
             return Verdict(
                 False,
                 f"Too many blocked tool attempts ({blocked}/{cfg.max_blocked}) in {run}. "
                 "Finish now with what you have.",
+                budget_exceeded=True,
             )
 
     # 2. Explicit per-config overrides and our own plugin tools.
@@ -325,13 +356,13 @@ def check(
             if not cfg.allow_deck:
                 return Verdict(False, f"'{name}' is not enabled in {run}.")
             if deck_calls >= 1:
-                return Verdict(False, "proactive_task_deck was already shown in this check-in. Finish your reply now.")
+                return Verdict(False, "proactive_task_deck was already shown in this check-in. Finish your reply now.", budget_exceeded=True)
             return Verdict(True)
         if name == "proactive_radar_alert":
             if not cfg.allow_radar_alert:
-                return Verdict(False, f"'{name}' is only allowed during silent daytime live-radar checks.")
+                return Verdict(False, f"'{name}' is only allowed during silent daytime or night-before looks.")
             if deck_calls >= max(1, int(cfg.max_radar_alerts)):
-                return Verdict(False, "proactive_radar_alert was already sent in this radar run. Finish now.")
+                return Verdict(False, "proactive_radar_alert was already sent in this run. Finish now.", budget_exceeded=True)
             return Verdict(True)
         if name == "proactive_loop_resolve":
             if cfg.allow_resolve:
@@ -346,10 +377,9 @@ def check(
         return Verdict(False, f"'{name}' is not for {run}.")
 
     if name in cfg.also_allowed:
-        return Verdict(True)
+        return Verdict(True, is_meta=is_meta)
 
     # 3. Hard-denied tools.
-    low = name.lower()
     if name in HARD_DENY_TOOLS or low in HARD_DENY_TOOLS:
         if low == "terminal":
             hint = (
@@ -390,6 +420,7 @@ def check(
                     inner_args if isinstance(inner_args, Mapping) else None,
                     cfg,
                     calls=calls,
+                    meta_calls=meta_calls,
                     blocked=blocked,
                     deck_calls=deck_calls,
                     run_override=run,
@@ -406,6 +437,7 @@ def check(
             inner_args if isinstance(inner_args, Mapping) else None,
             cfg,
             calls=calls,
+            meta_calls=meta_calls,
             blocked=blocked,
             deck_calls=deck_calls,
             run_override=run,
@@ -413,7 +445,7 @@ def check(
 
     # 4. Hard-allowed read-only built-ins.
     if name in HARD_ALLOW_TOOLS or low in HARD_ALLOW_TOOLS:
-        return Verdict(True)
+        return Verdict(True, is_meta=is_meta)
 
     # 5. Composio family (fail-closed inspection of inner tool slugs).
     if "composio" in low:

@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
 
     fence = _load("hermes_hq_proactive_fence", "fence.py")
 
-BETA_VERSION = "0.6.0-beta.6"   # keep in step with plugin.yaml and dashboard/manifest.json (test_versions_agree)
+BETA_VERSION = "0.7.0-beta.1"   # keep in step with plugin.yaml and dashboard/manifest.json (test_versions_agree)
 BETA_LABEL = "Beta"
 
 AUTONOMY_MODES = ("observe", "prep", "full")
@@ -52,7 +52,9 @@ LOOP_KINDS = ("commitment", "waiting_on", "follow_up", "pre_event", "watch")
 LOOP_OWNERS = ("user", "bot", "external")
 LOOP_STATUSES = ("open", "snoozed", "resolved", "dropped")
 OFFER_STATUSES = ("pending", "accepted", "edited_accepted", "snoozed", "dismissed", "expired")
-WATCH_KINDS = ("deadline", "file_change", "custom_timer")
+MANUAL_WATCH_KINDS = ("deadline", "file_change", "custom_timer")
+HORIZON_WATCH_KINDS = ("flight", "event_logistics", "shipment", "reply_watch")
+WATCH_KINDS = MANUAL_WATCH_KINDS + HORIZON_WATCH_KINDS
 
 VALID_TIERS = (0, 1, 2)
 

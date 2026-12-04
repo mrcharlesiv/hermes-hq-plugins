@@ -124,6 +124,24 @@ Overhauled reliability, safety, and Chief-of-Staff effectiveness end-to-end:
 
 > **How Proactivity differs from `Tasks › Ideas` (`hermes-hq-push`):** `Tasks › Ideas` is the lightweight swipe queue for quick reminders/ideas; Proactivity is your Chief-of-Staff check-in in Bot Chat that synthesizes calendar, docs, chats, and open work into concrete Start/Hide action cards. Proactivity reads `tasks.db` strictly read-only so it never re-pitches items already on your task list or in Ideas.
 
+## What changed in 0.7.0
+
+Upgraded Proactivity from a reactive reminder loop into a horizon-aware, world-enriching Chief-of-Staff engine and fixed six reliability issues uncovered in live logs:
+
+### Reliability fixes
+- **Never trips Hermes's 10,000-char `pre_llm_call` spill limit:** `render_checkin_context`, `render_radar_context`, and `render_evening_context` now budget instructions + packet together strictly under `8,800` chars (leaving headroom for other `pre_llm_call` plugins), so check-in context is never spilled to disk and replaced with a stub.
+- **Strict JSON schemas & fallback for hourly chat scan:** Every object schema in `sweep.py` now explicitly sets `additionalProperties: false` (required by Anthropic native structured outputs and strict OpenAI schemas), logs scan failures at `WARNING` with a sanitized error in details, and falls back once to `json_mode` if a provider rejects a schema.
+- **CLI presets & read-budget accounting:** Fixed `spark` calendar flags (`--today`, `--tomorrow`, `--week`, `--start`, `--end`), allowlisted read-only `gws` helpers (`calendar +agenda`, `gmail +triage`), exempted read-only discovery tools (`tool_describe`, `tool_search`, `skill_view`, `skills_list`) from spending the primary read budget, and separated read-limit hits (`fence_budget_reached`) from blocked write attempts (`fence_blocked_tool`) in History.
+- **Crash-safe `since` watermark & morning recovery:** `get_last_finished_checkin` excludes `timed_out`/`failed` check-ins, stale `running` check-ins reap after 15 minutes using `started_at` (never advancing the watermark), and the hourly sweep retries a zero-tool timed-out morning check-in at most once that day.
+- **Cleaner loop capture & lifecycle:** Ignores bot-to-bot relays (`Message from 🤖`, `Message from @`), compaction/system notices, and non-human `display_kind` turns; skips capability descriptions and vague pronoun-only bot promises; auto-closes elapsed `pre_event` items instead of nagging after the event passed; and cools passive waitlists and surfaced stale items.
+- **Cached settings & SQLite fault isolation:** Caches settings by file mtime/TTL and guards tool `check_fn` and non-fenced `pre_tool_call` lookups against transient SQLite/OS errors so a disabled profile never blocks unrelated tools.
+
+### Horizon & world-enrichment engine
+- **Night-before look (`evening_lookahead`, default ON at `20:30`):** A silent evening look (`deliver="local"`) checks tomorrow morning's travel, flights, early offsite/outdoor events, and active watches, stays completely silent when tomorrow looks normal (skipping with zero tool calls when deterministic pre-fetch confirms nothing early), and delivers a crisp situational heads-up in Bot Chat when weather, delays, or schedule shifts warrant night-before awareness.
+- **Deterministic pre-fetch & change diffing (`prefetch.py`):** When read-only CLI lookups are enabled, pre-fetches today's and tomorrow's calendar plus recent inbox headers before Turn 0, skips unchanged daytime radar ticks at zero tool cost, and saves read budget for deeper enrichment.
+- **Autonomous self-expiring watches (`watches.py`):** Automatically tracks detected flights, early/offsite events, deliveries, and reply deadlines (`flight`, `event_logistics`, `shipment`, `reply_watch`), fires at milestone windows (`T-24h`, `night_before`, `T-3h`, `T-2h`, delivery day), and expires itself after the event passes.
+- **World-enrichment playbooks & Situational Alerts:** Conditionally guides check-ins and night-before looks to verify external reality (weather/TAF, live flight status, invite details) before speaking; splits `proactive_radar_alert` into zero-card `situational` alerts vs one-tap `action_card` nudges; adds recent Bot Chat anti-duplication, implicit chat-reply taste learning, and a `proactive_radar` auxiliary task slot.
+
 ### 0.6.0-beta.6
 
 Three changes to what the check-in says, from looking at a week of real use: every find had come from a chat the owner had just had, a quiet morning passed with no word, and a find described work instead of doing it.

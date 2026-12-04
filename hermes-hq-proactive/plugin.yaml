@@ -1,5 +1,5 @@
 name: hermes-hq-proactive
-version: "0.6.0-beta.6"
+version: "0.7.0-beta.1"
 manifest_version: 2
 kind: standalone
 label: "Proactivity (Beta)"
@@ -12,6 +12,7 @@ provides_tools:
   - proactive_task_deck
   - proactive_loop_resolve
   - proactive_cli_read
+  - proactive_radar_alert
 provides_hooks:
   - pre_llm_call
   - post_llm_call
@@ -54,6 +55,16 @@ config_schema:
     default: "13:00"
     label: "Midday check-in time (HH:MM)"
     description: "Local time for the optional weekday midday check-in."
+  evening_lookahead:
+    type: bool
+    default: true
+    label: "Night-before look"
+    description: "Silent evening look at tomorrow morning's travel, weather, and early plans. Only speaks up when something needs a heads-up tonight."
+  evening_time:
+    type: str
+    default: "20:30"
+    label: "Night-before look time (HH:MM)"
+    description: "Local time for the silent night-before look."
   live_radar_hours:
     type: int
     default: 0

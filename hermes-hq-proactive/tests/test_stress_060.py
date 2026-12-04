@@ -190,9 +190,9 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
             assert legacy.get("script") is None
             st.set_meta(checkin.META_JOB_ID["morning"], legacy["id"])
 
-        # Reconcile migrates the legacy job in place to no_agent=True + script.
+        # Reconcile migrates the legacy job in place to no_agent=True + script, and creates default silent night-before look.
         states = checkin.reconcile(st, home=fake_home)
-        assert states == {"morning": "on", "midday": "off", "radar": "off"}
+        assert states == {"morning": "on", "midday": "off", "evening": "on", "radar": "off"}
 
         script_path = fake_home / "scripts" / checkin.SCRIPT_NAME
         assert script_path.is_file()
@@ -204,9 +204,9 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
         assert proc.stdout.strip() == "Check-in"
 
         with real_cron_jobs.use_cron_store(fake_home):
-            all_jobs = real_cron_jobs.list_jobs(include_disabled=True)
-            assert len(all_jobs) == 1
-            migrated = all_jobs[0]
+            all_jobs = {j["name"]: j for j in real_cron_jobs.list_jobs(include_disabled=True)}
+            assert set(all_jobs) == {turns.CHECKIN_JOB_MORNING, turns.EVENING_JOB_NAME}
+            migrated = all_jobs[turns.CHECKIN_JOB_MORNING]
             assert migrated["no_agent"] is True
             assert migrated["script"] == checkin.SCRIPT_NAME
             assert migrated["name"] == turns.CHECKIN_JOB_MORNING
@@ -214,6 +214,11 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
             assert migrated["schedule"]["expr"] == "30 8 * * 1-5"
             assert migrated["catch_up"] is True
             assert migrated["grace_minutes"] == 180
+            ev_job = all_jobs[turns.EVENING_JOB_NAME]
+            assert ev_job["no_agent"] is False
+            assert ev_job["deliver"] == "local"
+            assert ev_job["schedule"]["expr"] == "30 20 * * *"
+            assert turns.EVENING_MARK in ev_job["prompt"]
 
         # Real Hermes bot_chat_message output matches BOTH turns.parse_marker AND Swift Deliveries.swift!
         delivered_morning = bot_chat_message(migrated, proc.stdout)
@@ -225,16 +230,16 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
         assert session_scan._is_relayed_notice(delivered_morning)
 
         # Repeated reconcile is idempotent (no duplicate jobs).
-        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "off", "radar": "off"}
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "off", "evening": "on", "radar": "off"}
         with real_cron_jobs.use_cron_store(fake_home):
-            assert len(real_cron_jobs.list_jobs(include_disabled=True)) == 1
+            assert len(real_cron_jobs.list_jobs(include_disabled=True)) == 2
 
-        # Enabling midday creates a second weekday no_agent job.
+        # Enabling midday creates a weekday no_agent job.
         st.update_settings({"midday_checkin": True, "midday_time": "13:15"})
-        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "on", "radar": "off"}
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "on", "evening": "on", "radar": "off"}
         with real_cron_jobs.use_cron_store(fake_home):
             jobs_by_name = {j["name"]: j for j in real_cron_jobs.list_jobs(include_disabled=True)}
-            assert set(jobs_by_name) == {"Proactivity", "Proactivity midday"}
+            assert set(jobs_by_name) == {"Proactivity", "Proactivity midday", turns.EVENING_JOB_NAME}
             mid = jobs_by_name["Proactivity midday"]
             assert mid["no_agent"] is True and mid["schedule"]["expr"] == "15 13 * * 1-5"
             delivered_mid = bot_chat_message(mid, proc.stdout)
@@ -242,23 +247,23 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
             assert m_mid is not None and m_mid.kind == "checkin" and m_mid.slot == "midday"
             assert SWIFT_CRON_HEADER_RE.match(delivered_mid).group(3) == "Proactivity midday"
 
-        # Enabling daytime live radar creates a silent `deliver="local"`, `no_agent=False` job avoiding morning/midday/quiet.
+        # Enabling daytime live radar creates a silent `deliver="local"`, `no_agent=False` job avoiding morning/midday/evening/quiet.
         st.update_settings({"live_radar_hours": 3})
-        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "on", "radar": "on"}
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "on", "midday": "on", "evening": "on", "radar": "on"}
         with real_cron_jobs.use_cron_store(fake_home):
             jobs_by_name = {j["name"]: j for j in real_cron_jobs.list_jobs(include_disabled=True)}
-            assert set(jobs_by_name) == {"Proactivity", "Proactivity midday", "Proactivity live radar"}
+            assert set(jobs_by_name) == {"Proactivity", "Proactivity midday", turns.EVENING_JOB_NAME, "Proactivity live radar"}
             rad = jobs_by_name["Proactivity live radar"]
             assert rad["no_agent"] is False
             assert rad["deliver"] == "local"
             assert rad["catch_up"] is False
             assert turns.RADAR_MARK in rad["prompt"]
-            # Morning at 08:30 (hour 8), midday at 13:15 (skips 12,13,14), quiet 22..08 -> 11,17,20!
-            assert rad["schedule"]["expr"] == "0 11,17,20 * * 1-5"
+            # Morning at 08:30 (hour 8), midday at 13:15 (skips 12,13,14), evening at 20:30 (skips 20), quiet 22..08 -> 11,17!
+            assert rad["schedule"]["expr"] == "0 11,17 * * 1-5"
 
-        # Turning off removes all three jobs AND deletes our unmodified script.
+        # Turning off removes all four jobs AND deletes our unmodified script.
         st.update_settings({"enabled": False})
-        assert checkin.reconcile(st, home=fake_home) == {"morning": "off", "midday": "off", "radar": "off"}
+        assert checkin.reconcile(st, home=fake_home) == {"morning": "off", "midday": "off", "evening": "off", "radar": "off"}
         with real_cron_jobs.use_cron_store(fake_home):
             assert real_cron_jobs.list_jobs(include_disabled=True) == []
         assert not script_path.exists()

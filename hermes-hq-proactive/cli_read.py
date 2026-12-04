@@ -49,6 +49,10 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "mode": "gws_grammar",
         "services": frozenset({"calendar", "gmail", "drive", "docs", "sheets", "tasks", "people"}),
         "methods": frozenset({"list", "get"}),
+        "read_helpers": frozenset({
+            ("calendar", "+agenda"),
+            ("gmail", "+triage"),
+        }),
         "deny_flags": frozenset({
             "--upload", "--output", "-o", "--json", "--body", "--data", "-d",
             "--file", "-f", "--patch", "--delete", "--update", "--create",
@@ -245,19 +249,24 @@ def validate_invocation(
         if not matched:
             return False, f"Subcommand '{' '.join(positionals[:2])}' is not in the read-only allowlist for '{prog}'.", []
     elif mode == "gws_grammar":
-        # `gws <service> <resource...> <method>` where service in services and method in {list, get}.
-        if len(positionals) < 3:
-            return False, "gws read calls must follow `gws <service> <resource...> <list|get>`.", []
-        service = positionals[0]
-        method = positionals[-1]
-        if service not in preset["services"]:
-            return False, f"gws service '{service}' is not in the read-only allowlist.", []
-        if method not in preset["methods"]:
-            return False, f"gws method '{method}' is not read-only (only list/get are allowed).", []
-        # Reject any suspicious write verbs inside middle resource segments.
-        if any(seg in {"send", "delete", "create", "update", "patch", "insert", "import", "batchdelete", "batchmodify"}
-               for seg in positionals[1:-1]):
-            return False, f"gws resource path '{' '.join(positionals)}' is not allowed in read-only mode.", []
+        # Allow explicit read-only `+` helpers (`gws calendar +agenda`, `gws gmail +triage`)
+        # as well as `gws <service> <resource...> <list|get>`.
+        read_helpers = preset.get("read_helpers") or frozenset()
+        if len(positionals) == 2 and (positionals[0], positionals[1]) in read_helpers:
+            pass
+        else:
+            if len(positionals) < 3:
+                return False, "gws read calls must follow `gws <service> <resource...> <list|get>` or an allowlisted read helper (e.g. `gws calendar +agenda`).", []
+            service = positionals[0]
+            method = positionals[-1]
+            if service not in preset["services"]:
+                return False, f"gws service '{service}' is not in the read-only allowlist.", []
+            if method not in preset["methods"]:
+                return False, f"gws method '{method}' is not read-only (only list/get are allowed).", []
+            # Reject any suspicious write verbs inside middle resource segments.
+            if any(seg in {"send", "delete", "create", "update", "patch", "insert", "import", "batchdelete", "batchmodify"}
+                   for seg in positionals[1:-1]):
+                return False, f"gws resource path '{' '.join(positionals)}' is not allowed in read-only mode.", []
     else:  # pragma: no cover
         return False, "Unsupported preset mode.", []
 
@@ -424,9 +433,10 @@ def tool_schema(programs: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         "name": "proactive_cli_read",
         "description": (
             "Run one allowlisted, strictly read-only CLI command during a Proactivity check-in "
-            "(no shell, no writes). Examples: program='spark' args=['events','--from','2026-03-04','--to','2026-03-08']; "
+            "(no shell, no writes). Examples: program='spark' args=['events','--today'] or ['events','--tomorrow'] "
+            "or ['events','--start','2026-03-04','--end','2026-03-08'] or ['emails','--limit','15']; "
             "program='gh' args=['pr','list','--limit','10']; "
-            "program='gws' args=['calendar','events','list']."
+            "program='gws' args=['calendar','+agenda','--days','2'] or ['calendar','events','list']."
         ),
         "parameters": {
             "type": "object",
