@@ -40,7 +40,8 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
 
 PREFETCH_TIMEOUT_SECONDS = 8.0
 MAX_EVENTS_PER_DAY = 12
-MAX_EMAILS = 15
+MAX_WEEK_EVENTS = 30
+MAX_EMAILS = 20
 
 _TIME_12H_RE = re.compile(r"\b(1[0-2]|0?[1-9]):([0-5]\d)\s*(am|pm)\b", re.I)
 _TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
@@ -51,7 +52,12 @@ _TRAVEL_OR_EARLY_RE = re.compile(
     re.I,
 )
 _LOCATION_HINT_RE = re.compile(r"(?:@\s*|location:\s*|at\s+)([^|\n]{3,80})", re.I)
-_NOISE_LINE_RE = re.compile(r"^\s*(?:[-=─━]{3,}\s*$|total:?|showing\s+\d+|no\s+(?:events|emails|messages)|date\s+time)", re.I)
+_NOISE_LINE_RE = re.compile(
+    r"^\s*(?:[-=─━]{3,}\s*$|total:?|showing\s+\d+|no\s+(?:events|emails|messages)|date\s+time|"
+    r"calendar\s+events\s*\(|calendar:\s*|location:\s*|organizer:\s*|attendees?:\s*|"
+    r"notes?:\s*|time:\s*|start:\s*|end:\s*|alerts?:\s*|account:\s*)",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -72,12 +78,14 @@ class EmailHeader:
     snippet: str = ""
     received: str = ""
     raw: str = ""
+    unreplied: bool = False
 
 
 @dataclass(frozen=True)
 class PrefetchSnapshot:
     today_events: Tuple[CalendarEvent, ...] = ()
     tomorrow_events: Tuple[CalendarEvent, ...] = ()
+    week_events: Tuple[CalendarEvent, ...] = ()
     emails: Tuple[EmailHeader, ...] = ()
     sources_ok: Tuple[str, ...] = ()
     errors: Tuple[str, ...] = ()
@@ -116,12 +124,12 @@ def _extract_time(text: str) -> Tuple[Optional[int], int, str]:
     return None, 0, ""
 
 
-def _parse_json_events(data: Any, default_date: str) -> List[CalendarEvent]:
+def _parse_json_events(data: Any, default_date: str, *, tz: Any = None) -> List[CalendarEvent]:
     items = data if isinstance(data, list) else (
         data.get("events") or data.get("items") or [] if isinstance(data, Mapping) else []
     )
     out: List[CalendarEvent] = []
-    for raw in items[: MAX_EVENTS_PER_DAY * 2]:
+    for raw in items[:MAX_WEEK_EVENTS]:
         if not isinstance(raw, Mapping):
             continue
         title = _clean(raw.get("summary") or raw.get("title") or raw.get("subject") or "", 120)
@@ -132,21 +140,35 @@ def _parse_json_events(data: Any, default_date: str) -> List[CalendarEvent]:
             start_str = str(start_val.get("dateTime") or start_val.get("date") or "")
         else:
             start_str = str(start_val or raw.get("start_time") or raw.get("startTime") or "")
+        all_day = bool(raw.get("all_day") or raw.get("allDay"))
         date_iso = default_date
         hour: Optional[int] = None
         minute = 0
         start_text = ""
-        m_iso = _ISO_DT_RE.search(start_str)
-        if m_iso:
-            date_iso = m_iso.group(1)
-            if m_iso.group(2) is not None:
-                hour = int(m_iso.group(2))
-                minute = int(m_iso.group(3))
-                start_text = f"{hour:02d}:{minute:02d}"
-            else:
-                start_text = "all-day"
+        parsed_dt = policy.parse_iso(start_str) if ("T" in start_str and ("Z" in start_str or "+" in start_str[10:] or "-" in start_str[10:])) else None
+        if all_day:
+            m_iso = _ISO_DT_RE.search(start_str)
+            if m_iso:
+                date_iso = m_iso.group(1)
+            start_text = "all-day"
+        elif parsed_dt is not None:
+            loc_dt = clock.to_local(parsed_dt, tz)
+            date_iso = loc_dt.strftime("%Y-%m-%d")
+            hour = loc_dt.hour
+            minute = loc_dt.minute
+            start_text = f"{hour:02d}:{minute:02d}"
         else:
-            hour, minute, start_text = _extract_time(start_str)
+            m_iso = _ISO_DT_RE.search(start_str)
+            if m_iso:
+                date_iso = m_iso.group(1)
+                if m_iso.group(2) is not None:
+                    hour = int(m_iso.group(2))
+                    minute = int(m_iso.group(3))
+                    start_text = f"{hour:02d}:{minute:02d}"
+                else:
+                    start_text = "all-day"
+            else:
+                hour, minute, start_text = _extract_time(start_str)
         loc = _clean(raw.get("location") or "", 80)
         out.append(
             CalendarEvent(
@@ -213,22 +235,42 @@ def _parse_text_events(output: str, default_date: str) -> List[CalendarEvent]:
     return out
 
 
-def parse_events_output(output: str, *, default_date: str) -> List[CalendarEvent]:
+def parse_events_output(output: str, *, default_date: str, tz: Any = None) -> List[CalendarEvent]:
     text = (output or "").strip()
     if not text:
         return []
     if text[0] in "[{":
         try:
             data = json.loads(text)
-            parsed = _parse_json_events(data, default_date)
-            if parsed:
-                return parsed
+            if isinstance(data, (list, Mapping)):
+                return _parse_json_events(data, default_date, tz=tz)
         except ValueError:
             pass
     return _parse_text_events(text, default_date)
 
 
-def _parse_json_emails(data: Any) -> List[EmailHeader]:
+def _format_sender(raw_sender: Any) -> str:
+    if isinstance(raw_sender, list):
+        parts: List[str] = []
+        for entry in raw_sender[:2]:
+            if isinstance(entry, Mapping):
+                name = str(entry.get("name") or "").strip()
+                email = str(entry.get("email") or entry.get("address") or "").strip()
+                if name and email and name.lower() != email.lower():
+                    parts.append(f"{name} <{email}>")
+                elif name or email:
+                    parts.append(name or email)
+            elif entry:
+                parts.append(str(entry).strip())
+        return _clean(", ".join(parts), 90)
+    if isinstance(raw_sender, Mapping):
+        name = str(raw_sender.get("name") or "").strip()
+        email = str(raw_sender.get("email") or raw_sender.get("address") or "").strip()
+        return _clean(f"{name} <{email}>" if (name and email) else (name or email), 90)
+    return _clean(raw_sender or "", 90)
+
+
+def _parse_json_emails(data: Any, *, mark_unreplied: bool = False) -> List[EmailHeader]:
     items = data if isinstance(data, list) else (
         data.get("emails") or data.get("messages") or data.get("items") or [] if isinstance(data, Mapping) else []
     )
@@ -237,9 +279,15 @@ def _parse_json_emails(data: Any) -> List[EmailHeader]:
         if not isinstance(raw, Mapping):
             continue
         subj = _clean(raw.get("subject") or raw.get("title") or "", 130)
-        sender = _clean(raw.get("from") or raw.get("sender") or "", 80)
+        sender = _format_sender(raw.get("from") if raw.get("from") is not None else raw.get("sender"))
         snippet = _clean(raw.get("snippet") or raw.get("preview") or "", 120)
         rec = _clean(raw.get("date") or raw.get("received") or raw.get("time") or "", 40)
+        flags = raw.get("flags")
+        unreplied = bool(mark_unreplied)
+        if not unreplied and isinstance(flags, list):
+            low_flags = {str(f).lower() for f in flags}
+            if "unreplied" in low_flags:
+                unreplied = True
         if not subj and not snippet:
             continue
         out.append(
@@ -249,6 +297,7 @@ def _parse_json_emails(data: Any) -> List[EmailHeader]:
                 snippet=snippet,
                 received=rec,
                 raw=_clean(f"{sender}: {subj} {snippet}", 200),
+                unreplied=unreplied,
             )
         )
     return out
@@ -291,30 +340,37 @@ def _parse_text_emails(output: str) -> List[EmailHeader]:
     return out
 
 
-def parse_emails_output(output: str) -> List[EmailHeader]:
+def parse_emails_output(output: str, *, mark_unreplied: bool = False) -> List[EmailHeader]:
     text = (output or "").strip()
     if not text:
         return []
     if text[0] in "[{":
         try:
             data = json.loads(text)
-            parsed = _parse_json_emails(data)
-            if parsed:
-                return parsed
+            if isinstance(data, (list, Mapping)):
+                return _parse_json_emails(data, mark_unreplied=mark_unreplied)
         except ValueError:
             pass
-    return _parse_text_emails(text)
+    parsed = _parse_text_emails(text)
+    if mark_unreplied:
+        return [
+            EmailHeader(subject=e.subject, sender=e.sender, snippet=e.snippet, received=e.received, raw=e.raw, unreplied=True)
+            for e in parsed
+        ]
+    return parsed
 
 
 def compute_fingerprint(
     today_events: Sequence[CalendarEvent],
     tomorrow_events: Sequence[CalendarEvent],
     emails: Sequence[EmailHeader],
+    week_events: Sequence[CalendarEvent] = (),
 ) -> str:
     payload = {
         "today": [f"{e.date_iso}|{e.start_text}|{e.title.lower()}|{e.location.lower()}" for e in today_events],
         "tomorrow": [f"{e.date_iso}|{e.start_text}|{e.title.lower()}|{e.location.lower()}" for e in tomorrow_events],
-        "emails": [f"{m.sender.lower()}|{m.subject.lower()}" for m in emails],
+        "week": [f"{e.date_iso}|{e.start_text}|{e.title.lower()}|{e.location.lower()}" for e in week_events],
+        "emails": [f"{m.sender.lower()}|{m.subject.lower()}|{int(m.unreplied)}" for m in emails],
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -326,6 +382,8 @@ def collect(
     now_utc: Optional[datetime] = None,
     now_local: Optional[datetime] = None,
     include_tomorrow: bool = True,
+    include_week: bool = False,
+    include_unreplied: bool = False,
     cli_runner: Optional[Callable[..., Dict[str, Any]]] = None,
     which_fn: Optional[Callable[[str], Optional[str]]] = None,
     timeout: float = PREFETCH_TIMEOUT_SECONDS,
@@ -344,12 +402,14 @@ def collect(
 
     now_utc = now_utc or policy.utc_now()
     now_local = now_local or clock.to_local(now_utc)
+    zone = now_local.tzinfo
     today_iso = now_local.strftime("%Y-%m-%d")
     tomorrow_iso = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
     run_fn = cli_runner or cli_read.run
 
     today_events: List[CalendarEvent] = []
     tomorrow_events: List[CalendarEvent] = []
+    week_events: List[CalendarEvent] = []
     emails: List[EmailHeader] = []
     sources_ok: List[str] = []
     errors: List[str] = []
@@ -362,60 +422,100 @@ def collect(
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    # 1. Calendar events (today + optional tomorrow).
+    # 1. Calendar events (today + optional tomorrow, or full week for open-item scans).
     if "spark" in available:
-        r_today = _call("spark", ["events", "--today"])
-        if r_today.get("ok"):
-            sources_ok.append("spark:events:today")
-            today_events.extend(parse_events_output(str(r_today.get("output") or ""), default_date=today_iso)[:MAX_EVENTS_PER_DAY])
-        elif r_today.get("error"):
-            errors.append(f"spark events --today: {str(r_today['error'])[:80]}")
-
-        if include_tomorrow:
-            r_tom = _call("spark", ["events", "--tomorrow"])
-            if r_tom.get("ok"):
-                sources_ok.append("spark:events:tomorrow")
-                tomorrow_events.extend(
-                    parse_events_output(str(r_tom.get("output") or ""), default_date=tomorrow_iso)[:MAX_EVENTS_PER_DAY]
+        if include_week:
+            r_week = _call("spark", ["events", "--json", "--week"])
+            if r_week.get("ok"):
+                sources_ok.append("spark:events:week")
+                parsed = parse_events_output(str(r_week.get("output") or ""), default_date=today_iso, tz=zone)[:MAX_WEEK_EVENTS]
+                week_events.extend(parsed)
+                for ev in parsed:
+                    if ev.date_iso == today_iso:
+                        today_events.append(ev)
+                    elif ev.date_iso == tomorrow_iso:
+                        tomorrow_events.append(ev)
+                today_events = today_events[:MAX_EVENTS_PER_DAY]
+                tomorrow_events = tomorrow_events[:MAX_EVENTS_PER_DAY]
+            elif r_week.get("error"):
+                errors.append(f"spark events --week: {str(r_week['error'])[:80]}")
+        else:
+            r_today = _call("spark", ["events", "--json", "--today"])
+            if r_today.get("ok"):
+                sources_ok.append("spark:events:today")
+                today_events.extend(
+                    parse_events_output(str(r_today.get("output") or ""), default_date=today_iso, tz=zone)[:MAX_EVENTS_PER_DAY]
                 )
-            elif r_tom.get("error"):
-                errors.append(f"spark events --tomorrow: {str(r_tom['error'])[:80]}")
+            elif r_today.get("error"):
+                errors.append(f"spark events --today: {str(r_today['error'])[:80]}")
+
+            if include_tomorrow:
+                r_tom = _call("spark", ["events", "--json", "--tomorrow"])
+                if r_tom.get("ok"):
+                    sources_ok.append("spark:events:tomorrow")
+                    tomorrow_events.extend(
+                        parse_events_output(str(r_tom.get("output") or ""), default_date=tomorrow_iso, tz=zone)[:MAX_EVENTS_PER_DAY]
+                    )
+                elif r_tom.get("error"):
+                    errors.append(f"spark events --tomorrow: {str(r_tom['error'])[:80]}")
     elif "gws" in available:
-        days_arg = "2" if include_tomorrow else "1"
+        days_arg = "7" if include_week else ("2" if include_tomorrow else "1")
         r_cal = _call("gws", ["calendar", "+agenda", "--days", days_arg])
         if r_cal.get("ok"):
             sources_ok.append("gws:calendar")
-            parsed = parse_events_output(str(r_cal.get("output") or ""), default_date=today_iso)
+            parsed = parse_events_output(str(r_cal.get("output") or ""), default_date=today_iso, tz=zone)
+            if include_week:
+                week_events.extend(parsed[:MAX_WEEK_EVENTS])
             for ev in parsed:
                 if ev.date_iso == tomorrow_iso:
                     tomorrow_events.append(ev)
-                else:
+                elif ev.date_iso == today_iso or not include_week:
                     today_events.append(ev)
             today_events = today_events[:MAX_EVENTS_PER_DAY]
             tomorrow_events = tomorrow_events[:MAX_EVENTS_PER_DAY]
         elif r_cal.get("error"):
             errors.append(f"gws calendar: {str(r_cal['error'])[:80]}")
 
-    # 2. Recent inbox headers.
+    # 2. Recent + optionally unreplied inbox headers.
+    seen_mail: set[Tuple[str, str]] = set()
+
+    def _add_emails(batch: Sequence[EmailHeader], cap: int) -> None:
+        for em in batch:
+            key = (em.sender.lower(), em.subject.lower())
+            if key in seen_mail:
+                continue
+            seen_mail.add(key)
+            emails.append(em)
+            if len(emails) >= cap:
+                break
+
     if "spark" in available:
-        r_mail = _call("spark", ["emails", "--limit", str(MAX_EMAILS)])
+        if include_unreplied:
+            r_unrep = _call("spark", ["emails", "--json", "--filter", "is:unreplied newer_than:7d", "--limit", "25"])
+            if r_unrep.get("ok"):
+                sources_ok.append("spark:emails:unreplied")
+                _add_emails(parse_emails_output(str(r_unrep.get("output") or ""), mark_unreplied=True), 30)
+            elif r_unrep.get("error"):
+                errors.append(f"spark emails unreplied: {str(r_unrep['error'])[:80]}")
+        r_mail = _call("spark", ["emails", "--json", "--limit", str(MAX_EMAILS)])
         if r_mail.get("ok"):
             sources_ok.append("spark:emails")
-            emails.extend(parse_emails_output(str(r_mail.get("output") or ""))[:MAX_EMAILS])
+            _add_emails(parse_emails_output(str(r_mail.get("output") or "")), 35 if include_unreplied else MAX_EMAILS)
         elif r_mail.get("error"):
             errors.append(f"spark emails: {str(r_mail['error'])[:80]}")
     elif "gws" in available:
         r_mail = _call("gws", ["gmail", "+triage"])
         if r_mail.get("ok"):
             sources_ok.append("gws:gmail")
-            emails.extend(parse_emails_output(str(r_mail.get("output") or ""))[:MAX_EMAILS])
+            _add_emails(parse_emails_output(str(r_mail.get("output") or "")), MAX_EMAILS)
         elif r_mail.get("error"):
             errors.append(f"gws gmail: {str(r_mail['error'])[:80]}")
 
-    fp = compute_fingerprint(today_events, tomorrow_events, emails) if sources_ok else ""
+    fp = compute_fingerprint(today_events, tomorrow_events, emails, week_events=week_events) if sources_ok else ""
     return PrefetchSnapshot(
         today_events=tuple(today_events),
         tomorrow_events=tuple(tomorrow_events),
+        week_events=tuple(week_events),
         emails=tuple(emails),
         sources_ok=tuple(sources_ok),
         errors=tuple(errors),
@@ -483,4 +583,41 @@ def render_for_packet(snapshot: PrefetchSnapshot, *, max_chars: int = 1200) -> s
     text = "\n".join(lines)
     if len(text) > max_chars:
         text = text[: max(64, max_chars - 16)].rstrip() + "\n… [trimmed]"
+    return text
+
+
+def render_for_sweep(snapshot: PrefetchSnapshot, *, max_chars: int = 5000) -> str:
+    """Render this week's calendar + unreplied & recent inbox headers for Open Items extraction."""
+    if not snapshot.available:
+        return ""
+    lines: List[str] = []
+    cal_items = list(snapshot.week_events) or (list(snapshot.today_events) + list(snapshot.tomorrow_events))
+    if cal_items:
+        lines.append("--- Upcoming calendar (this week) ---")
+        for ev in cal_items[:MAX_WEEK_EVENTS]:
+            when = f"{ev.date_iso} {ev.start_text}".strip()
+            loc = f" @ {ev.location}" if (ev.location and ev.location.lower() not in ev.title.lower()) else ""
+            lines.append(f"- [{when}] {ev.title}{loc}")
+    if snapshot.emails:
+        unreplied = [em for em in snapshot.emails if em.unreplied]
+        other = [em for em in snapshot.emails if not em.unreplied]
+        if unreplied:
+            lines.append("--- Unreplied emails (last 7 days — check for replies owed, invoices, renewals, deadlines) ---")
+            for em in unreplied[:25]:
+                who = f"{em.sender}: " if em.sender else ""
+                when = f" ({em.received[:10]})" if em.received else ""
+                snip = f" — {em.snippet[:90]}" if em.snippet else ""
+                lines.append(f"- [unreplied] {who}{em.subject}{when}{snip}")
+        if other:
+            lines.append("--- Recent inbox emails ---")
+            for em in other[:20]:
+                who = f"{em.sender}: " if em.sender else ""
+                when = f" ({em.received[:10]})" if em.received else ""
+                snip = f" — {em.snippet[:90]}" if em.snippet else ""
+                lines.append(f"- {who}{em.subject}{when}{snip}")
+    if not lines:
+        return ""
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max(128, max_chars - 16)].rstrip() + "\n… [trimmed]"
     return text

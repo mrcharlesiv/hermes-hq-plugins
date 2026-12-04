@@ -367,9 +367,10 @@ def read_recent_chats(
     now_utc: Optional[datetime] = None,
     settle_minutes: float = 20.0,
     max_sessions: int = 12,
-    max_turns_per_session: int = 60,
-    max_total_messages: int = 160,
-    max_digest_chars: int = 9000,
+    max_turns_per_session: int = 80,
+    max_total_messages: int = 220,
+    max_digest_chars: int = 13_000,
+    bot_label: str = "",
 ) -> ChatScanBundle:
     """Read what is new in the person's recent chats (including `Bot Chat`), oldest first."""
     if state_db_path is None:
@@ -501,15 +502,29 @@ def read_recent_chats(
                     continue
 
                 # Settle check on HUMAN timestamps only, so frequent cron notices in Bot Chat never starve it.
+                # If ALL unread human turns are fresh, wait for the conversation to settle; otherwise
+                # (e.g. a long-running Bot Chat with older unread history + a fresh message), scan all
+                # settled turns BEFORE the first fresh human turn now and leave only the fresh tail waiting!
                 newest_human = max(human_timestamps)
                 if settle_minutes > 0.0 and newest_human > settle_ts:
-                    # Also check if there are older completed human turns in a busy chat we shouldn't starve forever?
-                    # If the newest human message itself is fresh (< settle_minutes), wait one pass for it to settle.
+                    if min(human_timestamps) > settle_ts:
+                        waiting += 1
+                        continue
+                    first_fresh_idx = next(
+                        (i for i, r in enumerate(parsed_rows) if r[5] and r[3] > settle_ts),
+                        len(parsed_rows),
+                    )
+                    parsed_rows = parsed_rows[:first_fresh_idx]
+                    has_extra_rows = False
                     waiting += 1
-                    continue
+                    settled_human_ts = [r[3] for r in parsed_rows if r[5]]
+                    if not settled_human_ts:
+                        continue
+                    newest_human = max(settled_human_ts)
 
                 dt_label = datetime.fromtimestamp(max(activity_ts, newest_human), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-                header = f"--- Chat ({source}, {dt_label})" + (f": {title[:80]}" if title else "") + " ---"
+                chat_prefix = f"Teammate @{bot_label} chat" if bot_label else "Chat"
+                header = f"--- {chat_prefix} ({source}, {dt_label})" + (f": {title[:80]}" if title else "") + " ---"
                 kept_lines: List[str] = []
                 session_turns: List[ScannedTurn] = []
                 section_len = len(header) + 1

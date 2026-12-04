@@ -329,7 +329,13 @@ def extract_from_prefetch(
         return []
     now_utc = now_utc or policy.utc_now()
     candidates: List[WatchCandidate] = []
-    for ev in list(getattr(snapshot, "today_events", ())) + list(getattr(snapshot, "tomorrow_events", ())):
+    seen_ev: set[Tuple[str, str, str]] = set()
+    all_evs = list(getattr(snapshot, "today_events", ())) + list(getattr(snapshot, "tomorrow_events", ())) + list(getattr(snapshot, "week_events", ()))
+    for ev in all_evs:
+        ekey = (ev.date_iso, ev.start_text, ev.title.lower())
+        if ekey in seen_ev:
+            continue
+        seen_ev.add(ekey)
         ev_text = ev.title if (not ev.location or ev.location.lower() in ev.title.lower()) else f"{ev.title} {ev.location}"
         candidates.extend(
             extract_from_text(
