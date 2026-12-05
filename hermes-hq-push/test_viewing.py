@@ -140,5 +140,92 @@ class Viewing(unittest.TestCase):
         self.assertEqual(self.dispatcher.deliver(self.reply(session="chat-b", profile="ivy")), 2)
 
 
+class ReadClearsElsewhere(unittest.TestCase):
+    """[read] App issue 784: a reply alert read on one device leaves the others' Notification Center."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        self.store = push.Store(self.root / "devices.db")
+        self.sender = FakeSender()
+        self.dispatcher = push.Dispatcher(self.store, sender_factory=lambda: self.sender)
+        self.dispatcher.lineage = FakeLineage({})
+        for name in ("phone-0001", "mac-00001", "ipad-0001"):
+            self.store.upsert(push.Device(name, secrets.token_hex(32), "production", push.TOPIC, "*", {}, True, ""))
+        self.reads = []
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def alert(self, session="chat-a", profile="otto"):
+        return self.dispatcher.deliver(push.Push("turnDone", session=session, profile=profile, sender="Otto", text="Done."))
+
+    def view(self, device, session="chat-a", profile="otto", now=None):
+        push.set_viewing(self.root, device, session, profile, now=now, submit=self.reads.append)
+
+    def test_opening_an_alerted_chat_tells_every_other_device(self):
+        self.assertEqual(self.alert(), 3)
+        self.view("mac-00001")
+        self.assertEqual(len(self.reads), 1)
+        read = self.reads[0]
+        self.assertEqual((read.kind, read.session, read.profile, read.settled, read.skip),
+                         ("read", "chat-a", "otto", True, "mac-00001"))
+        self.sender.sent.clear()
+        self.assertEqual(self.dispatcher.deliver(read), 2)
+        self.assertEqual(sorted(d for d, _ in self.sender.sent), ["ipad-0001", "phone-0001"])
+        payload = read.payload()
+        self.assertEqual(payload["aps"], {"content-available": 1})
+        self.assertEqual(payload["dispatch"]["kind"], "read")
+        self.assertEqual(payload["dispatch"]["session"], "chat-a")
+
+    def test_once_per_alert_not_per_heartbeat_or_device(self):
+        self.alert()
+        self.view("mac-00001")
+        self.view("mac-00001")                   # the heartbeat while it stays on screen
+        self.view("phone-0001")                  # read again on another device: nothing left to clear
+        self.assertEqual(len(self.reads), 1)
+        self.alert(session="chat-b")             # while the Mac shows chat-a, another chat's reply alerts
+        self.view("mac-00001", session="chat-b")
+        self.assertEqual([r.session for r in self.reads], ["chat-a", "chat-b"])
+
+    def test_no_alert_sent_nothing_to_clear(self):
+        self.view("mac-00001")
+        self.view("mac-00001", session="chat-b")
+        self.assertEqual(self.reads, [])
+        push.set_viewing(self.root, "mac-00001", "chat-a", "otto", submit=self.reads.append)
+        self.assertEqual(self.dispatcher.deliver(self.reply_while_viewed()), 0)
+        self.view("phone-0001")
+        self.assertEqual(self.reads, [], "a reply nobody was alerted for leaves nothing to clear")
+
+    def reply_while_viewed(self):
+        return push.Push("turnDone", session="chat-a", profile="otto", sender="Otto", text="Done.")
+
+    def test_another_bots_chat_of_the_same_id_is_its_own(self):
+        self.alert(profile="ivy")
+        self.view("mac-00001", profile="otto")
+        self.assertEqual(self.reads, [])
+        self.view("mac-00001", profile="ivy")
+        self.assertEqual(len(self.reads), 1)
+
+    def test_old_marks_run_out(self):
+        self.store.note_alerted("chat-a", "otto", now=1000.0)
+        self.view("mac-00001", now=1000.0 + push.ALERTED_KEEP + 1)
+        self.assertEqual(self.reads, [])
+
+    def test_coming_back_after_leaving_counts_again(self):
+        self.alert()
+        self.view("phone-0001")
+        push.clear_viewing(self.root, "phone-0001")   # the app went to the background
+        self.alert()
+        self.view("phone-0001")                        # back on the same chat
+        self.assertEqual(len(self.reads), 2)
+
+    def test_a_failing_read_push_never_fails_the_report(self):
+        self.alert()
+        def broken(_):
+            raise RuntimeError("boom")
+        self.assertEqual(push.set_viewing(self.root, "mac-00001", "chat-a", "otto", submit=broken)["ok"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

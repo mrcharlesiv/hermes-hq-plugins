@@ -189,6 +189,10 @@ class Store:
             # [viewing] 0.9.66: the chat a device has on screen, in front of its person, right now (one row per device).
             db.execute("""create table if not exists viewing (
                 device_id text primary key, session text not null, profile text not null, expires_at real not null)""")
+            # [read] Chats whose reply alert went out and nobody has read since (a chat coming on screen clears them
+            # from the other devices; app issue 784).
+            db.execute("""create table if not exists alerted (
+                session text not null, profile text not null, at real not null, primary key (session, profile))""")
             db.execute("create index if not exists live_session on live (session)")
             db.execute("create index if not exists live_profile on live (profile)")
 
@@ -216,10 +220,30 @@ class Store:
     # and is written again while the chat stays in front, so a device that sleeps, crashes or walks away stops
     # counting by itself.
 
-    def set_viewing(self, device_id: str, session: str, profile: str, expires_at: float) -> None:
+    def set_viewing(self, device_id: str, session: str, profile: str, expires_at: float,
+                    now: float | None = None) -> tuple | None:
+        """Writes the row; returns the (session, profile) this device was still showing before, if any."""
         with closing(self._db()) as db, db:
+            before = db.execute("select session, profile from viewing where device_id = ? and expires_at > ?",
+                                (device_id, time.time() if now is None else now)).fetchone()
             db.execute("insert or replace into viewing (device_id, session, profile, expires_at) values (?,?,?,?)",
                        (device_id, session, profile, expires_at))
+            return tuple(before) if before else None
+
+    # [read] A reply alert went out for this chat (note_alerted); the first device to show it afterwards takes the
+    # mark (take_alerted), and the others are told to clear it. Marks older than ALERTED_KEEP no longer matter.
+
+    def note_alerted(self, session: str, profile: str, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with closing(self._db()) as db, db:
+            db.execute("delete from alerted where at <= ?", (now - ALERTED_KEEP,))
+            db.execute("insert or replace into alerted (session, profile, at) values (?,?,?)", (session, profile, now))
+
+    def take_alerted(self, session: str, profile: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with closing(self._db()) as db, db:
+            return db.execute("delete from alerted where session = ? and profile = ? and at > ?",
+                              (session, profile, now - ALERTED_KEEP)).rowcount > 0
 
     def clear_viewing(self, device_id: str) -> bool:
         with closing(self._db()) as db, db:
@@ -385,9 +409,12 @@ def check_activity_id(activity_id: str) -> None:
 
 
 VIEWING_TTL = (5.0, 120.0)   # the shortest and longest a device may ask its row to live, in seconds
+ALERTED_KEEP = 7 * 86400.0    # [read] how long a chat's unread alert is remembered for clearing elsewhere
+_readers: dict = {}           # [read] this process's Dispatcher per data folder, for the silent "read" pushes
 
 
-def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, now: float | None = None) -> dict:
+def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, now: float | None = None,
+                submit: Callable | None = None) -> dict:
     """PUT /viewing/<device> (or WS /viewing/<device>): this device has `session` (the chat's stored id, or '*' for
     all chats while actively using desktop) of bot `profile` (or '*' for all bots) on screen, in front of its person,
     for the next `ttl` seconds; the app says so again while that stays true. Any signed-in device may say it,
@@ -401,7 +428,23 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
             or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl)):
         raise RouteError(400, "Invalid viewing report.")
     ttl = min(max(float(ttl), VIEWING_TTL[0]), VIEWING_TTL[1])
-    Store(root / "devices.db").set_viewing(device_id, session, profile, (time.time() if now is None else now) + ttl)
+    store = Store(root / "devices.db")
+    at = time.time() if now is None else now
+    before = store.set_viewing(device_id, session, profile, at + ttl, now=at)
+    # [read] The chat just came on this screen (not a heartbeat of one already there) and a reply alert for it went
+    # out unread: every other device takes that alert out of its Notification Center (app issue 784). Silent, sealed
+    # like a settled approval; a device that doesn't know "read" only wakes for a moment.
+    if session != "*" and profile != "*" and before != (session, profile):
+        try:
+            if store.take_alerted(session, profile, now=at):
+                if submit is None:
+                    reader = _readers.get(str(root))
+                    if reader is None:
+                        reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
+                    submit = reader.submit
+                submit(Push("read", session=session, profile=profile, settled=True, skip=device_id))
+        except Exception as error:  # clearing elsewhere is a nicety: the report itself still counts
+            log.info(f"{NAME} read push failed (%s)", type(error).__name__)
     return {"ok": True, "ttl": ttl}
 
 
@@ -596,6 +639,7 @@ class Push:
     outside: str = ""  # the other app a chat runs in (OUTSIDE_LABELS key): only devices that asked for "outside"
     ask: str = ""      # an "input" alert's prompt (ASKS): what the bot is waiting for
     to: str = ""       # only this device (a Device Access wake-up goes to the phone the request is for)
+    skip: str = ""     # [read] every device but this one (the one the chat was read on)
     queued: float = 0.0  # when the Dispatcher took it (its clock): a reply alert too late to matter isn't retried
 
     def payload(self, previews: bool = True, account: str = "") -> dict:
@@ -1586,12 +1630,18 @@ class Dispatcher:
         for device in self.store.devices():
             if (device.topic != TOPIC or device.profile not in ("*", push.profile)
                     or not device.wants(push.kind) or (push.outside and not device.wants("outside"))
-                    or (only and device.device_id != only) or (push.to and device.device_id != push.to)):
+                    or (only and device.device_id != only) or (push.to and device.device_id != push.to)
+                    or (push.skip and device.device_id == push.skip)):
                 continue
             # Registered before relay mode, without a key: the relay takes only sealed alerts.
             if isinstance(sender, Relay) and not device.seal:
                 continue
             sent += self._send(sender, device, push, attempt)
+        if sent and push.kind == "turnDone" and push.session and not push.settled:
+            try:  # [read] so the first device to show the chat can clear this alert from the others
+                self.store.note_alerted(push.session, push.profile)
+            except Exception as error:
+                log.info(f"{NAME} alerted mark failed (%s)", type(error).__name__)
         return sent
 
     def being_read(self, push: Push) -> bool:
