@@ -1116,13 +1116,41 @@ _CHAT_SOURCES = ", ".join(f"'{source}'" for source in sorted(APP_PLATFORMS | set
 _APP_REPLY = f"""m.role = 'assistant' AND COALESCE(m.content, '') != ''
     AND s.source IN ({_CHAT_SOURCES}) AND json_extract(s.model_config, '$._delegate_from') IS NULL"""
 _REPLIES_SQL = f"""SELECT m.id, m.session_id, m.content, s.source FROM messages m JOIN sessions s ON s.id = m.session_id
-  WHERE m.id > ? AND m.id <= ? AND m.finish_reason = 'stop' AND {_APP_REPLY}
+  WHERE m.id > ? AND m.id <= ? AND m.finish_reason = 'stop' AND {_APP_REPLY} {{replay}}
   ORDER BY m.id"""
 # The same rows by how they ended (Health's replyRows), and the ones not ended yet (rechecked: see ReplyWatcher).
 _ENDINGS_SQL = f"""SELECT COALESCE(m.finish_reason, 'none'), COUNT(*) FROM messages m JOIN sessions s ON s.id = m.session_id
-  WHERE m.id > ? AND m.id <= ? AND {_APP_REPLY} GROUP BY 1"""
+  WHERE m.id > ? AND m.id <= ? AND {_APP_REPLY} {{replay}} GROUP BY 1"""
 _OPEN_SQL = f"""SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id
-  WHERE m.id > ? AND m.id <= ? AND m.finish_reason IS NULL AND {_APP_REPLY}"""
+  WHERE m.id > ? AND m.id <= ? AND m.finish_reason IS NULL AND {_APP_REPLY} {{replay}}"""
+
+
+def reply_history_filter(db: sqlite3.Connection, cutoff: float) -> tuple[str, tuple]:
+    """Compaction reissues the retained tail with fresh row ids, but its original epoch timestamps.
+
+    In-place compaction keeps archived originals; rotating compaction keeps them in an ancestor session
+    (Hermes v0.23.5: agent/conversation_compression.py and persistence/sqlite/conversation/_store/messages.py).
+    Neither `active` nor `compacted` marks the *copy*. Match earlier occurrences even when inactive, and
+    reject stale timestamps even if the originals were deleted. No timestamp column/value: legacy behavior.
+    The age budget covers ReplyWatcher's entire pending window plus a minute for polling/scheduling.
+    Apply this to Health and live-card endings too: replayed history did not finish a new turn.
+    """
+    if "timestamp" not in {row[1] for row in db.execute("PRAGMA table_info(messages)")}:
+        return "", ()
+    sessions = "old.session_id = m.session_id"
+    if "parent_session_id" in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}:
+        # UNION (not UNION ALL) also terminates if a malformed lineage contains a cycle.
+        sessions = """old.session_id IN (
+            WITH RECURSIVE lineage(id) AS (
+                SELECT m.session_id UNION
+                SELECT s.parent_session_id FROM sessions s JOIN lineage l ON s.id = l.id
+                WHERE s.parent_session_id IS NOT NULL
+            ) SELECT id FROM lineage)"""
+    return f"""AND (typeof(m.timestamp) NOT IN ('integer', 'real') OR (
+        m.timestamp >= ? AND NOT EXISTS (
+            SELECT 1 FROM messages old WHERE {sessions} AND old.id < m.id
+            AND old.role = m.role AND old.content = m.content AND old.timestamp = m.timestamp
+        )))""", (cutoff,)
 
 
 # A reply that is only Hermes's "[SILENT]" (a bot that read a scheduled job's or another bot's message and has nothing
@@ -1383,15 +1411,18 @@ class ReplyWatcher:
                     since = self.seen[path]
                     rows, endings, unended = [], [], []
                     rooms: set[str] = set()
+                    replay, replay_params = reply_history_filter(db, time.time() - self.RECHECK_S - 60.0)
                     if newest > since:
-                        rows = db.execute(_REPLIES_SQL, (since, newest)).fetchall()
-                        endings = db.execute(_ENDINGS_SQL, (since, newest)).fetchall()
-                        unended = [row[0] for row in db.execute(_OPEN_SQL, (since, newest))]
+                        params = (since, newest, *replay_params)
+                        rows = db.execute(_REPLIES_SQL.format(replay=replay), params).fetchall()
+                        endings = db.execute(_ENDINGS_SQL.format(replay=replay), params).fetchall()
+                        unended = [row[0] for row in db.execute(_OPEN_SQL.format(replay=replay), params)]
                     if pending:
                         marks = ",".join("?" * len(pending))
                         rows += db.execute(f"SELECT m.id, m.session_id, m.content, s.source FROM messages m"
                                            f" JOIN sessions s ON s.id = m.session_id WHERE m.id IN ({marks})"
-                                           " AND m.finish_reason = 'stop' ORDER BY m.id", tuple(pending)).fetchall()
+                                           f" AND m.finish_reason = 'stop' {replay} ORDER BY m.id",
+                                           (*pending, *replay_params)).fetchall()
                     self.seen[path] = max(since, newest)
                     passes = sorted({session for _, session, content, _ in rows if room_pass(content)})
                     if passes:
