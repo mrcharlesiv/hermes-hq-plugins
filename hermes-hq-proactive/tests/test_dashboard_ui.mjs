@@ -704,9 +704,9 @@ test("the status line says the most pressing thing, in a fixed order", async () 
   assert.equal(got.line, "Checking in now in this bot's chat…");
   assert.match(got.dot, /is-pulse/);
 
-  // 4. Then a look through recent chats.
+  // 4. Then scanning recent chats.
   got = await status((data) => { everything(data); data.status.brief_job = "on"; data.status.last_checkin.outcome = "said"; });
-  assert.equal(got.line, "Looking through recent chats…");
+  assert.equal(got.line, "Scanning recent chats…");
   assert.match(got.dot, /is-pulse/);
 
   // 5. Then quiet hours.
@@ -768,18 +768,20 @@ test("Details explains a check-in that could not be scheduled, and tries again",
 test("Today on a phone: what needs you first, in a fixed order", async () => {
   const ui = await mount(overviewOn());
   const page = text(byRole(ui.tree, "tabpanel")[0]);
-  const order = ["Last looked just now", "Waiting for you", "Coming up in the next check-in", "Sent to Tasks › Ideas", "Tasks it offered", "Recent check-ins"];
+  const order = ["Chats scanned just now", "Waiting for you", "Coming up in the next check-in", "Sent to Tasks › Ideas", "Tasks it offered", "Recent check-ins"];
   const at = order.map((part) => page.indexOf(part));
   assert.equal(at.every((idx) => idx !== -1), true, JSON.stringify(at));
   assert.deepEqual(at.slice().sort((a, b) => a - b), at);
   assert.equal(byClass(ui.tree, "hq-pro-pulse").length, 1);
   assert.equal(byClass(ui.tree, "hq-pro-cols").length, 0);
 
-  // The first card: when it last looked, what it saw, and the two things you can ask for.
+  // The first card: when chats were last scanned, what it saw, and one clear check-in button.
   const pulse = byClass(ui.tree, "hq-pro-pulse")[0];
-  assert.match(text(pulse), /Last looked just now Read 4 new messages in 1 chat/);
+  assert.match(text(pulse), /Chats scanned just now Read 4 new messages in 1 chat/);
   assert.ok(button(pulse, "Check In Now"));
-  assert.ok(button(pulse, "Look Now"));
+  assert.equal(button(pulse, "Look Now"), undefined, "no second competing button beside Check In Now");
+  assert.equal(button(pulse, "Scan Chats"), undefined, "chat scan lives in Schedule and Open Items");
+  assert.match(text(pulse), /Checks connected apps and posts in this bot's chat\./);
   assert.ok(labelled(pulse, "What the next check-in will see"));
   assert.equal(byClass(pulse, "hq-pro-flag").length, 0, "no warning chip when nothing is wrong");
 
@@ -824,8 +826,12 @@ test("Today on a wide page: the list, and a schedule card that stays beside it",
   assert.match(side, /Quiet hours 10[:.]00\s?(PM)? – 8[:.]00/);
   assert.match(side, /Messages today 1 of 3/);
   assert.ok(button(aside, "Check In Now"));
-  assert.ok(button(aside, "Look Now"));
+  assert.equal(button(aside, "Look Now"), undefined);
+  assert.match(side, /Checks connected apps and posts in this bot's chat\./);
   assert.match(side, /What the next check-in will see/);
+  assert.match(side, /Chat scan Recent chats Scanned just now · Read 4 new messages in 1 chat/);
+  assert.ok(button(aside, "Scan Chats"));
+  assert.match(side, /Quietly updates open items from your 1:1 chats without messaging you\./);
   assert.match(side, /Recent check-ins All activity Morning check-in just now Posted · 1 task · 3 things read/);
   noJargon(ui.tree, "today, wide");
 });
@@ -954,20 +960,34 @@ test("a task it offered: Hide, or mark it already started; only that card waits"
   assert.deepEqual(other.sent("POST", "/tasks/").map((call) => call.route), ["/tasks/pt-1111111111/start"]);
 });
 
-test("Check In Now starts one; Look Now looks, then says what it saw", async () => {
+test("Check In Now starts one; Scan Chats in Schedule scans chats and says what it saw", async () => {
   const ui = await mount(overviewOn());
   await press(ui, button(ui.tree, "Check In Now"), "Check In Now");
   assert.equal(ui.sent("POST", "/checkin").length, 1);
   assert.match(text(snack(ui.tree)), /Check-in started\. Look in this bot's chat\./);
 
-  await press(ui, button(ui.tree, "Look Now"), "Look Now");
+  await press(ui, labelled(ui.tree, "Schedule details"), "the first card");
+  const sheet = dialog(ui.tree);
+  assert.match(text(sheet), /Chat scan Recent chats Scanned just now/);
+  await press(ui, button(sheet, "Scan Chats"), "Scan Chats");
   assert.equal(ui.sent("POST", "/sweep").length, 1);
-  assert.match(text(byClass(ui.tree, "hq-pro-status")[0]), /Looking through recent chats…/);
+  assert.match(text(byClass(ui.tree, "hq-pro-status")[0]), /Scanning recent chats…/);
   assert.match(text(byClass(ui.tree, "hq-pro-pulse")[0]), /This can take a minute/);
   await ui.tick(900);
   assert.equal(ui.sent("GET", "/sweep").length, 1);
   assert.match(text(snack(ui.tree)), /Read 2 new messages, nothing new\./);
   assert.match(text(byClass(ui.tree, "hq-pro-status")[0]), /^On · /);
+});
+
+test("Open Items offers a quiet Scan chats now link right under the list", async () => {
+  const ui = await mount(overviewOn(), { tab: "loops" });
+  const scan = button(ui.tree, "Scan chats now");
+  assert.ok(scan);
+  await press(ui, scan, "Scan chats now");
+  assert.equal(ui.sent("POST", "/sweep").length, 1);
+  assert.ok(button(ui.tree, "Scanning recent chats…").props.disabled);
+  await ui.tick(900);
+  assert.match(text(snack(ui.tree)), /Read 2 new messages, nothing new\./);
 });
 
 test("a check-in being written is watched until it is done", async () => {
@@ -1721,7 +1741,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.7.0-beta.2");
+  assert.equal(version, "0.7.0-beta.3");
 });
 
 test("Settings & Watches 0.7.0: night-before look, auto horizon watches, and budget activity in plain words", async () => {
