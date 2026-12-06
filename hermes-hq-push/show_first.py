@@ -5,12 +5,13 @@
    - It counts as shown once the bot's own words carry ``MEDIA:`` or ``::preview``, or ``desktop_preview`` opens it.
    - A ``clarify`` while a counted picture is unshown is held once so the bot posts the picture first.
 
-2. Context & explanations (0.9.91):
-   - When a turn is a bot-to-bot or background continuation (``Message from 🤖``, ``[IMPORTANT: Background``,
-     ``[ASYNC DELEGATION`` in ``user_message`` or ``conversation_history``), or runs ``message_agent`` /
-     ``delegate_task``, or asks about an unexplained disagreement / ``Explain…`` choice, ``clarify`` is held once so
-     the bot writes the context first; ``take_gateway_context`` also hands that text to ``gateway_logins`` so a
-     gateway turn (which doesn't stream interim bubbles to the app) carries the explanation right on the card.
+2. Context & explanations (0.9.91, broadened to every clarify in 0.9.95):
+   - Every ``clarify`` call requires visible plain-text context in the current turn first (at least ``PROSE_MIN_CHARS``
+     excluding hidden ``<think>``/``<REASONING_SCRATCHPAD>`` blocks and ``MEDIA:`` lines), and any non-passive work
+     tool (``web_search``, ``web_extract``, ``terminal``, ``read_file``, ``browser_*``, ``message_agent``,
+     ``delegate_task``, etc.) clears ``explained_since_work`` so findings gathered mid-turn must be explained before
+     opening a ``clarify`` card. ``take_gateway_context`` also hands that text to ``gateway_logins`` so a gateway turn
+     (which doesn't stream interim bubbles to the app) carries the explanation right on the card.
    - When the person skips a ``clarify`` card, taps **Explain first** / answers asking to explain, or sends a chat
      message asking for context, ``no_clarify_this_turn`` blocks **every** ``clarify`` call for the rest of that turn
      so the bot finishes with a plain-text explanation in chat and leaves the composer uncovered.
@@ -33,8 +34,24 @@ _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tiff", "
 # Pictures the person sent or a cache made, not something the bot drew for them.
 _THEIRS = (".dispatch-attachments", "/attachments/", "/image_cache/", "/images/", "/audio_cache/", "/composer-pastes/")
 _SHOWN_MARKS = ("MEDIA:", "::preview")
-_CONTEXT_TOOLS = {"message_agent", "delegate_task"}
+# Tools that only inspect tool schemas or render cards/previews directly to the user: running one after the bot
+# already wrote context does not gather unseen findings that would require another explanation before clarify.
+_NON_WORK_TOOLS = frozenset({
+    "clarify",
+    "tool_search",
+    "tool_describe",
+    "desktop_preview",
+    "show_products",
+    "show_flights",
+    "show_hotels",
+    "draft_message",
+    "ask_to_act",
+})
 _HANDOFF_PREFIXES = ("Message from 🤖", "[IMPORTANT: Background", "[ASYNC DELEGATION")
+_HIDDEN_REASONING_RE = re.compile(
+    r"<(?:think|REASONING_SCRATCHPAD)>.*?(?:</(?:think|REASONING_SCRATCHPAD)>|$)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 _EXPLAIN_ASK_RE = re.compile(
     r"\b("
@@ -60,7 +77,7 @@ _lock = threading.Lock()
 _turns: dict[str, dict] = {}
 
 
-def _new_state(*, needs_explanation: bool = False, explained_since_work: bool = True,
+def _new_state(*, needs_explanation: bool = False, explained_since_work: bool = False,
                no_clarify_this_turn: bool = False) -> dict:
     return {
         "unseen": [],
@@ -132,8 +149,9 @@ def _msg_text(message) -> str:
 
 
 def _clean_prose(text: str) -> str:
+    visible = _HIDDEN_REASONING_RE.sub("", text)
     kept = []
-    for line in text.splitlines():
+    for line in visible.splitlines():
         s = line.strip()
         if not s or s.startswith("MEDIA:") or s.startswith("::preview") or s == "[SILENT]":
             continue
@@ -195,8 +213,8 @@ def _needs_upfront_context(args: dict) -> bool:
 
 
 def note_turn(session_id, user_message=None, conversation_history=None) -> None:
-    """A new turn: clear per-turn image state, and arm context enforcement if the person asked to explain or unseen
-    bot/background work happened since the last explanation."""
+    """A new turn: clear per-turn image state, require context before any clarify call, and arm explanation-only
+    enforcement if the person asked to explain."""
     sid = str(session_id or "")
     with _lock:
         if user_message is None and conversation_history is None:
@@ -207,10 +225,9 @@ def note_turn(session_id, user_message=None, conversation_history=None) -> None:
         prior_needs = bool(_turns.get(sid, {}).get("needs_explanation"))
         asked_now = user_asks_explanation(user_message)
         needs = prior_needs or asked_now
-        unseen_work = _is_handoff(user_message) or unseen_history_work(conversation_history)
         _turns[sid] = _new_state(
             needs_explanation=needs,
-            explained_since_work=not (needs or unseen_work),
+            explained_since_work=False,
             no_clarify_this_turn=asked_now,
         )
 
@@ -290,6 +307,7 @@ def note_clarify_result(session_id, result) -> str | None:
         if sid:
             s = _state(sid)
             s["spoken"] = False
+            s["explained_since_work"] = False
             s["held_context"] = False
             s["last_prose"] = ""
             if cancelled or asked_explain:
@@ -314,16 +332,19 @@ def note_clarify_result(session_id, result) -> str | None:
 
 
 def check(tool_name, args, session_id) -> dict | None:
-    """The plugin's pre_tool_call: note pictures and bot/helper work; hold clarify when its picture or context hasn't
-    been shown yet, and block any repeat clarify in a turn where the person asked to explain or skipped."""
+    """The plugin's pre_tool_call: note pictures and work tools; hold clarify when its picture or context hasn't
+    been shown in chat yet, and block any repeat clarify in a turn where the person asked to explain or skipped."""
     sid = str(session_id or "")
     raw_args = args
     args = args if isinstance(args, dict) else {}
     with _lock:
         if tool_name == "vision_analyze":
+            s = _state(sid)
+            if sid:
+                s["explained_since_work"] = False
             path = made_by_bot(args.get("image_url"))
             if path:
-                unseen = _state(sid)["unseen"]
+                unseen = s["unseen"]
                 if path in unseen:
                     unseen.remove(path)
                 unseen.append(path)
@@ -331,25 +352,24 @@ def check(tool_name, args, session_id) -> dict | None:
         if tool_name == "desktop_preview":
             _state(sid)["unseen"].clear()
             return None
-        if tool_name in _CONTEXT_TOOLS:
-            if sid:
-                _state(sid)["explained_since_work"] = False
-            return None
         if tool_name != "clarify":
+            if sid and tool_name not in _NON_WORK_TOOLS:
+                _state(sid)["explained_since_work"] = False
             return None
 
         s = _state(sid)
         if s["unseen"]:
             if not s["held"]:
                 s["held"] = True
+                s["held_context"] = True
                 paths = list(reversed(s["unseen"]))[:MAX_PATHS]
                 s["unseen"].clear()
                 lines = "\n".join(f"MEDIA:{p}" for p in paths)
                 return {"action": "block", "message": (
                     "Question not shown yet. You made a picture for this but the person hasn't seen it: the question card "
-                    "can't show pictures, and nothing you've written this turn posts it. Write a short message with the "
-                    "picture first (one line per picture, exactly as below, dropping any that don't belong to this choice), "
-                    "then call clarify again.\n" + lines)}
+                    "can't show pictures, and nothing you've written this turn posts it. Write a short plain-text message "
+                    "explaining the options along with the picture first (one line per picture, exactly as below, dropping "
+                    "any that don't belong to this choice), then call clarify again.\n" + lines)}
             s["unseen"].clear()
 
         if not sid or not isinstance(raw_args, dict) or not _questions_list(args):
@@ -371,11 +391,12 @@ def check(tool_name, args, session_id) -> dict | None:
                 "Write a clear plain-text message in chat explaining the background and what each option means before "
                 "calling clarify again.")}
 
-        if (not s["explained_since_work"]) or (not s["spoken"] and _needs_upfront_context(args)):
+        if (not s["spoken"]) or (not s["explained_since_work"]):
             s["held_context"] = True
             return {"action": "block", "message": (
-                "Context not shown yet. The person hasn't seen the background or what the options mean — the question "
-                "card only shows the short prompt and choice labels. Write a short plain-text message in chat first "
-                "explaining what you found and the trade-offs (never offer 'Explain to me' as a choice), then call "
-                "clarify for their decision.")}
+                "Context not shown yet. Always give brief context in chat before asking a question — the question "
+                "card only shows the short prompt and choice labels, so the person can't tell what you found or what "
+                "they're agreeing to. Write a short plain-text message in your reply first explaining the background, "
+                "what you found or propose, and what the options mean (never offer 'Explain to me' as a choice), then "
+                "call clarify for their decision.")}
         return None
