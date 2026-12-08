@@ -132,6 +132,13 @@ else:
     asks = importlib.util.module_from_spec(_asks_spec)
     sys.modules["hermes_hq_asks"] = asks
     _asks_spec.loader.exec_module(asks)
+if "hermes_hq_alerts" in sys.modules:   # [alerts] one copy for this process: the tool and the route share it
+    alerts = sys.modules["hermes_hq_alerts"]
+else:
+    _alerts_spec = importlib.util.spec_from_file_location("hermes_hq_alerts", Path(__file__).with_name("alerts.py"))
+    alerts = importlib.util.module_from_spec(_alerts_spec)
+    sys.modules["hermes_hq_alerts"] = alerts
+    _alerts_spec.loader.exec_module(alerts)
 if "hermes_hq_shopping" in sys.modules:   # one copy for this process: the tools, the answers and the route share it
     shopping = sys.modules["hermes_hq_shopping"]
 else:
@@ -342,13 +349,22 @@ def pre_llm_call(platform="", parent_session_id="", user_message=None, conversat
     except Exception:
         log.debug("hermes-hq-push: goals turn not noted")
     if not _serves_app_sessions():
-        # [asks] A job's report handed to a Bot Chat (a gateway turn): ask with the card, not in text.
+        # [asks] / [alerts] A job's report handed to a Bot Chat (a gateway turn): use cards, not plain text.
+        job_notes = []
         try:
             note = asks.job_note(user_message, data_dir=push.data_dir(), in_app_chat=_in_app_chat())
             if note:
-                return {"context": note}
+                job_notes.append(note)
         except Exception:
             log.debug("hermes-hq-push: job ask note skipped", exc_info=True)
+        try:
+            note = alerts.job_note(user_message, data_dir=push.data_dir(), in_app_chat=_in_app_chat())
+            if note:
+                job_notes.append(note)
+        except Exception:
+            log.debug("hermes-hq-push: job alert note skipped", exc_info=True)
+        if job_notes:
+            return {"context": " ".join(job_notes)}
     # Only turns ``hermes serve`` runs: a card asked from a turn the messaging gateway runs in an app chat (another
     # bot's message, a job's hand-off) can't reach the app and comes back undelivered. [tasks] The same restriction
     # keeps the Tasks note out of cron runs and hand-offs: only a conversation with the user adds it.
@@ -372,6 +388,13 @@ def pre_llm_call(platform="", parent_session_id="", user_message=None, conversat
             notes.append(note)
     except Exception:
         log.debug("hermes-hq-push: show-cards note skipped", exc_info=True)
+    try:  # [alerts] 0.9.96: external message alerts go in notify_message with a verbatim message preview + bot note
+        note = alerts.context_for(data_dir=push.data_dir(), platform=platform, parent_session_id=parent_session_id,
+                                  user_message=user_message, conversation_history=conversation_history)
+        if note:
+            notes.append(note)
+    except Exception:
+        log.debug("hermes-hq-push: alert-cards note skipped", exc_info=True)
     try:
         note = tasks.context_for(store=_tasks_store(), profile=_profile(), platform=platform,
                                  parent_session_id=parent_session_id, user_message=user_message,
@@ -981,6 +1004,13 @@ def _ask_tool(ctx):
         log.warning("hermes-hq-push: ask_to_act tool not registered", exc_info=True)
 
 
+def _alert_tool(ctx):
+    try:
+        alerts.register_tool(ctx, push.data_dir, _in_app_chat)
+    except Exception:
+        log.warning("hermes-hq-push: notify_message tool not registered", exc_info=True)
+
+
 def _shopping_tools(ctx):
     try:
         shopping.register_tool(ctx, push.data_dir, _serves_app_sessions)
@@ -1031,6 +1061,7 @@ def register(ctx):
     _shopping_tools(ctx)
     _travel_tools(ctx)
     _ask_tool(ctx)
+    _alert_tool(ctx)
     _dashboard_skill(ctx)
     _task_page_skill(ctx)
     _goal_page_skill(ctx)

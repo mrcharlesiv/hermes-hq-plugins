@@ -91,6 +91,13 @@ else:
     asks = importlib.util.module_from_spec(_asks_spec)
     sys.modules["hermes_hq_asks"] = asks
     _asks_spec.loader.exec_module(asks)
+if "hermes_hq_alerts" in sys.modules:   # [alerts] one copy for this process: the tool and the route share it
+    alerts = sys.modules["hermes_hq_alerts"]
+else:
+    _alerts_spec = importlib.util.spec_from_file_location("hermes_hq_alerts", Path(__file__).parents[1] / "alerts.py")
+    alerts = importlib.util.module_from_spec(_alerts_spec)
+    sys.modules["hermes_hq_alerts"] = alerts
+    _alerts_spec.loader.exec_module(alerts)
 if "hermes_hq_shopping" in sys.modules:
     shopping = sys.modules["hermes_hq_shopping"]
 else:
@@ -253,7 +260,7 @@ def status():
     """The app probes this to offer push; a 404 means the plugin isn't installed or enabled."""
     return {**push.status_body(push.data_dir(), push.sender_from_env()), **terminal.status(push.data_dir()),
             **tasks.status(), **goals.status(), **drafts.status(push.data_dir()), **shopping.status(push.data_dir()), **travel.status(push.data_dir()),
-            **tool_permissions.status(), **asks.status(push.data_dir()),
+            **tool_permissions.status(), **asks.status(push.data_dir()), **alerts.status(push.data_dir()),
             **plugin_updates.status(),
             **onepassword_allow.status(), "sessionPRStatus": session_pr_status.supported(),
             # 0.9.70: the owner's "closed" mark on a chat, and repositories linked per project from the app.
@@ -408,6 +415,13 @@ def travel_cards():
 def ask_cards_shown():
     """[asks] An app that draws ask-to-act cards uses this computer: bots get ask_to_act from now on (asks.py)."""
     asks.note_cards(push.data_dir())
+    return {"ok": True}
+
+
+@router.put("/alerts/cards")
+def alert_cards_shown():
+    """[alerts] An app that draws rich notification cards uses this computer: bots get notify_message from now on (alerts.py)."""
+    alerts.note_cards(push.data_dir())
     return {"ok": True}
 
 
