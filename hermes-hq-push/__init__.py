@@ -348,17 +348,20 @@ def pre_llm_call(platform="", parent_session_id="", user_message=None, conversat
         goals.note_turn(session_id, platform, user_message)
     except Exception:
         log.debug("hermes-hq-push: goals turn not noted")
-    if not _serves_app_sessions():
-        # [asks] / [alerts] A job's report handed to a Bot Chat (a gateway turn): use cards, not plain text.
+    # [asks] / [alerts] A job's report handed to a Bot Chat (whether served by `hermes serve`, the messaging gateway,
+    # or a managed worker): use ask_to_act / notify_message cards, not plain text. Runs for any app chat regardless of
+    # `_serves_app_sessions()` (0.9.97: unified gateway sessions host Bot Chats with platform="desktop").
+    in_app_job = not parent_session_id and (platform in ("desktop", "tui") or _in_app_chat())
+    if in_app_job and isinstance(user_message, str) and user_message.lstrip().startswith("[Cronjob "):
         job_notes = []
         try:
-            note = asks.job_note(user_message, data_dir=push.data_dir(), in_app_chat=_in_app_chat())
+            note = asks.job_note(user_message, data_dir=push.data_dir(), in_app_chat=True)
             if note:
                 job_notes.append(note)
         except Exception:
             log.debug("hermes-hq-push: job ask note skipped", exc_info=True)
         try:
-            note = alerts.job_note(user_message, data_dir=push.data_dir(), in_app_chat=_in_app_chat())
+            note = alerts.job_note(user_message, data_dir=push.data_dir(), in_app_chat=True)
             if note:
                 job_notes.append(note)
         except Exception:
@@ -987,8 +990,19 @@ def _draft_tool(ctx):
 
 
 def _in_app_chat() -> bool:
-    """[asks] This turn's chat is one the app shows: a `hermes serve` turn, or a turn the messaging gateway runs in
-    a local app chat (a job's report handed to a Bot Chat; gateway_logins.turn), whose calls the chat keeps."""
+    """[asks] / [alerts] This turn's chat is one the app shows: a `hermes serve` turn, or a turn the messaging gateway
+    or managed worker runs in a local app chat (e.g. a job's report handed to a Bot Chat), whose calls the chat keeps."""
+    try:
+        from gateway.session_context import bound_session_key, get_session_env
+        if get_session_env("HERMES_CRON_SESSION"):
+            return False
+        key = bound_session_key()
+        if key:
+            return gateway_logins._local_chat(key)
+        if get_session_env("HERMES_SESSION_SOURCE") in ("desktop", "tui"):
+            return True
+    except Exception:
+        pass
     if _serves_app_sessions():
         return True
     try:

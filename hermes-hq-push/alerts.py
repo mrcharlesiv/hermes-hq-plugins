@@ -158,10 +158,10 @@ UNSERVED = (
 )
 
 PROMPT_SECTION = (
-    "External message alerts in Hermes HQ: when alerting the user about an incoming message or event (Slack, Gmail, "
-    "text, Discord, GitHub, Calendar, Sentry, etc.), call `notify_message` with the sender's actual message verbatim "
-    "in `body` AND your own brief commentary/context in `note` (or in your chat reply alongside the card), plus `app`, "
-    "`from`, `where`, `when`, `badge`, and `url`. Never send only a paraphrase without a preview of the actual message."
+    "External alerts in Hermes HQ: when alerting the user about an incoming message or event (Slack, Gmail, Spark, "
+    "text, Discord, GitHub, Calendar, Sentry, etc.), call `notify_message` with a verbatim preview of the sender's "
+    "actual message in `body` AND your brief commentary in `note` (or chat reply), plus `app`, `from`, `where`, "
+    "`when`, `badge`, and `url`."
 )
 
 CHAT_NOTE = (
