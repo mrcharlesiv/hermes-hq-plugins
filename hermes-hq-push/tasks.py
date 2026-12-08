@@ -3100,11 +3100,13 @@ def bot_goal_place(store: "Store", bot: str, goal_value, milestone_value, own: b
 
 def register_tools(ctx, store_for: Callable[[], Store], profile: Callable[[], str],
                    notify: Callable[[dict, str], None],
-                   person_in: Callable[[str], bool] | None = None) -> None:
+                   person_in: Callable[[str], bool] | None = None,
+                   settle: Callable[[dict, str], None] | None = None) -> None:
     """``notify(task, profile)`` sends the push for a task that just went ``ready``/``needs_you`` (injected, like
     ``device_access``'s ``wake``, so this module never needs to import ``push.py`` or hold a ``Dispatcher``).
     ``person_in(session_id)`` (0.9.81, injected the same way: goals.py's ``person_in``): whether the person typed
-    this chat's turn. Without it nobody is taken to have asked."""
+    this chat's turn. Without it nobody is taken to have asked. ``settle(task, profile)`` ([915], injected the same
+    way): the task just went ``done``, so its alert leaves every device's Notification Center (a silent push)."""
 
     def handle_list(args, **kwargs):
         store, bot = store_for(), profile()
@@ -3259,6 +3261,11 @@ def register_tools(ctx, store_for: Callable[[], Store], profile: Callable[[], st
             out["due_said"] = said
         if next_check is not _UNSET and (said := due_said(task.get("next_check"), store.clock())):
             out["next_check_said"] = said
+        if settle is not None and task["status"] == "done" and before.get("status") != "done":
+            try:  # [915] its alert, if one went out, leaves Notification Center everywhere
+                settle(task, bot)
+            except Exception:
+                log.debug("hermes-hq-push: tasks settle push not sent", exc_info=True)
         if task["status"] in ("ready", "needs_you") and before.get("status") != task["status"] and not owner_said:
             # (not when the person is in its own chat: they're looking at it)
             try:  # once per change: a later note or step on a task that's already ready doesn't alert again

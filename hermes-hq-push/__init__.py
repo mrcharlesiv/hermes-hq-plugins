@@ -958,9 +958,15 @@ def _tasks_notify(task: dict, profile: str) -> None:
     log.info("hermes-hq-push: tasks push sent (%s)", task.get("status"))
 
 
+def _tasks_settle(task: dict, profile: str) -> None:
+    """[915] A bot finished a task: its alert leaves every device's Notification Center (silent settle push)."""
+    push.settle_task(push.data_dir(), task.get("id") or "", profile, submit=_dispatcher_for().submit)
+    log.info("hermes-hq-push: tasks settle push sent")
+
+
 def _tasks_tools(ctx):
     try:
-        tasks.register_tools(ctx, _tasks_store, _profile, _tasks_notify, goals.person_in)
+        tasks.register_tools(ctx, _tasks_store, _profile, _tasks_notify, goals.person_in, _tasks_settle)
         log.info("hermes-hq-push: tasks finish on their word on")   # 0.9.81: the restart's proof of load
     except Exception:
         log.warning("hermes-hq-push: tasks tools not registered", exc_info=True)
