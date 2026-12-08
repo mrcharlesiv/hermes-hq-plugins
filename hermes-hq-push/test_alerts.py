@@ -74,8 +74,10 @@ def test_system_prompt_section_registered_when_enabled(tmp_path):
     alerts.note_cards(tmp_path)
     _, ctx = registered(tmp_path)
     assert "hermes-hq-push.alerts" in ctx.sections
-    text, _ = ctx.sections["hermes-hq-push.alerts"]
+    text, max_chars = ctx.sections["hermes-hq-push.alerts"]
     assert "`notify_message`" in text and "`body`" in text and "`note`" in text
+    assert max_chars is not None and len(text) <= max_chars
+    assert len(alerts.PROMPT_SECTION) <= 400
 
 
 def test_unserved_surface_is_told_to_quote_actual_message(tmp_path):
@@ -131,3 +133,69 @@ def test_init_and_api_wire_alerts():
     assert "alerts.context_for(" in init_src
     assert '@router.put("/alerts/cards")' in api_src
     assert "alerts.status(push.data_dir())" in api_src
+
+
+def test_pre_llm_call_attaches_job_notes_in_served_and_gateway_bot_chats(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("hermes_hq_push_alerts_init_t", HERE / "__init__.py")
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+
+    monkeypatch.setattr(plugin.push, "data_dir", lambda: tmp_path)
+    plugin.alerts.note_cards(tmp_path)
+    plugin.asks.note_cards(tmp_path)
+    report = '[Cronjob "Urgent check" output — scheduled job, not the user.]\n\nDana asked about the demo.'
+
+    # Works in unified/served Bot Chat turns (`_serves_app_sessions() == True`) as well as gateway/worker desktop turns.
+    monkeypatch.setattr(plugin, "_serves_app_sessions", lambda: True)
+    monkeypatch.setattr(plugin, "_in_app_chat", lambda: True)
+    res_served = plugin.pre_llm_call(platform="desktop", parent_session_id="", user_message=report, session_id="s1")
+    assert res_served and "`notify_message`" in res_served["context"] and "`ask_to_act`" in res_served["context"]
+
+    monkeypatch.setattr(plugin, "_serves_app_sessions", lambda: False)
+    monkeypatch.setattr(plugin, "_in_app_chat", lambda: False)
+    res_desktop = plugin.pre_llm_call(platform="desktop", parent_session_id="", user_message=report, session_id="s1")
+    assert res_desktop and "`notify_message`" in res_desktop["context"] and "`ask_to_act`" in res_desktop["context"]
+
+    # Never leaks into Telegram chats or subagent turns.
+    assert plugin.pre_llm_call(platform="telegram", parent_session_id="", user_message=report, session_id="s1") is None
+    assert plugin.pre_llm_call(platform="desktop", parent_session_id="parent-1", user_message=report, session_id="s1") is None
+
+
+def test_in_app_chat_distinguishes_bot_chat_telegram_and_cron_runs(monkeypatch):
+    import types
+
+    spec = importlib.util.spec_from_file_location("hermes_hq_push_in_app_t", HERE / "__init__.py")
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+
+    state = {"key": "", "env": {}}
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc.bound_session_key = lambda: state["key"]
+    fake_sc.get_session_env = lambda name, default="": state["env"].get(name, default)
+    fake_gw = types.ModuleType("gateway")
+    fake_gw.session_context = fake_sc
+    monkeypatch.setitem(sys.modules, "gateway", fake_gw)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_sc)
+    monkeypatch.setattr(plugin, "_serves_app_sessions", lambda: False)
+    monkeypatch.setattr(plugin.gateway_logins, "turn", lambda: None)
+
+    # Local Bot Chat route succeeds even when gateway_logins.turn() returns None.
+    state["key"] = "agent:otto:local:dm:20261208_100000_abcdef"
+    state["env"] = {}
+    assert plugin._in_app_chat() is True
+
+    # Messaging-platform routes are always rejected even if _serves_app_sessions() were True.
+    monkeypatch.setattr(plugin, "_serves_app_sessions", lambda: True)
+    state["key"] = "agent:otto:telegram:dm:12345"
+    assert plugin._in_app_chat() is False
+
+    # Background cron runs are always rejected.
+    state["key"] = "agent:otto:local:dm:20261208_100000_abcdef"
+    state["env"] = {"HERMES_CRON_SESSION": "1"}
+    assert plugin._in_app_chat() is False
+
+    # Desktop session source without a gateway route key succeeds.
+    monkeypatch.setattr(plugin, "_serves_app_sessions", lambda: False)
+    state["key"] = ""
+    state["env"] = {"HERMES_SESSION_SOURCE": "desktop"}
+    assert plugin._in_app_chat() is True
