@@ -1193,10 +1193,14 @@ def tasks_create(body: TaskIn):
 def tasks_patch(task_id: str, body: TaskPatchIn):
     """A stale ``rev`` is a 409 carrying the current task: ``{"task": <current>}``. Both carry ``page`` as the list does."""
     patch = body.model_dump(exclude_unset=True, exclude={"rev"})
+    before = _tasks_store().get(task_id) if patch.get("status") == "done" else None
     try:
         updated = _tasks_store().update_route(task_id, body.rev, patch, by="you")
     except tasks.TaskError as error:
         raise HTTPException(error.status_code, error.detail) from None
+    if before is not None and before.get("status") != "done" and updated.get("status") == "done":
+        # [915] Ticked done on one device: its task alert leaves Notification Center on all of them.
+        push.settle_task(push.data_dir(), task_id, updated.get("bot") or "")
     if updated.get("watch") and updated.get("bot") and {"due", "status", "who", "prep"} & set(patch):
         # 0.9.37: a watched task's check runs an hour before it's due, so a new date (or finishing it) moves it.
         tasks.reconcile_prep_job(_tasks_store(), updated["bot"], tasks.bot_home(updated["bot"]))

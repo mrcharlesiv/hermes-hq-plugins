@@ -448,6 +448,26 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
     return {"ok": True, "ttl": ttl}
 
 
+def settle_task(root: Path, task_id: str, profile: str, submit: Callable | None = None) -> bool:
+    """[915] A task just went done (ticked in the app on any device, or finished by a bot): every device takes its
+    delivered alert for that task out of Notification Center. Silent and sealed like a settled approval (the app's
+    `settle(request:)` drops delivered alerts whose `dispatch.request` is the task's id); no device is skipped, so
+    the one it was ticked on clears too. Best effort: never raises."""
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    try:
+        if submit is None:
+            reader = _readers.get(str(root))
+            if reader is None:
+                reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
+            submit = reader.submit
+        submit(Push("task", request=task_id, profile=profile or "", settled=True))
+        return True
+    except Exception as error:
+        log.info(f"{NAME} task settle push failed (%s)", type(error).__name__)
+        return False
+
+
 def clear_viewing(root: Path, device_id: str) -> dict:
     """DELETE /viewing/<device>: the chat left the screen, or the app left the front."""
     check_device_id(device_id)
@@ -980,7 +1000,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.95"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.98"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
