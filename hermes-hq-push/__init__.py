@@ -1099,3 +1099,4 @@ def register(ctx):
     _onepassword_allow()
     _serve_warmup()
     _tasks_prep_job()
+    push.watch_tasks(push.data_dir(), submit=_dispatcher_for().submit)

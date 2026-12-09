@@ -662,11 +662,17 @@ class Push:
     skip: str = ""     # [read] every device but this one (the one the chat was read on)
     queued: float = 0.0  # when the Dispatcher took it (its clock): a reply alert too late to matter isn't retried
 
+    @property
+    def background(self) -> bool:
+        return self.settled or self.kind == "tasks.changed"
+
     def payload(self, previews: bool = True, account: str = "") -> dict:
         dispatch = {k: v for k, v in {
             "kind": self.kind, "session": self.session, "request": self.request,
             "sessionKey": self.session_key, "token": self.token, "profile": self.profile, "account": account,
         }.items() if v}
+        if self.kind == "tasks.changed":
+            return {"aps": {"content-available": 1}, "dispatch": dispatch}
         if self.settled:
             # Background update: the app removes the delivered approval alert.
             return {"aps": {"content-available": 1}, "dispatch": {**dispatch, "settled": True}}
@@ -943,8 +949,8 @@ class DirectAPNs:
     def send(self, device: Device, push: Push) -> None:
         payload, collapse = push.for_device(device)
         status, reason, stderr = self._post(device.environment, device.token, [
-            f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.settled else 'alert'}",
-            f"apns-priority: {5 if push.settled else 10}", f"apns-collapse-id: {collapse}"], payload)
+            f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.background else 'alert'}",
+            f"apns-priority: {5 if push.background else 10}", f"apns-collapse-id: {collapse}"], payload)
         if status == "200":
             return
         if status == "410" or reason in ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"):
@@ -1018,7 +1024,7 @@ class Relay:
     def body(self, device: Device, push: Push) -> dict:
         payload, collapse = push.for_device(device)
         return {"token": device.token, "environment": device.environment, "topic": device.topic,
-                "pushType": "background" if push.settled else "alert", "collapseId": collapse, "payload": payload}
+                "pushType": "background" if push.background else "alert", "collapseId": collapse, "payload": payload}
 
     def send(self, device: Device, push: Push) -> None:
         response = self._post(self.body(device, push))
@@ -1587,6 +1593,69 @@ def priority(push: Push) -> int:
     return 0 if push.kind in ("approval", "input", "device") else 1
 
 
+class TasksSync:
+    """Watch the committed list revision, not individual fields or writer entry points.
+
+    All bot processes and REST routes share tasks.db. SQLite arbitrates one bounded
+    3-second burst window across processes; no wake per step, and continuous edits
+    cannot postpone a wake forever. A restart picks up unsent revisions. As with all
+    silent APNs delivery this is best effort, not a durable delivery receipt.
+    """
+
+    def __init__(self, path: Path, submit: Callable, clock: Callable = time.time, delay: float = 3):
+        self.path, self.submit, self.clock, self.delay = Path(path), submit, clock, delay
+
+    def tick(self) -> bool:
+        if not self.path.is_file():
+            return False
+        with sqlite3.connect(self.path, timeout=1) as db:
+            db.execute("begin immediate")
+            values = dict(db.execute("select key,value from meta where key in ('rev','push_rev','push_due')"))
+            rev = int(values.get("rev", "0"))
+            if rev <= int(values.get("push_rev", "-1")):
+                return False
+            now = self.clock()
+            due = float(values.get("push_due", "0"))
+            if not due or due > now + self.delay + 1:  # clock moved backwards
+                db.execute("insert or replace into meta values ('push_due', ?)", (str(now + self.delay),))
+                return False
+            if now < due:
+                return False
+            # Enqueue while holding the transaction: concurrent processes cannot
+            # enqueue this revision too. A failed enqueue leaves it pending.
+            if self.submit(Push("tasks.changed")) is False:
+                return False
+            db.execute("insert or replace into meta values ('push_rev', ?)", (str(rev),))
+            db.execute("delete from meta where key='push_due'")
+            return True
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.tick()
+            except Exception as error:
+                log.info(f"{NAME} tasks sync deferred (%s)", type(error).__name__)
+            time.sleep(1)
+
+
+_task_syncs: dict[str, TasksSync] = {}
+_task_sync_lock = threading.Lock()
+
+
+def watch_tasks(root: Path, submit: Callable | None = None) -> None:
+    """Start once per process; the database coalesces across all profile processes."""
+    with _task_sync_lock:
+        key = str(Path(root).resolve())
+        if key in _task_syncs:
+            return
+        if submit is None:
+            dispatcher = Dispatcher(Store(Path(root) / "devices.db"))
+            submit = dispatcher.submit
+        worker = TasksSync(Path(root) / "tasks.db", submit)
+        _task_syncs[key] = worker
+        threading.Thread(target=worker.run, name="hq-tasks-sync", daemon=True).start()
+
+
 class Dispatcher:
     """Hooks only enqueue (the approval hook blocks the agent thread); one daemon thread delivers, approvals first,
     for the life of the process (a thread that quit when idle could miss a push queued as it quit). Transient failures
@@ -1604,15 +1673,15 @@ class Dispatcher:
         self._lock = threading.Lock()
         self._seq = itertools.count()
 
-    def submit(self, push: Push | None) -> None:
+    def submit(self, push: Push | None) -> bool:
         if push is None:
-            return
+            return False
         now = self.clock()
         if push.kind == "turnDone":
             # Goal and auto-continue loops end several turns back to back: one alert per burst.
             with self._lock:
                 if now - self.last_turn.get(push.session, -1e9) < self.debounce_s:
-                    return
+                    return True
                 self.last_turn[push.session] = now
                 if len(self.last_turn) > 64:  # only sessions still inside their burst window matter
                     self.last_turn = {s: at for s, at in self.last_turn.items() if now - at < self.debounce_s}
@@ -1622,11 +1691,12 @@ class Dispatcher:
         except queue.Full:
             log.warning(f"{NAME} queue full; dropping %s", push.kind)
             self.health.record("dropped:queue", f"Queue full; a {push.kind} alert was dropped")
-            return
+            return False
         with self._lock:
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._run, name=NAME, daemon=True)
                 self.thread.start()
+        return True
 
     def deliver(self, push: Push, attempt: int = 0, only: str = "") -> int:
         quiet_predecessor()  # one alert per event, even with dispatch-push still loaded beside this plugin
@@ -1648,8 +1718,11 @@ class Dispatcher:
             return 0
         sent = 0
         for device in self.store.devices():
-            if (device.topic != TOPIC or device.profile not in ("*", push.profile)
-                    or not device.wants(push.kind) or (push.outside and not device.wants("outside"))
+            # Tasks is one root-wide list, not a bot's chat. Every registered profile
+            # sees it; notification alert preferences must not disable silent syncing.
+            syncing = push.kind == "tasks.changed"
+            if (device.topic != TOPIC or (not syncing and device.profile not in ("*", push.profile))
+                    or (not syncing and not device.wants(push.kind)) or (push.outside and not device.wants("outside"))
                     or (only and device.device_id != only) or (push.to and device.device_id != push.to)
                     or (push.skip and device.device_id == push.skip)):
                 continue
