@@ -270,7 +270,13 @@ def take_gateway_context(session_id) -> str:
             return ""
         text = str(s.get("last_prose") or "").strip()
         s["last_prose"] = ""
-        return text
+        return "" if s.pop("context_shown", False) else text
+
+
+def take_gateway_message(session_id) -> str:
+    """Explicit context, verbatim, for the app's normal interim-message stream before a forwarded card."""
+    with _lock:
+        return _turns.get(str(session_id or ""), {}).pop("context_message", "")
 
 
 def note_clarify_result(session_id, result) -> str | None:
@@ -310,6 +316,9 @@ def note_clarify_result(session_id, result) -> str | None:
             s["explained_since_work"] = False
             s["held_context"] = False
             s["last_prose"] = ""
+            s.pop("context_retry_only", None)
+            s.pop("context_shown", None)
+            s.pop("context_message", None)
             if cancelled or asked_explain:
                 s["needs_explanation"] = True
                 s["explained_since_work"] = False
@@ -358,6 +367,10 @@ def check(tool_name, args, session_id) -> dict | None:
             return None
 
         s = _state(sid)
+        context = args.get("context")
+        has_context = isinstance(context, str) and bool(context.strip())
+        if has_context and any(mark in context for mark in _SHOWN_MARKS):
+            s["unseen"].clear()
         if s["unseen"]:
             if not s["held"]:
                 s["held"] = True
@@ -375,16 +388,26 @@ def check(tool_name, args, session_id) -> dict | None:
         if not sid or not isinstance(raw_args, dict) or not _questions_list(args):
             return None
 
-        if s["no_clarify_this_turn"]:
+        if s["no_clarify_this_turn"] and not (has_context and s.get("context_retry_only")):
             return {"action": "block", "message": (
                 "Do not open a clarify card in this turn. The person just skipped or asked for context — finish this "
                 "turn with a clear plain-text message in chat explaining the background and what each option means, "
                 "and end with your question in plain text so they can read it and reply when ready.")}
 
+        if has_context:
+            # Delivered on the ordinary assistant row before execution; do not
+            # repeat it inside a gateway-forwarded question's plain-text prompt.
+            s["context_shown"] = True
+            s["context_message"] = context
+            if s.pop("context_retry_only", False):
+                s["no_clarify_this_turn"] = False
+            return None
+
         if s["held_context"]:
             if s["explained_since_work"] or s["held"]:
                 return None
             s["no_clarify_this_turn"] = True
+            s["context_retry_only"] = True
             return {"action": "block", "message": (
                 "Still no visible context: nothing you wrote this turn reached the chat (text inside your thinking "
                 "or reasoning is never shown to the person). Do not call clarify again in this turn. Finish with a "

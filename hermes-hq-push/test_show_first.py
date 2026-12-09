@@ -150,7 +150,7 @@ def test_clarify_after_bot_exchange_requires_context_first():
     assert show_first.check("clarify", _ask(), "s")["action"] == "block"
 
 
-def test_cold_explain_choice_or_disagreement_is_held_once():
+def test_cold_explain_choice_or_disagreement_requires_visible_context():
     show_first.note_turn("s", user_message="Set up the runner", conversation_history=[])
     explain_choice_args = {
         "questions": [{
@@ -160,8 +160,10 @@ def test_cold_explain_choice_or_disagreement_is_held_once():
     }
     verdict = show_first.check("clarify", explain_choice_args, "s")
     assert verdict and verdict["action"] == "block"
-    # Never wedges if the bot asks a second time in the same step.
-    assert show_first.check("clarify", explain_choice_args, "s") is None
+    # Rocky's server-side second-miss fix: silent retries must not bypass context.
+    assert "Still no visible context" in show_first.check("clarify", explain_choice_args, "s")["message"]
+    # Explicit context now supplies a real assistant message even after that block.
+    assert show_first.check("clarify", {**explain_choice_args, "context": "Here are the options."}, "s") is None
 
 
 def test_skipped_or_explain_clarify_result_blocks_chained_clarify_across_turns():
