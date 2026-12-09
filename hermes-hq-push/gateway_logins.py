@@ -857,13 +857,15 @@ _noted: dict[str, tuple[dict, frozenset, float]] = {}   # session key → (where
 _noted_lock = threading.Lock()
 _forwarded: set[str] = set()
 _context_reader = None
+_message_reader = None
 
 
-def set_context_reader(reader) -> None:
+def set_context_reader(reader, message_reader=None) -> None:
     """Register ``show_first.take_gateway_context`` so a clarify forwarded from a gateway producer turn (which never
     streams interim assistant bubbles to the app) includes the explanation the bot wrote just before calling clarify."""
-    global _context_reader
+    global _context_reader, _message_reader
     _context_reader = reader
+    _message_reader = message_reader
 NOTE_TTL = 600.0
 # Kept as short as Hermes keeps them: an approval card as long as the approval waits, a question as long as clarify.
 LONGEST = 86400.0
@@ -1196,6 +1198,10 @@ def _forward_clarify(adapter, path, chat_id, question, choices, clarify_id, sess
     params = {"clarify_id": str(clarify_id), "question": qtext,
               "choices": [str(c) for c in choices] if choices else None,
               "multi_select": bool(getattr(pending, "multi_select", False))}
+    if callable(_message_reader):
+        message = _message_reader(where["session_id"])
+        if isinstance(message, str) and message.strip():
+            params["context"] = message
     threading.Thread(target=_clarify_turn, args=(path, str(clarify_id), params, where, timeout),
                      name="hermes-hq-job-clarify", daemon=True).start()
     log.info("hermes-hq-push: question %s for %s sent to the app", clarify_id, where["session_id"])
@@ -1292,6 +1298,9 @@ def show_clarify(request: dict, conn: socket.socket | None = None, *, poll: floa
     where = _where_of(request)
     qid = str(params.get("clarify_id") or "")
     choices = params.get("choices")
+    context = params.get("context", "")
+    if not _text(context, 1 << 19):
+        return {"outcome": "undelivered"}
     if where is None or not _ID.fullmatch(qid) or not _text(params.get("question"), 16000) or (
             choices is not None and (not isinstance(choices, list) or len(choices) > 50
                                      or not all(_text(c, 2000) for c in choices))):
@@ -1315,6 +1324,14 @@ def show_clarify(request: dict, conn: socket.socket | None = None, *, poll: floa
     wire = [{"qid": qid, "question": params["question"], "choices": choices or None,
              "multi_select": bool(params.get("multi_select")) and bool(choices)}]
     try:
+        if context.strip():
+            # The producer already persisted the ordinary assistant row. Its
+            # interim stream does not reach this app copy: publish that same
+            # normal message event here, synchronously before the card, rather
+            # than embedding prose/media in the short question prompt.
+            from tui_gateway import server
+            if not server._emit("message.interim", sid, {"text": context, "already_streamed": False}):
+                return {"outcome": "undelivered"}
         log.info("hermes-hq-push: question %s for %s shown in the app", qid, session_id)
         result = server_requests.send("clarify", sid, {"questions": wire},
                                       timeout=max(1.0, deadline - time.monotonic()), qids=[qid])

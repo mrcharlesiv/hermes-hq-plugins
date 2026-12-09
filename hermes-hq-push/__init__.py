@@ -118,6 +118,9 @@ _access_spec.loader.exec_module(device_access)
 _show_spec = importlib.util.spec_from_file_location("hermes_hq_push_show_first", Path(__file__).with_name("show_first.py"))
 show_first = importlib.util.module_from_spec(_show_spec)
 _show_spec.loader.exec_module(show_first)
+_context_spec = importlib.util.spec_from_file_location("hermes_hq_clarify_context", Path(__file__).with_name("clarify_context.py"))
+clarify_context = importlib.util.module_from_spec(_context_spec)
+_context_spec.loader.exec_module(clarify_context)
 if "hermes_hq_drafts" in sys.modules:   # one copy for this process: the tool, the guard and the route share it
     drafts = sys.modules["hermes_hq_drafts"]
 else:
@@ -498,6 +501,8 @@ def _connector_level(tool_name, args):
 def _show_first(tool_name, args, kwargs):
     """[show-first] A clarify while a picture or context it depends on is still unseen is held once (show_first.py)."""
     try:
+        if tool_name == "clarify" and isinstance(args, dict) and "context" in args and not clarify_context._enabled():
+            args = {k: v for k, v in args.items() if k != "context"}
         verdict = show_first.check(tool_name, args, kwargs.get("session_id"))
     except Exception:
         log.debug("hermes-hq-push: show-first check failed", exc_info=True)
@@ -786,7 +791,7 @@ def _gateway_logins():
     except Exception:
         log.debug("hermes-hq-push: moved logins not installed", exc_info=True)
     try:  # [job-asks] the gateway's local chats; in the server it steps aside at each call (gateway_logins._serving)
-        gateway_logins.set_context_reader(show_first.take_gateway_context)
+        gateway_logins.set_context_reader(show_first.take_gateway_context, show_first.take_gateway_message)
         log.info("hermes-hq-push: questions in job turns %s", gateway_logins.install_job_asks(push.data_dir()))
     except Exception:
         log.debug("hermes-hq-push: questions in job turns not installed", exc_info=True)
@@ -1073,6 +1078,7 @@ def _tasks_prep_job():
 
 
 def register(ctx):
+    clarify_context.register(ctx)
     ctx.register_hook("pre_approval_request", pre_approval_request)
     ctx.register_hook("post_approval_response", post_approval_response)
     ctx.register_hook("pre_tool_call", pre_tool_call)
