@@ -382,7 +382,14 @@ def check(tool_name, args, session_id) -> dict | None:
                 "and end with your question in plain text so they can read it and reply when ready.")}
 
         if s["held_context"]:
-            return None
+            if s["explained_since_work"] or s["held"]:
+                return None
+            s["no_clarify_this_turn"] = True
+            return {"action": "block", "message": (
+                "Still no visible context: nothing you wrote this turn reached the chat (text inside your thinking "
+                "or reasoning is never shown to the person). Do not call clarify again in this turn. Finish with a "
+                "normal reply in chat: what you found, the options and your recommendation, ending with the question "
+                "in plain text.")}
 
         if s["needs_explanation"] and not s["explained_since_work"]:
             s["held_context"] = True
@@ -394,7 +401,8 @@ def check(tool_name, args, session_id) -> dict | None:
         if (not s["spoken"]) or (not s["explained_since_work"]):
             s["held_context"] = True
             return {"action": "block", "message": (
-                "Context not shown yet. Always give brief context in chat before asking a question — the question "
+                "Context not shown yet. Text in your thinking/reasoning does not count: the person never sees it. "
+                "Always give brief context in chat before asking a question — the question "
                 "card only shows the short prompt and choice labels, so the person can't tell what you found or what "
                 "they're agreeing to. Write a short plain-text message in your reply first explaining the background, "
                 "what you found or propose, and what the options mean (never offer 'Explain to me' as a choice), then "
