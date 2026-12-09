@@ -71,6 +71,8 @@ moves them into the person's Main vault on their tick (``move_private``), so the
 0.9.95: show_first.py and ask_cards.py always require visible plain-text context in chat before any clarify card
 (cold step-1 questions, after any research/work tool such as web_search/web_extract/terminal/browser, and before
 follow-up clarify calls), ignoring hidden <think> blocks so the person always knows what they're agreeing to.
+0.9.98: finishing a task through the app PATCH or a bot's tasks_update sends a silent settled push with its task id,
+so supporting apps withdraw that task's delivered alerts on every device (push.settle_task).
 """
 import importlib.util
 import logging
