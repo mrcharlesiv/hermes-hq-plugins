@@ -82,6 +82,7 @@ class Packet:
     skip_note: str = ""
     recent_bot_said: Tuple[str, ...] = ()
     prefetch_text: str = ""
+    gbrain_text: str = ""
     horizon_triggers: Tuple[watches.HorizonTrigger, ...] = ()
     early_tomorrow: Tuple[prefetch.CalendarEvent, ...] = ()
 
@@ -249,6 +250,9 @@ class Packet:
         if self.prefetch_text:
             sec["prefetch"] = self.prefetch_text
 
+        if self.gbrain_text:
+            sec["gbrain"] = self.gbrain_text
+
         if self.recent_bot_said:
             r_lines = ["Already told the user in this chat recently (do not repeat):"]
             for line in self.recent_bot_said[-5:]:
@@ -262,12 +266,12 @@ class Packet:
             sec["queued_finds"] = "\n".join(q_lines)
 
         display_order = [
-            "sources", "notes", "horizon", "prefetch", "already_said", "tasks",
+            "sources", "notes", "horizon", "prefetch", "gbrain", "already_said", "tasks",
             "other_bots", "bot_chat", "taste", "loops", "promises", "other_chats", "queued_finds",
         ]
         # Trim priority: drop lowest-priority sections first if rendered output exceeds max_chars.
         drop_order = [
-            "queued_finds", "other_chats", "promises", "taste", "bot_chat", "loops",
+            "queued_finds", "other_chats", "promises", "taste", "gbrain", "bot_chat", "loops",
             "other_bots", "already_said", "prefetch", "tasks",
         ]
 
@@ -517,6 +521,24 @@ def build(
         if prefetch_snapshot and prefetch_snapshot.available
         else ()
     )
+    gb_text = ""
+    if bool(cfg.get("gbrain_enabled", False)):
+        try:
+            try:
+                from . import gbrain_context as _gb
+            except ImportError:
+                _gb = _load("hermes_hq_proactive_gbrain_context", "gbrain_context.py")
+            pf_events = (
+                tuple(getattr(prefetch_snapshot, "today_events", ()))
+                + tuple(getattr(prefetch_snapshot, "tomorrow_events", ()))
+                if prefetch_snapshot and prefetch_snapshot.available
+                else ()
+            )
+            gb_text = _gb.collect_context(loops=loops, tasks=open_t, events=pf_events)
+            if gb_text and "gbrain" not in sources:
+                sources = tuple(list(sources) + ["gbrain"])
+        except Exception:
+            gb_text = ""
     trig_tuple = tuple(horizon_triggers or ())
 
     return Packet(
@@ -539,6 +561,7 @@ def build(
         skip_note=str(cfg.get("skip_note") or "").strip(),
         recent_bot_said=tuple(recent_bot_said),
         prefetch_text=pf_text,
+        gbrain_text=gb_text,
         horizon_triggers=trig_tuple,
         early_tomorrow=early_tom,
     )

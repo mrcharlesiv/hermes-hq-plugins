@@ -1,0 +1,14 @@
+{
+  "name": "hermes-hq-gbrain",
+  "label": "GBrain",
+  "description": "Browse, search and recall from your local GBrain knowledge graph right inside Hermes HQ.",
+  "icon": "Brain",
+  "version": "0.1.0-beta.1",
+  "tab": {
+    "path": "/gbrain",
+    "position": "after:sessions"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

@@ -38,6 +38,31 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     clock = _load("hermes_hq_proactive_clock", "clock.py")
 
 
+def _gbrain_available() -> bool:
+    """True when the local ``gbrain`` CLI is installed on this host (never raises)."""
+    try:
+        from . import cli_read as _cr
+    except ImportError:
+        import importlib.util
+        import sys
+
+        _cr = sys.modules.get("hermes_hq_proactive_cli_read")
+        if _cr is None:
+            path = Path(__file__).with_name("cli_read.py")
+            if not path.is_file():
+                return False
+            spec = importlib.util.spec_from_file_location("hermes_hq_proactive_cli_read", path)
+            if spec is None or spec.loader is None:
+                return False
+            _cr = importlib.util.module_from_spec(spec)
+            sys.modules["hermes_hq_proactive_cli_read"] = _cr
+            spec.loader.exec_module(_cr)
+    try:
+        return bool(_cr._resolve_binary("gbrain"))
+    except Exception:
+        return False
+
+
 def _taste_module():
     """Lazily load `taste.py` whether imported as a package or via spec_from_file_location."""
     try:
@@ -87,6 +112,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "evening_time": "20:30",
     "live_radar_hours": 0,
     "scout_tools_enabled": True,
+    "gbrain_enabled": False,
     "cli_read_enabled": False,
     "cli_read_programs": ["gh", "gws", "spark"],
     "watch_bots": [],
@@ -516,6 +542,7 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             "midday_checkin",
             "evening_lookahead",
             "scout_tools_enabled",
+            "gbrain_enabled",
             "cli_read_enabled",
             "watch_all_bots",
             "morning_all_clear",
@@ -643,6 +670,7 @@ _SETTING_WORDS = {
     "evening_time": "night-before heads-up time",
     "live_radar_hours": "daytime heads-ups",
     "scout_tools_enabled": "reading connected apps during check-ins",
+    "gbrain_enabled": "reading your GBrain knowledge base during check-ins",
     "cli_read_enabled": "reading mail and calendar directly",
     "cli_read_programs": "allowed read-only CLI tools",
     "watch_bots": "watched teammate bots",
@@ -2369,6 +2397,7 @@ class ProactiveStore:
             "radar_job": self.get_meta("radar_job_state") or "",
             "deckCards": True,
             "deckCardsShown": self.deck_cards_enabled(),
+            "gbrain_available": _gbrain_available(),
             "settings": settings,
         }
 
