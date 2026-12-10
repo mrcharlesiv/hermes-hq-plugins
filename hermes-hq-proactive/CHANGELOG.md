@@ -2,6 +2,11 @@
 
 What changed in hermes-hq-proactive, newest first. What it does today is in [README.md](README.md).
 
+## 0.8.0-beta.2
+
+- **A card past its expiry reads as expired** in `GET /tasks/states` even before the next sweep marks it, so the app draws it without Start.
+- **A late Start checks first.** Starting a card that already expired still runs (you tapped it), but the bot is told the day it expired and to check the plan still applies before acting.
+
 ## 0.8.0-beta.1
 
 A review of the whole feature found it had grown seven kinds of "look", three daily limits, two learning systems and two settings editors, and that some of the newest parts worked in ways nobody could see. This release makes it smaller and makes every part do what its words say.

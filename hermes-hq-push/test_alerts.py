@@ -58,6 +58,32 @@ def test_returns_shown_with_shared_id(tmp_path):
     assert "actual message preview" in out["note"]
 
 
+# The vectors the app's alert tests hold too (MessageAlertCards.parse of a notify_message call): both sides hash the
+# raw `app`, `from`, `where` and `body` args, each trimmed as Foundation trims, never the app's canonical names.
+SHARED_VECTORS = [
+    ({"app": " Slack ", "from": "Dana Reyes", "where": "#launch\n", "body": "  Can you review the deck by 3? \u00a0\n"},
+     "n-e0bd3aba"),
+    ({"app": "slack", "from": "Dana Reyes", "where": "#launch", "body": "Can you review the deck by 3?"}, "n-3c9fba1f"),
+    ({"app": "Slack", "from": "Dana Reyes", "where": "#launch", "body": "\u200bCan you review the deck by 3?\u001f"},
+     "n-a9c41aba"),
+]
+
+
+def test_the_id_matches_the_apps_vectors():
+    for args, expected in SHARED_VECTORS:
+        assert json.loads(alerts.take(dict(args)))["id"] == expected, args
+    assert SHARED_VECTORS[0][1] == "n-" + hashlib.sha256(
+        b"Slack\nDana Reyes\n#launch\nCan you review the deck by 3?").hexdigest()[:8]
+    # Swift trims U+200B and keeps U+001F; Python's own strip() does the opposite.
+    assert SHARED_VECTORS[2][1] == "n-" + hashlib.sha256(
+        "Slack\nDana Reyes\n#launch\nCan you review the deck by 3?\u001f".encode()).hexdigest()[:8]
+
+
+def test_when_is_taught_as_a_time_not_ago():
+    when = alerts.SCHEMA["parameters"]["properties"]["when"]["description"]
+    assert "never \"ago\"" in when and "5m ago" not in when
+
+
 def test_only_after_an_app_says_it_draws_the_card(tmp_path):
     tool, _ = registered(tmp_path)
     assert tool["check_fn"]() is False

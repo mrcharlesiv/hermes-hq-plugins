@@ -148,14 +148,31 @@ def test_a_ready_reply_is_held_until_its_send():
     out = json.loads(asks.take(with_replies(), "chat-1"))
     ask = out["id"]
     send = {"channel": "D123", "text": YES}
-    assert "hasn't approved" in drafts.blocked_message("slack_send_message", send, "chat-1")
-    assert "hasn't approved" in drafts.blocked_message("slack_send_message", {"text": NO}, "chat-1")
+    assert "hasn't sent" in drafts.blocked_message("slack_send_message", send, "chat-1")
+    assert "hasn't sent" in drafts.blocked_message("slack_send_message", {"text": NO}, "chat-1")
     asks.note_answer(f"[Hermes HQ ask {ask}: 1]\nYes.")   # a plain answer lets nothing out
     assert drafts.blocked_message("slack_send_message", send, "chat-1")
     asks.note_answer(f"[Hermes HQ ask {ask}: 1 send]\nYes. Send this to Dana Reyes (Slack) exactly as written:\n\n{YES}")
     assert drafts.blocked_message("slack_send_message", send, "chat-1") is None
     assert drafts.blocked_message("slack_send_message", {"text": NO}, "chat-1")   # the choice not taken stays held
     assert drafts.blocked_message("slack_send_message", {"text": NO}, "another-chat") is None
+    drafts._drafts.clear()
+
+
+def test_a_held_reply_points_to_the_card_and_a_draft_card_lets_it_out():
+    # 0.9.98: the refusal names a way that works, and a typed yes doesn't say which choice's reply to send.
+    drafts._drafts.clear()
+    ask = json.loads(asks.take(with_replies(), "chat-1"))["id"]
+    message = drafts.blocked_message("slack_send_message", {"text": YES}, "chat-1")
+    assert ask in message and "tap Send under their choice" in message and "draft_message" in message
+    assert "own words" not in message
+    drafts.note_decision("yes, send it", "chat-1")
+    assert drafts.blocked_message("slack_send_message", {"text": YES}, "chat-1")
+    # Shown again as a draft card, its Send lets the same words out (and only those).
+    draft = json.loads(drafts.take({"app": "Slack", "to": "Dana Reyes", "body": YES}, "chat-1"))["id"]
+    drafts.note_decision(f"[Hermes HQ draft {draft}: send]\n{YES}", "chat-1")
+    assert drafts.blocked_message("slack_send_message", {"text": YES}, "chat-1") is None
+    assert drafts.blocked_message("slack_send_message", {"text": NO}, "chat-1")
     drafts._drafts.clear()
 
 

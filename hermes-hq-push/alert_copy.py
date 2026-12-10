@@ -332,6 +332,19 @@ def ask_line(ask: str, detail: str = "") -> str:
     return "Is waiting for your answer"
 
 
+def alert_card_line(args) -> str:
+    """A turn that only showed an alert card (notify_message, alerts.py) and wrote nothing: what the card says, as
+    "<from>: <body>", for a reply alert's body. "" when the call carries no body."""
+    if not isinstance(args, dict):
+        return ""
+    body = args.get("body") if isinstance(args.get("body"), str) else ""
+    sender = args.get("from") if isinstance(args.get("from"), str) else ""
+    body, sender = body.strip(), re.sub(r"\s+", " ", sender).strip()
+    if not body:
+        return ""
+    return f"{sender}: {body}" if sender else body
+
+
 def alert(kind: str, sender: str, text: str = "", previews: bool = True, about: str = "", ask: str = "") -> dict:
     """``{title, body}`` for an APNs alert. ``text`` is the reply or the command awaiting approval; ``about`` an
     approval's description. An ``input`` alert (a bot waiting for a password, login, code, secret or answer) says what

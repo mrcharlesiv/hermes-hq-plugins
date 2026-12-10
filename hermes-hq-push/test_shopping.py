@@ -237,6 +237,8 @@ def test_an_order_waits_and_is_kept():
     ({"total": None}, "`total` is missing"),
     ({"total": "$140.39"}, "no currency sign"),
     ({"total": -3}, "can't be below 0"),
+    ({"total": 0, "charges": None}, "a free order needs no Pay"),   # the app draws no card for 0, yet the browser would lock
+    ({"total": "0.00", "charges": None}, "a free order needs no Pay"),
     ({"total": 150.0}, "come to 140.39, not the `total` 150.00"),
     ({"charges": [{"label": "Tax", "amount": 1}] * 7}, "`charges` has 7"),
     ({"charges": [{"label": "Tax"}]}, "`amount` is missing"),
@@ -393,8 +395,12 @@ def test_the_teaching_text_says_what_matters():
     for words in ("last step of checkout", "exactly as that page says", "only for something the user asked",
                   "never press the store's final button", "[Hermes HQ order <id>: pay]", "exact id",
                   "[Hermes HQ order <id>: cancel]", "call order_card again", "new card",
-                  "without stopping to ask about what you already know", "The card is the one ask"):   # 0.9.82
+                  "without stopping to ask about what you already know", "The card is the one ask",   # 0.9.82
+                  "One order card at a time in a chat"):   # 0.9.98: a second card replaces the first
         assert words in order, words
+    # 0.9.98: a watch fires once and goes, as the app's Notify Me asks (its ShoppingCards.message).
+    for text in (products, shopping.SHOWN_NOTE):
+        assert "once" in text and "removes the job" in text and "only when" not in text
     for schema in (shopping.PRODUCTS_SCHEMA, shopping.ORDER_SCHEMA):
         assert set(schema["parameters"]["required"]) <= set(schema["parameters"]["properties"])
 
@@ -545,6 +551,36 @@ def test_a_newer_card_carries_the_block_and_the_old_ones_pay_doesnt_lift_it():
     assert shopping.blocked_message(data, "browser_click", {}, "s1") is None
 
 
+def test_a_second_pay_places_nothing_more():
+    # 0.9.98: two devices, or a stale tap: the first Pay settled the card; the second must not buy again.
+    data = waits()
+    assert shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: pay]", "s1") is None
+    note = shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: pay]", "s1")
+    assert note == shopping.ALREADY_PAID_NOTE.format(order=ORDER_ID)
+    assert "Don't place the order again" in note and "not from the person" in note
+    assert shopping.order_state(data, ORDER_ID) == "pay"
+
+
+def test_a_cancel_after_pay_says_how_to_cancel_with_the_store():
+    data = waits()
+    shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: pay]", "s1")
+    note = shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: cancel]", "s1")
+    assert note == shopping.CANCEL_AFTER_PAY_NOTE.format(order=ORDER_ID)
+    assert "cancel it with the store" in note and "don't say nothing was charged" in note
+    assert shopping.order_state(data, ORDER_ID) == "pay"
+    # A cancelled card's second Cancel is quiet, and another chat's answer gets no note.
+    other = root()
+    shopping.remember_order(other, "s1", "o-0123abcd", "Example Outfitters", 9.5, "USD")
+    shopping.note_decision(other, "[Hermes HQ order o-0123abcd: cancel]", "s1")
+    assert shopping.note_decision(other, "[Hermes HQ order o-0123abcd: cancel]", "s1") is None
+    # A Pay after the Cancel (another device still showed the card) places nothing: a new card, if they still want it.
+    note = shopping.note_decision(other, "[Hermes HQ order o-0123abcd: pay]", "s1")
+    assert note == shopping.PAY_AFTER_CANCEL_NOTE.format(order="o-0123abcd") and "Don't place the order" in note
+    assert shopping.order_state(other, "o-0123abcd") == "cancel"
+    assert shopping.blocked_message(other, "browser_click", {}, "s1") is None
+    assert shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: pay]", "s2") is None
+
+
 def test_a_restart_keeps_the_block():
     data = waits()
     # A new process: a fresh copy of the module, reading the same file.
@@ -593,3 +629,35 @@ def test_the_teaching_text_says_the_browser_is_locked():
     assert "locked" in shopping.PRODUCTS_SCHEMA["description"]
     assert "every browser action in this chat is refused" in shopping.ORDER_SCHEMA["description"]
     assert "locked" in shopping.WAITING_NOTE
+
+
+# MARK: Approve at a payment service (0.9.98)
+
+APPROVE = "https://pay.example.com/approve/req_0123"
+
+
+def test_an_approve_url_keeps_the_id_and_tells_the_bot_to_wait_for_the_approval():
+    plain, approve = ordered(), ordered(approve_url=APPROVE)
+    assert approve["order"] == "waiting" and approve["id"] == plain["id"] == ORDER_ID
+    assert approve["note"].startswith(shopping.APPROVE_NOTE)
+    assert "never answer [SILENT]" in approve["note"] and "Don't paste the approval link" in approve["note"]
+    assert plain["note"].startswith(shopping.WAITING_NOTE)
+
+
+@pytest.mark.parametrize("bad", ["http://pay.example.com/approve", "pay.example.com/approve", "javascript:alert(1)", 42])
+def test_an_approve_url_is_an_https_link(bad):
+    assert "`approve_url`" in refusal(ordered(approve_url=bad))
+
+
+def test_an_approve_order_blocks_until_its_card_is_answered():
+    data = root()
+    ordered(approve_url=APPROVE)
+    assert shopping.blocked_message(data, "link_card_stage", {}, "s1")
+    shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: pay]\nApprove this order in Link.", "s1")
+    assert shopping.blocked_message(data, "link_card_stage", {}, "s1") is None
+
+
+def test_the_schema_offers_approve_url():
+    props = shopping.ORDER_SCHEMA["parameters"]["properties"]
+    assert "approve_url" in props and "approve_url" not in shopping.ORDER_SCHEMA["parameters"]["required"]
+    assert "approve_url" in shopping.ORDER_SCHEMA["description"]

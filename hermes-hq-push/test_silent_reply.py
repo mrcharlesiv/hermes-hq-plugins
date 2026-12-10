@@ -155,3 +155,54 @@ def test_local_source_bot_chats_send_reply_alerts(tmp_path):
     watcher.poll()
     assert len(sent) == 1
     assert sent[0].kind == "turnDone" and sent[0].text == "The build is green." and sent[0].outside == ""
+
+
+# 0.9.98: a turn that only showed an alert card and wrote nothing alerts what the card says, not "(empty)" or nothing.
+CARD = {"app": "Slack", "from": "Dana Reyes", "where": "DM", "body": "Can you review the deck by 3?"}
+SHOWN = json.dumps({"alert": "shown", "id": "n-0123abcd", "note": "…"}, ensure_ascii=False)
+
+
+def notifies(*cards, bridged=False):
+    if bridged:   # a deferred tool, called through Hermes's tool_call bridge
+        calls = [{"function": {"name": "tool_call", "arguments": json.dumps(
+            {"calls": [{"name": "notify_message", "arguments": c} for c in cards]})}}]
+    else:
+        calls = [{"function": {"name": "notify_message", "arguments": json.dumps(c)}} for c in cards]
+    return json.dumps(calls)
+
+
+@pytest.mark.parametrize("ending", ["(empty)", "[SILENT]", "  "])
+def test_an_alert_only_turn_alerts_what_the_card_says(tmp_path, ending):
+    rows = [("user", "[Cronjob inbox-watch] 1 new DM", None, None), ("assistant", "", "tool_calls", notifies(CARD)),
+            ("tool", SHOWN, None, None), ("assistant", ending, "stop", None)]
+    assert alerts_for(tmp_path, rows) == ["Dana Reyes: Can you review the deck by 3?"]
+
+
+def test_the_last_shown_card_and_the_bridge_count():
+    from alert_copy import alert, alert_card_line
+    assert alert_card_line({"body": "  Ship it?  "}) == "Ship it?"
+    assert alert_card_line({"from": "Sam\nExample", "body": ""}) == ""
+    assert alert("turnDone", "Ivy", "Dana Reyes: Can you review the deck by 3?") == {
+        "title": "Ivy", "body": "Dana Reyes: Can you review the deck by 3?"}
+
+
+def test_a_bridged_digest_alerts_its_last_card(tmp_path):
+    later = {**CARD, "from": "Sam Example", "body": "The build is red on main."}
+    rows = [("user", "[Cronjob inbox-watch] 2 new", None, None),
+            ("assistant", "", "tool_calls", notifies(CARD, later, bridged=True)), ("tool", SHOWN, None, None),
+            ("assistant", "(empty)", "stop", None)]
+    assert alerts_for(tmp_path, rows) == ["Sam Example: The build is red on main."]
+
+
+def test_words_of_its_own_or_a_refused_card_alert_as_before(tmp_path):
+    said = [("user", "Anything new?", None, None), ("assistant", "", "tool_calls", notifies(CARD)),
+            ("tool", SHOWN, None, None), ("assistant", "Dana needs the deck review by 3.", "stop", None)]
+    assert alerts_for(tmp_path, said) == ["Dana needs the deck review by 3."]
+    refused = [("user", "Anything new?", None, None), ("assistant", "", "tool_calls", notifies(CARD)),
+               ("tool", json.dumps({"status": "failed", "error": "…"}), None, None), ("assistant", "[SILENT]", "stop", None)]
+    assert alerts_for(tmp_path / "refused", refused) == []
+    # A card from an earlier turn doesn't speak for this one.
+    earlier = [("user", "Anything new?", None, None), ("assistant", "", "tool_calls", notifies(CARD)),
+               ("tool", SHOWN, None, None), ("assistant", "Here it is.", "stop", None),
+               ("user", "[Cronjob inbox-watch] nothing new", None, None), ("assistant", "[SILENT]", "stop", None)]
+    assert alerts_for(tmp_path / "earlier", earlier) == ["Here it is."]

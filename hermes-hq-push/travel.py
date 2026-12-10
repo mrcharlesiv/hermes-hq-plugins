@@ -62,7 +62,7 @@ MAX_STOPS = 9
 MAX_URL = 2048
 MAX_FARE = 10_000_000      # the app drops a fare at or above this as a mistake
 # What the card shows of each text; longer text is cut there by the app (the call is not refused for it).
-LENGTHS = {"note": 200, "step": 60, "relaxed": 60, "follow_up": 60, "airline": 60, "flight_number": 24, "time": 40,
+LENGTHS = {"note": 200, "trip": 120, "step": 60, "relaxed": 60, "follow_up": 60, "airline": 60, "flight_number": 24, "time": 40,
            "duration": 30, "stop_summary": 60, "cabin": 40, "fare_tier": 40, "badge": 28, "bag": 80, "rule": 120,
            "layover": 60, "why": 120, "caution": 120, "location": 80, "date": 40, "guests": 40, "name": 140,
            "neighborhood": 80, "address": 200, "cancellation": 100, "breakfast": 60, "distance": 60, "amenity": 40}
@@ -85,8 +85,8 @@ _TAPS = (
     "the price, the rules and that it is still available, fill in what the booking needs up to the payment step, then "
     "call order_card with the total that page will charge and stop (if you have no order_card, stop there and ask for "
     "their OK in words with the total); never pay or confirm the booking yourself. On watch price: set up a "
-    "scheduled job that checks that page and messages them only when the price drops below the one on the card, then "
-    "say in one line that the watch is set.")
+    "scheduled job that checks that page, tells them once when the price drops below the one on the card, then "
+    "removes the job; say in one line that the watch is set.")
 
 FLIGHTS_SCHEMA = {
     "name": FLIGHTS_TOOL,
@@ -100,12 +100,16 @@ FLIGHTS_SCHEMA = {
         "found it (not a search form you haven't filled). When nothing matches exactly and you widened the search, "
         "say what you relaxed in `relaxed_filters`. Your reasons go in `why` and downsides in `caution`, not in your "
         "reply. This tool books nothing: it returns {flights: \"shown\", ids} at once. Then don't repeat the flights' "
-        "times, fares or links in your reply: end it with one short line (your pick and why, or a question). " + _TAPS),
+        "times, fares or links in your reply: end it with one short line at most (your pick and why, or a question; "
+        "only a question, or nothing, when `note` already says your pick). " + _TAPS),
     "parameters": {
         "type": "object",
         "properties": {
             "note": {"type": "string",
                      "description": "Optional. One short line shown above the cards: which one you'd pick and why."},
+            "trip": {"type": "string",
+                     "description": "Optional, one line over the cards: route, dates, one way or round trip, and who "
+                                    "travels: SFO → JFK · Fri Mar 6 – Mon Mar 9 · Round trip · 2 adults."},
             "step": {"type": "string",
                      "description": "Optional, a few words on where you are: Checking the fare."},
             "relaxed_filters": {"type": "array", "items": {"type": "string"},
@@ -124,11 +128,13 @@ FLIGHTS_SCHEMA = {
                         "destination": {"type": "string",
                                         "description": "The 3-letter IATA airport code it ends at: JFK."},
                         "depart_time": {"type": "string",
-                                        "description": "When it leaves, as the page says: Fri Mar 6, 8:05 AM."},
+                                        "description": "When it leaves, the time alone (the date goes in `trip`): "
+                                                       "8:05 AM."},
                         "arrive_time": {"type": "string",
-                                        "description": "When it lands (with +1 when it is the next day): 4:40 PM."},
+                                        "description": "When it lands, with +1 when it is the next day: 4:40 PM +1."},
                         "duration": {"type": "string", "description": "Optional, door to door: 5h 35m."},
-                        "stops": {"type": "integer", "description": f"0 for nonstop, up to {MAX_STOPS}."},
+                        "stops": {"type": "integer",
+                                  "description": f"How many stops the page shows: 0 for nonstop, up to {MAX_STOPS}."},
                         "stop_summary": {"type": "string",
                                          "description": "Optional, as the page says: 1 stop in DEN (1h 10m)."},
                         "cabin": {"type": "string", "description": "Optional: Economy, Premium economy, Business."},
@@ -138,7 +144,8 @@ FLIGHTS_SCHEMA = {
                                                  "now. " + _PRICE_WORDS},
                         "was": {"type": "number",
                                 "description": "Only when the page shows a struck-through higher fare."},
-                        "currency": {"type": "string", "description": "ISO 4217 code: USD (the default), EUR, GBP…"},
+                        "currency": {"type": "string",
+                                     "description": "ISO 4217 code of the page's prices: USD, EUR, GBP…"},
                         "url": {"type": "string",
                                 "description": "https deep link to this option on the airline's or booking site's "
                                                "page."},
@@ -170,7 +177,7 @@ FLIGHTS_SCHEMA = {
                         "caution": {"type": "array", "items": {"type": "string"},
                                     "description": f"Up to {MAX_CAUTION} short downsides worth knowing."},
                     },
-                    "required": ["airline", "origin", "destination", "price", "url"],
+                    "required": ["airline", "origin", "destination", "stops", "price", "currency", "url"],
                 },
             },
             "follow_ups": {"type": "array", "items": {"type": "string"},
@@ -195,7 +202,8 @@ HOTELS_SCHEMA = {
         "`total_price` are the prices the page shows for those dates; `url` is one https deep link to that hotel's "
         "page for those dates. Your reasons go in `why` and downsides in `caution`, not in your reply. This tool books "
         "nothing: it returns {hotels: \"shown\", ids} at once. Then don't repeat the hotels' names, rates or links in "
-        "your reply: end it with one short line (your pick and why, or a question). " + _TAPS),
+        "your reply: end it with one short line at most (your pick and why, or a question; only a question, or "
+        "nothing, when `note` already says your pick). " + _TAPS),
     "parameters": {
         "type": "object",
         "properties": {
@@ -229,7 +237,8 @@ HOTELS_SCHEMA = {
                         "total_price": {"type": "number",
                                         "description": "The total for the stay as the page shows it, taxes as it "
                                                        "says."},
-                        "currency": {"type": "string", "description": "ISO 4217 code: USD (the default), EUR, GBP…"},
+                        "currency": {"type": "string",
+                                     "description": "ISO 4217 code of the page's prices: USD, EUR, GBP…"},
                         "was": {"type": "number",
                                 "description": "Only when the page shows a struck-through higher nightly rate."},
                         "image": {"type": "string",
@@ -252,7 +261,7 @@ HOTELS_SCHEMA = {
                         "caution": {"type": "array", "items": {"type": "string"},
                                     "description": f"Up to {MAX_CAUTION} short downsides worth knowing."},
                     },
-                    "required": ["name", "url", "image"],
+                    "required": ["name", "url", "image", "currency"],
                 },
             },
             "follow_ups": {"type": "array", "items": {"type": "string"},
@@ -265,10 +274,11 @@ HOTELS_SCHEMA = {
 
 SHOWN_NOTE = (
     "The user now sees these {kind} as cards, each with Book and Watch Price. Nothing has been booked. Don't repeat "
-    "their details, prices or links: end your reply with one short line at most (your pick, or a question). A tap "
+    "their details, prices or links: end your reply with one short line at most (your pick, or a question; only a "
+    "question, or nothing, when `note` already says your pick). A tap "
     "arrives as a message starting \"[Hermes HQ travel <id>: book]\": open that option's page, check the price and "
     "rules, take it up to the payment step and call order_card with the total, never paying or confirming first. "
-    "\"watch price\": set up a scheduled job that tells them only when the price drops.")
+    "\"watch price\": set up a scheduled job that tells them once when the price drops, then removes the job.")
 
 
 # MARK: The switches
@@ -451,8 +461,10 @@ class _Check:
 
     def currency(self, obj: dict, where: str) -> str:
         value = obj.get("currency")
-        if value is None or value == "":
-            return "USD"
+        if value is None or value == "":   # never taken as USD: a euro fare shown as dollars is wrong
+            self.problems.append(f"{where}`currency` is missing: the 3-letter ISO code of the page's prices, USD, "
+                                 "EUR, GBP.")
+            return ""
         if not isinstance(value, str) or not _CURRENCY.match(value.strip()):
             self.problems.append(f"{where}`currency` is {json.dumps(value, ensure_ascii=False)}: use the 3-letter ISO "
                                  "code in capitals, USD, EUR, GBP (not a symbol).")
@@ -510,6 +522,7 @@ def check_flights(args) -> tuple[list[str], list[str], list[str]]:
     if not isinstance(args, dict):
         return ["The arguments are an object: {flights: [...]}."], [], []
     c.text(args, "note", "", "note")
+    c.text(args, "trip", "", "trip")
     c.text(args, "step", "", "step")
     c.texts(args, "relaxed_filters", "", "relaxed", MAX_RELAXED)
     c.texts(args, "follow_ups", "", "follow_up", MAX_FOLLOW_UPS)
@@ -528,6 +541,8 @@ def check_flights(args) -> tuple[list[str], list[str], list[str]]:
         depart = c.text(flight, "depart_time", where, "time")
         c.text(flight, "arrive_time", where, "time")
         c.text(flight, "duration", where, "duration")
+        if flight.get("stops") in (None, ""):   # the app would read a missing count as nonstop
+            c.problems.append(f"{where}`stops` is missing: 0 for nonstop, or how many the page shows.")
         c.whole(flight, "stops", where, 0, MAX_STOPS)
         c.text(flight, "stop_summary", where, "stop_summary")
         c.text(flight, "cabin", where, "cabin")

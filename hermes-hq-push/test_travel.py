@@ -117,9 +117,26 @@ def test_a_good_flights_call_is_shown_and_says_what_comes_next():
 
 
 def test_only_what_a_flight_card_needs_is_required():
-    reply = flights({"airline": "Example Air", "origin": "SFO", "destination": "JFK", "price": "199",
-                     "url": FLIGHT_URL})
+    reply = flights({"airline": "Example Air", "origin": "SFO", "destination": "JFK", "stops": 0, "price": "199",
+                     "currency": "USD", "url": FLIGHT_URL})
     assert reply["flights"] == "shown"
+
+
+def test_a_flight_says_its_stops_and_currency():
+    # 0.9.98: the app reads a missing `stops` as Nonstop and a missing currency as USD; neither is a guess to make.
+    assert "`stops` is missing" in refusal(flights({**FLIGHT, "stops": None}))
+    assert "`stops` is missing" in refusal(flights({**STOPPING, "stops": ""}))
+    assert "`currency` is missing" in refusal(flights({**FLIGHT, "currency": None}))
+    assert "`currency` is missing" in refusal(hotels({**HOTEL, "currency": ""}))
+
+
+def test_a_trip_line_is_one_short_text():
+    trip = "SFO → JFK · Fri Mar 6 – Mon Mar 9 · Round trip · 2 adults"
+    bare = {**FLIGHT, "depart_time": "8:05 AM", "arrive_time": "4:40 PM +1"}
+    assert flights(bare, trip=trip)["flights"] == "shown"
+    assert "`trip`" in refusal(flights(trip=["SFO", "JFK"]))
+    reply = flights(trip="x" * 130)
+    assert reply["flights"] == "shown" and "`trip`" in reply["note"]
 
 
 @pytest.mark.parametrize("change, words", [
@@ -168,7 +185,7 @@ def test_long_flight_text_is_said_back_not_refused():
 # MARK: show_hotels
 
 def test_a_good_hotels_call_is_shown():
-    second = {"name": "Example Inn", "url": "https://example.net/inn", "total_price": 480,
+    second = {"name": "Example Inn", "url": "https://example.net/inn", "total_price": 480, "currency": "EUR",
               "image": "https://example.net/img/inn.jpg"}
     reply = hotels(HOTEL, second, location="Old Town", check_in="Fri Mar 6", check_out="Mon Mar 9",
                    guests="2 adults, 1 room", follow_ups=["Show cheaper ones"])
@@ -269,11 +286,21 @@ def test_the_teaching_text_says_what_matters():
             assert words in text, words
         assert set(schema["parameters"]["required"]) <= set(schema["parameters"]["properties"])
     flight = travel.FLIGHTS_SCHEMA["parameters"]["properties"]["flights"]["items"]
-    assert set(flight["required"]) == {"airline", "origin", "destination", "price", "url"}
+    assert set(flight["required"]) == {"airline", "origin", "destination", "stops", "price", "currency", "url"}
+    # 0.9.98: bare times on each row, the dates in `trip`; no currency is assumed; the pick is said once.
+    assert "trip" in travel.FLIGHTS_SCHEMA["parameters"]["properties"]
+    assert flight["properties"]["depart_time"]["description"].endswith(": 8:05 AM.")
+    assert flight["properties"]["arrive_time"]["description"].endswith(": 4:40 PM +1.")
+    for schema in (travel.FLIGHTS_SCHEMA, travel.HOTELS_SCHEMA):
+        assert "the default" not in json.dumps(schema)
+        assert "when `note` already says your pick" in schema["description"]
+    assert "when `note` already says your pick" in travel.SHOWN_NOTE
+    for text in (travel.FLIGHTS_SCHEMA["description"], travel.SHOWN_NOTE):
+        assert "once" in text and "removes the job" in text and "only when" not in text
     assert {"segments", "relaxed_filters"} <= set(flight["properties"]) | set(
         travel.FLIGHTS_SCHEMA["parameters"]["properties"])
     hotel = travel.HOTELS_SCHEMA["parameters"]["properties"]["hotels"]["items"]
-    assert set(hotel["required"]) == {"name", "url", "image"}
+    assert set(hotel["required"]) == {"name", "url", "image", "currency"}
 
 
 # MARK: The route and the add-on

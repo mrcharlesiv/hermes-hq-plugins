@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
@@ -84,7 +83,7 @@ SCHEMA = {
             "from": {"type": "string", "description": "Who sent or triggered it (name, handle, or email)."},
             "workspace": {"type": "string", "description": "Optional workspace, team, server, or account name."},
             "where": {"type": "string", "description": "Channel, DM, thread, repo#number, or location (e.g. \"DM\", \"#launch\", \"acme/app#412\")."},
-            "when": {"type": "string", "description": "Human timestamp or time window (e.g. \"2:14 PM\", \"5m ago\", \"3:00 PM – 3:30 PM\")."},
+            "when": {"type": "string", "description": "When it was sent or happens, as a time, never \"ago\" (the card keeps it): \"Tue 2:14 PM\", \"3:00 PM – 3:30 PM\"."},
             "title": {"type": "string", "description": "Optional subject line, issue/PR title, or event name."},
             "badge": {"type": "string", "description": "Short pill tag (e.g. \"Urgent\", \"DM\", \"Mention\", \"Review\", \"CI Failed\", \"Meeting\")."},
             "severity": {"type": "string", "enum": sorted(VALID_SEVERITIES), "description": "Optional visual severity tone."},
@@ -181,9 +180,6 @@ JOB_NOTE = (
     "with `tool_describe` and call it through `tool_call`. Don't mention this note.]"
 )
 
-MARK_RX = re.compile(r"^\s*\[Hermes HQ alert (n-[0-9a-f]{8}): (reply|respond|investigate|follow_up|action)\]")
-
-
 def switched_on(data_dir: Path) -> bool:
     try:
         return not (Path(data_dir) / SWITCH).exists()
@@ -210,9 +206,15 @@ def status(data_dir: Path) -> dict:
     return {"alertCards": switched_on(data_dir), "alertCardsShown": cards_shown(data_dir)}
 
 
+# What Foundation's `.whitespacesAndNewlines` trims (Python's strip() also takes U+001C–U+001F, and not U+200B).
+_SPACE = "\t\n\v\f\r \x85\xa0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200C)) + "\u2028\u2029\u202f\u205f\u3000"
+
+
 def alert_id(app: str, sender: str, place: str, body: str) -> str:
-    """Matches `MessageAlertCards.id(app:from:place:body:)` in Hermes HQ Native byte for byte."""
-    joined = "\n".join([(app or "").strip(), (sender or "").strip(), (place or "").strip(), (body or "").strip()])
+    """The app's `MessageAlertCards.id(app:from:place:body:)`: "n-" and 8 hex digits of SHA-256 over the four values,
+    each trimmed as Swift trims, joined by newlines. For a notify_message call the app hashes the raw `app`, `from`,
+    `where` and `body` args (its canonical names are for display only), so pass those as the bot wrote them."""
+    joined = "\n".join(str(v or "").strip(_SPACE) for v in (app, sender, place, body))
     return "n-" + hashlib.sha256(joined.encode()).hexdigest()[:8]
 
 
@@ -303,7 +305,7 @@ def take(args) -> str:
     wrong = _error(args)
     if wrong:
         return _failed(wrong)
-    new_id = alert_id(_text(args, "app"), _text(args, "from"), _text(args, "where"), _text(args, "body"))
+    new_id = alert_id(*(args.get(k) if isinstance(args.get(k), str) else "" for k in ("app", "from", "where", "body")))
     return _reply({"alert": "shown", "id": new_id, "note": SHOWN_NOTE})
 
 

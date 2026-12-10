@@ -123,6 +123,54 @@ def test_send_lets_the_text_out_and_skip_keeps_it_held():
     assert drafts.blocked_message("send_message", {"text": BODY + " Bring the forecast too."}, "s1")
 
 
+def test_the_refusal_points_to_the_card_or_a_fresh_one():
+    # 0.9.98: "(or their own words)" promised a way out the guard never took.
+    taken()
+    message = drafts.blocked_message("send_message", {"text": BODY}, "s1")
+    assert "tap Send on the card" in message and "call draft_message again" in message
+    assert "own words" not in message
+
+
+@pytest.mark.parametrize("words", ["send it", "Send it.", "go ahead", "ok, send it please", "Yes, post it!",
+                                   "go ahead and send it", "  send\n"])
+def test_a_typed_approval_lets_the_newest_waiting_draft_out(words):
+    later = "Hi Sam, the Q4 plan is ready for review. Could you look at it before Friday's meeting?"
+    taken(), taken(to="Sam", body=later)
+    drafts._drafts[drafts.draft_id("Slack", "Sam", "", later)]["at"] += 1
+    drafts.note_decision(words, "s1")
+    assert drafts.blocked_message("send_message", {"text": later}, "s1") is None
+    assert drafts.blocked_message("send_message", {"text": BODY}, "s1")   # only the newest card
+
+
+@pytest.mark.parametrize("words", ["yes", "send it but say 3 PM", "what's on Monday?", "don't send it",
+                                   "send the other one", "ok"])
+def test_other_typed_words_let_nothing_out(words):
+    taken()
+    drafts.note_decision(words, "s1")
+    assert drafts.blocked_message("send_message", {"text": BODY}, "s1")
+
+
+def test_a_typed_approval_never_undoes_dont_send_or_reaches_another_chat():
+    draft = taken()
+    drafts.note_decision(f"[Hermes HQ draft {draft['id']}: skip]\nDon't send this draft.", "s1")
+    drafts.note_decision("actually send it", "s1")
+    drafts.note_decision("send it", "s1")
+    assert drafts.blocked_message("send_message", {"text": BODY}, "s1")
+    taken("s2")
+    drafts.note_decision("send it", "s3")
+    assert drafts.blocked_message("send_message", {"text": BODY}, "s2")
+
+
+def test_a_redraft_with_the_same_words_keeps_its_send():
+    draft = taken()
+    drafts.note_decision(f"[Hermes HQ draft {draft['id']}: send]\n{BODY}", "s1")
+    assert taken()["id"] == draft["id"]
+    assert drafts.blocked_message("send_message", {"text": BODY}, "s1") is None
+    # Another chat's draft with the same words waits on its own.
+    taken("s2")
+    assert drafts.blocked_message("send_message", {"text": BODY}, "s2")
+
+
 def test_only_the_apps_own_first_line_is_an_answer():
     assert drafts.decision("[Hermes HQ draft d-0123abcd: send]\nwords") == ("d-0123abcd", "send")
     assert drafts.decision("  [Hermes HQ draft d-0123abcd: skip]") == ("d-0123abcd", "skip")
