@@ -573,7 +573,8 @@ def _draft_veto(tool_name, args, session_id):
 def transform_tool_result(tool_name="", result=None, task_id="", **kwargs):
     """[0.9.62] A browser_vault call is over: a sign-in frame it used is let go, and "no code field" says the person
     can't type into the page (gateway_logins.vault_result). [0.9.89] Ending browser_ask_user settles its push alert.
-    [0.9.91] A skipped or 'explain first' clarify result arms show_first so the bot writes context before asking again."""
+    [0.9.91] A skipped or 'explain first' clarify result arms show_first so the bot writes context before asking again.
+    [0.9.99] Any other tool's output that carries a Link approval link gets a note: in the app, show it on order_card."""
     if tool_name == "clarify":
         try:
             return show_first.note_clarify_result(kwargs.get("session_id") or task_id, result)
@@ -584,6 +585,11 @@ def transform_tool_result(tool_name="", result=None, task_id="", **kwargs):
         _browser_ask_settle(kwargs)
         return None
     if tool_name != "browser_vault":
+        try:
+            return shopping.link_approve_note(result)
+        except Exception:
+            log.debug("hermes-hq-push: Link approval note skipped", exc_info=True)
+            return None
         return None
     try:
         return gateway_logins.vault_result(tool_name, result, task_id or "default")

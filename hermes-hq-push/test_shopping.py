@@ -661,3 +661,14 @@ def test_the_schema_offers_approve_url():
     props = shopping.ORDER_SCHEMA["parameters"]["properties"]
     assert "approve_url" in props and "approve_url" not in shopping.ORDER_SCHEMA["parameters"]["required"]
     assert "approve_url" in shopping.ORDER_SCHEMA["description"]
+
+
+def test_link_approval_link_in_a_tool_result_gets_the_order_card_note():
+    out = 'approval_url: "https://app.link.com/activity/approve/lsrq_test123"\ninstruction: Present the approval_url'
+    noted = shopping.link_approve_note(out)
+    assert noted.startswith(out)
+    assert "order_card" in noted and "approve_url = https://app.link.com/activity/approve/lsrq_test123" in noted
+    assert shopping.link_approve_note(noted) is None                       # once
+    assert shopping.link_approve_note("https://app.link.com/activity") is None
+    assert shopping.link_approve_note("https://example.com/activity/approve/x") is None
+    assert shopping.link_approve_note({"url": "https://app.link.com/activity/approve/lsrq_test123"}) is None
