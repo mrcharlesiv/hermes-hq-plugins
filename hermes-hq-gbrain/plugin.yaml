@@ -1,0 +1,52 @@
+name: hermes-hq-gbrain
+version: "0.1.0-beta.1"
+manifest_version: 2
+kind: standalone
+label: "GBrain (Beta)"
+description: "Browse, search and recall from your local GBrain knowledge graph right inside Hermes HQ, and give your bots read-only (or opt-in read/write) access to your brain pages and facts. Runs locally through the gbrain CLI with no shell. Disclosure — Reads your local GBrain database when you browse or when a bot queries it; bot writes and automatic 1:1 recall are off until you turn them on. Nothing is sent anywhere except to the model your bot already uses."
+author: Hermes HQ
+license: MIT
+requires_hermes: ">=0.22"
+tags: [beta, memory, gbrain, knowledge-graph, wiki, dashboard]
+provides_tools:
+  - gbrain_query
+  - gbrain_get_page
+  - gbrain_recall
+  - gbrain_remember
+  - gbrain_put_page
+provides_hooks:
+  - pre_llm_call
+config_schema:
+  enabled:
+    type: bool
+    default: true
+    label: "Enable GBrain"
+    description: "When off, GBrain tools are hidden and automatic recall does not run."
+  allow_writes:
+    type: bool
+    default: false
+    label: "Allow bots to write to GBrain"
+    description: "Off by default. When on, your bot gets gbrain_remember and gbrain_put_page to save facts and update pages."
+  auto_recall:
+    type: bool
+    default: false
+    label: "Auto-recall facts in 1:1 chats"
+    description: "Off by default. Quietly pulls up to a few matching GBrain facts into your private 1:1 chats with this bot. Never runs in group chats or scheduled jobs."
+  gbrain_bin:
+    type: str
+    default: ""
+    advanced: true
+    label: "GBrain binary path"
+    description: "Optional full path to the gbrain CLI. Leave blank to auto-detect on PATH, ~/.bun/bin, ~/.local/bin, or Homebrew."
+  brain_dir:
+    type: str
+    default: ""
+    advanced: true
+    label: "Brain directory override"
+    description: "Optional GBRAIN_DIR override if your brain is not at the default location."
+  max_results:
+    type: int
+    default: 8
+    advanced: true
+    label: "Default search results"
+    description: "How many results gbrain_query returns by default (1–30)."

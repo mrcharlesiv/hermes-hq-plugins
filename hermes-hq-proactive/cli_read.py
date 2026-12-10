@@ -80,6 +80,30 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             "--save-attachments", "--delete", "--send", "--reply", "--edit",
         }),
     },
+    "gbrain": {
+        "mode": "prefix",
+        "allow": (
+            ("query",),
+            ("search",),
+            ("get",),
+            ("list",),
+            ("find",),
+            ("backlinks",),
+            ("graph",),
+            ("timeline",),
+            ("recall",),
+            ("stats",),
+            ("health",),
+            ("profile",),
+            ("salience",),
+            ("propose",),
+            ("version",),
+        ),
+        "deny_flags": frozenset({
+            "--fix", "--apply", "--yes", "--remediate", "--write", "--delete",
+            "--remove", "--install", "--output", "-o", "--save", "--execute", "--eval",
+        }),
+    },
 }
 
 DEFAULT_PROGRAMS: Tuple[str, ...] = ("gh", "gws", "spark")
@@ -98,6 +122,10 @@ _SAFE_ENV_PASSTHROUGH = (
     "XDG_CACHE_HOME",
     "GWS_CONFIG_DIR",
     "GOOGLE_WORKSPACE_CLI_CONFIG_DIR",
+    "GBRAIN_DIR",
+    "GBRAIN_HOME",
+    "GBRAIN_BRAIN_ID",
+    "GBRAIN_CONFIG",
 )
 
 
@@ -124,6 +152,7 @@ _FALLBACK_SYSTEM_BIN_DIRS: Tuple[str, ...] = (
 )
 
 _FALLBACK_HOME_BIN_REL_DIRS: Tuple[str, ...] = (
+    ".bun/bin",
     ".local/bin",
     "local/node/bin",
     ".npm-global/bin",

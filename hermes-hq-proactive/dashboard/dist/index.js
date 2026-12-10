@@ -3810,6 +3810,19 @@
             tone: "tint",
             checked: appsOn,
           }),
+          toggle(
+            "gbrain_enabled",
+            "GBrain knowledge base",
+            st.gbrain_available
+              ? "Read-only background on people, companies and projects from your local GBrain."
+              : "Install GBrain on this computer to pull read-only background into check-ins.",
+            "read",
+            {
+              icon: "doc",
+              tone: "tint",
+              checked: !!cfg.gbrain_enabled,
+            }
+          ),
           overview.is_main_bot
             ? toggle("watch_all_bots", "Your other bots", otherBotsWords(overview, cfg, bots), "read", {
                 icon: "list",

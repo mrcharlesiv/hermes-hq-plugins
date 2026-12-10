@@ -236,6 +236,7 @@ class SettingsPatch(BaseModel):
     evening_time: Optional[str] = None
     live_radar_hours: Optional[int] = None
     scout_tools_enabled: Optional[bool] = None
+    gbrain_enabled: Optional[bool] = None
     cli_read_enabled: Optional[bool] = None
     cli_read_programs: Optional[List[str]] = None
     watch_bots: Optional[List[str]] = None

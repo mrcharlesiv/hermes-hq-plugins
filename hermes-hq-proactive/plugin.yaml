@@ -1,5 +1,5 @@
 name: hermes-hq-proactive
-version: "0.8.0-beta.2"
+version: "0.8.0-beta.3"
 manifest_version: 2
 kind: standalone
 label: "Proactivity (Beta)"
@@ -99,6 +99,11 @@ config_schema:
     default: true
     label: "Read connected apps (read-only)"
     description: "Lets check-ins and heads-ups read this bot's connected calendar, mail, Slack, Notion and docs, strictly read-only, so what it raises cites real dates and documents."
+  gbrain_enabled:
+    type: bool
+    default: false
+    label: "Read GBrain knowledge base (read-only)"
+    description: "Off by default. Lets check-ins pull read-only background context on people, companies, and projects from your local GBrain knowledge base."
   watch_all_bots:
     type: bool
     default: true

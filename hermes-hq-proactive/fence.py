@@ -166,7 +166,7 @@ READ_TOKENS = frozenset({
     "describe", "lookup", "peek", "count", "stat", "stats", "status", "info", "inspect",
     "history", "events", "messages", "threads", "emails", "calendars", "channels", "files",
     "pages", "databases", "items", "records", "details", "summary", "profile", "me",
-    "reminders", "metrics", "location",
+    "reminders", "metrics", "location", "recall", "backlinks", "graph", "timeline", "traverse",
 })
 
 WRITE_TOKENS = frozenset({
