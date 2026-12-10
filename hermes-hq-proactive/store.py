@@ -3235,20 +3235,24 @@ class ProactiveStore:
                 conn.commit()
                 return expired
 
-    def get_deck_task_states(self, *, limit: int = 500) -> Dict[str, str]:
+    def get_deck_task_states(self, *, limit: int = 500, now: Optional[datetime] = None) -> Dict[str, str]:
         """Return ``{card_id: 'started' | 'hidden' | 'expired'}`` for cross-device deck sync.
 
         [proactivity-080] ``expired`` (the server retired it unanswered) is sent too, so an old deck
-        in the chat stops offering Start."""
+        in the chat stops offering Start. A pending card past its ``expires_at`` reads as expired
+        before the next sweep marks it."""
+        now_iso = policy.iso_utc(now or policy.utc_now())
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return {}
             with closing(conn):
                 rows = conn.execute(
-                    "SELECT card_id, status FROM deck_tasks WHERE status IN ('started', 'hidden', 'expired') "
+                    "SELECT card_id, CASE WHEN status='pending' THEN 'expired' ELSE status END AS status "
+                    "FROM deck_tasks WHERE status IN ('started', 'hidden', 'expired') "
+                    "OR (status='pending' AND expires_at IS NOT NULL AND expires_at <= ?) "
                     "ORDER BY COALESCE(answered_at, created_at) DESC LIMIT ?",
-                    (max(1, min(1000, int(limit))),),
+                    (now_iso, max(1, min(1000, int(limit)))),
                 ).fetchall()
                 return {str(r["card_id"]): str(r["status"]) for r in rows}
 
@@ -3305,12 +3309,20 @@ class ProactiveStore:
                         if existing.get("executed_at"):
                             conn.rollback()
                             return existing, False
+                        # An expired card still starts (the person tapped it), but the plan may be stale: say so.
+                        expires = str(existing.get("expires_at") or "")
+                        lapsed_on = (str(existing.get("answered_at") or expires or now_iso) if cur_status == "expired"
+                                     else expires if expires and expires <= now_iso else "")
                         cur = conn.execute(
                             "UPDATE deck_tasks SET status='started', answered_at=COALESCE(answered_at, ?), "
                             "executed_at=? WHERE card_id=? AND executed_at IS NULL",
                             (now_iso, now_iso, cid),
                         )
                         updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
+                        if lapsed_on:
+                            moment = policy.parse_iso(lapsed_on)
+                            local = clock.to_local(moment) if moment else None
+                            updated["expired_on"] = f"{local:%a %b} {local.day}" if local else lapsed_on[:10]
                         claimed = cur.rowcount == 1
                         status_changed = claimed and (cur_status != "started")
                     elif existing is None:
@@ -3643,7 +3655,8 @@ class ProactiveStore:
     ) -> tuple[Optional[Dict[str, Any]], bool]:
         """Atomically claim a stored deck task for one-shot Start execution.
 
-        Returns ``(None, False)`` for unknown/forged/stub card IDs and ``(row, False)`` if already executed.
+        Returns ``(None, False)`` for unknown/forged/stub card IDs and ``(row, False)`` if already executed. A card
+        that expired still starts; its row then carries ``expired_on`` ("Mon Dec 7") for the start context's warning.
         """
         return self._apply_deck_task_response(
             card_id, "start", actor=actor, now=now, require_existing=True, claim_execution=True

@@ -421,6 +421,10 @@ def start_context(task: Optional[Mapping[str, Any]], *, fallback_text: str = "")
             lines.append(f"Execution plan: {plan}")
         if loop_id:
             lines.append(f"Related open item id: {loop_id} (close with proactive_loop_resolve if settled).")
+        expired = _collapse(task.get("expired_on"))
+        if expired:
+            lines.append(f"This card expired on {expired}: check it still applies before acting, and if it no longer "
+                         "does, say so in one line instead.")
         lines.append(
             "Use your tools to gather any needed facts and deliver the finished draft, analysis, or plan directly in "
             "this reply. Never send an email/message or modify external systems without approval — if an external send "

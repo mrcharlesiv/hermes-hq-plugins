@@ -1070,7 +1070,7 @@ def test_opus_ux_api_and_edge_regressions(tmp_path):
     st.save_deck_task(card_id=cid, title="Prepare sprint demo", pitch="Sprint ends Friday.", action_prompt="Draft updated notes", now=NOW_UTC)
     refreshed = st.get_deck_task(cid)
     assert refreshed["status"] == "pending" and refreshed["answered_at"] is None
-    assert cid not in st.get_deck_task_states()
+    assert cid not in st.get_deck_task_states(now=NOW_UTC)
 
     # 2. Midday quiet: ignores old needs_you task from 3 days ago; allows 2 quick live checks if sources exist.
     tdb = tmp_path / "mid_tasks.db"
@@ -1505,3 +1505,33 @@ def test_beta4_cron_wrapped_radar_fence_and_morning_duet_polish(tmp_path: Path):
 
 
 
+
+
+def test_expired_cards_read_expired_and_start_with_a_warning(tmp_path):
+    # 0.7.0-beta.4: the app learns a card expired (and draws it without Start); a start of one says it may be stale.
+    st = ProactiveStore(data_dir=tmp_path / "exp", sync_hermes_config=False)
+    swept = deck.card_id("Prep for the Thu review", "The review is Thursday at 10.")
+    lapsed = deck.card_id("Draft the vendor nudge", "No reply since Monday.")
+    fresh = deck.card_id("Sum up the sprint", "Sprint ends Friday.")
+    for cid, title in ((swept, "Prep for the Thu review"), (lapsed, "Draft the vendor nudge"), (fresh, "Sum up the sprint")):
+        st.save_deck_task(card_id=cid, title=title, pitch="p", action_prompt="Do it", ttl_hours=24,
+                          now=NOW_UTC - timedelta(hours=30 if cid != fresh else 1))
+    st.expire_stale_deck_tasks(max_age_hours=72, now=NOW_UTC - timedelta(hours=5))   # expires_at passed: swept
+    assert st.get_deck_task(swept)["status"] == "expired" and st.get_deck_task(lapsed)["status"] == "expired"
+    st.save_deck_task(card_id=lapsed, title="Draft the vendor nudge", pitch="p", action_prompt="Do it", ttl_hours=24,
+                      now=NOW_UTC - timedelta(hours=30))   # pitched again: pending, but past expires_at already
+    assert st.get_deck_task(lapsed)["status"] == "pending"
+    states = st.get_deck_task_states(now=NOW_UTC)
+    assert states[swept] == "expired" and states[lapsed] == "expired" and fresh not in states
+
+    row, claimed = st.claim_deck_task_start(swept, now=NOW_UTC)
+    assert claimed and row["status"] == "started"
+    day = pkg.clock.to_local(policy.parse_iso(st.get_deck_task(swept)["answered_at"]))
+    assert row["expired_on"] == f"{day:%a %b} {day.day}"
+    text = deck.start_context(row)
+    assert f"This card expired on {row['expired_on']}: check it still applies before acting" in text
+    row2, claimed2 = st.claim_deck_task_start(lapsed, now=NOW_UTC)
+    assert claimed2 and row2["expired_on"]
+    row3, _ = st.claim_deck_task_start(fresh, now=NOW_UTC)
+    assert "expired_on" not in row3 and "expired" not in deck.start_context(row3)
+    assert st.get_deck_task_states(now=NOW_UTC)[swept] == "started"
