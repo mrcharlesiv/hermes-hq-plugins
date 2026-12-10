@@ -1044,3 +1044,25 @@ def register_tool(ctx, data_dir: Callable[[], Path], serves: Callable[[], bool])
                       handler=handle_products, description=PRODUCTS_SCHEMA["description"], emoji="🛍️")
     ctx.register_tool(name=ORDER_TOOL, toolset=TOOLSET, check_fn=on, schema=ORDER_SCHEMA, handler=handle_order,
                       description=ORDER_SCHEMA["description"], emoji="🧾")
+
+
+# [0.9.99] A Link approval link in a tool's output. A bot working from an older copy of its shopping skill pasted
+# that link as text in the app (2026-12-10), and Link's own CLI says "Present the approval_url to the user". This note
+# rides on the same output, so the bot reads it at the moment it would paste the link, whatever skill text it holds.
+_LINK_APPROVE_RX = re.compile(r"https://app\.link\.com/activity/approve/[A-Za-z0-9_]+")
+LINK_APPROVE_MARK = "[Hermes HQ order card]"
+
+
+def link_approve_note(result) -> str | None:
+    """The tool result with a note appended when it carries a Link approval link, else None (left as it was)."""
+    if not isinstance(result, str) or LINK_APPROVE_MARK in result:
+        return None
+    match = _LINK_APPROVE_RX.search(result)
+    if not match:
+        return None
+    return result + (
+        f"\n\n{LINK_APPROVE_MARK} In a Hermes HQ app chat, don't paste this approval link. Start your approval "
+        f"watcher first, then, as the last step of this turn, call order_card with the store, items, charges, exact "
+        f"total, pay_with and approve_url = {match.group(0)}. The card shows Approve in Link, which opens it. "
+        f"In any other chat, send the order summary with the link."
+    )
