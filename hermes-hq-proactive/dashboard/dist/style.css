@@ -1524,6 +1524,7 @@ button.hq-pro-check:hover { border-color: var(--p-tint); }
 }
 
 .hq-pro-ribbon-dot.is-warn { background: var(--p-orange); }
+.hq-pro-ribbon-tick.is-warn { background: var(--p-orange); }
 
 .hq-pro-ribbon-hours {
   display: flex;

@@ -206,6 +206,15 @@ def _optional_redact(text: str) -> str:
         return text
 
 
+def _reopen_evening_gate() -> None:
+    """[proactivity-080] A new date may be early tomorrow: let the night-before heads-up run (the
+    hourly scan decides again). A pause still holds."""
+    try:
+        _checkin().refresh_gates(_store())
+    except Exception:
+        pass
+
+
 # ── Request Models ─────────────────────────────────────────────────────────────
 
 class SettingsPatch(BaseModel):
@@ -214,7 +223,10 @@ class SettingsPatch(BaseModel):
     in_turn_enabled: Optional[bool] = None
     loop_radar_enabled: Optional[bool] = None
     idle_sweep_enabled: Optional[bool] = None
+    # [proactivity-080] 0.5 names, still accepted so an older app or page keeps working: they are
+    # saved as morning_checkin / checkin_time (store.LEGACY_ALIASES) and are not settings any more.
     daily_brief_enabled: Optional[bool] = None
+    brief_hour: Optional[int] = None
     morning_checkin: Optional[bool] = None
     checkin_time: Optional[str] = None
     checkin_days: Optional[str] = None
@@ -237,7 +249,6 @@ class SettingsPatch(BaseModel):
     daily_interrupt_budget: Optional[int] = None
     quiet_start: Optional[str] = None
     quiet_end: Optional[str] = None
-    brief_hour: Optional[int] = None
     stale_waiting_days: Optional[int] = None
     max_context_loops: Optional[int] = None
     focus_note: Optional[str] = None
@@ -247,6 +258,8 @@ class SettingsPatch(BaseModel):
     finds_go_to: Optional[str] = None
     chat_lookup: Optional[bool] = None
     daily_message_budget: Optional[int] = None
+    # [proactivity-080] "tomorrow" (next local midnight on the Hermes clock), an ISO time, or "" to resume.
+    paused_until: Optional[str] = None
 
 
 class OfferRespondBody(BaseModel):
@@ -324,6 +337,7 @@ def get_overview() -> Dict[str, Any]:
 def patch_settings(body: SettingsPatch) -> Dict[str, Any]:
     patch = body.model_dump(exclude_none=True)
     st = _store()
+    was_on = st.is_enabled()
     try:
         settings = st.update_settings(patch, actor="dashboard")
     except ValueError as exc:
@@ -333,11 +347,20 @@ def patch_settings(body: SettingsPatch) -> Dict[str, Any]:
         "checkin_time", "checkin_days", "brief_hour", "midday_checkin", "midday_time",
         "evening_lookahead", "evening_time",
         "live_radar_hours", "scout_tools_enabled", "quiet_start", "quiet_end",
+        # [proactivity-080] "Only on the Proactivity page" removes the jobs; a pause rewrites the gates.
+        "finds_go_to", "paused_until", "cli_read_enabled",
     }
     if schedule_keys & set(patch):
         chk = _checkin()
         chk.reconcile(st, home=chk.bot_home())
-    return {"ok": True, "settings": settings, "status": st.get_status(inbox=_where(st))}
+    out: Dict[str, Any] = {"ok": True, "settings": settings}
+    # [proactivity-080] Turning it on starts one chat scan at once (it never posts), so every way of
+    # turning it on shows something before the first check-in.
+    if not was_on and bool(settings.get("enabled")):
+        started, _ = _start_check(st)
+        out["first_scan_started"] = started
+    out["status"] = st.get_status(inbox=_where(st))
+    return out
 
 
 @router.post("/offers/{offer_id}/respond")
@@ -377,6 +400,7 @@ def create_loop(body: LoopCreateBody) -> Dict[str, Any]:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _reopen_evening_gate()
     return {"ok": True, "created": created, "loop": loop}
 
 
@@ -409,6 +433,8 @@ def patch_loop(loop_id: str, body: LoopPatchBody) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="Item not found.")
     if updated.get("status") in ("resolved", "dropped"):
         _inbox_mod().settle_closed(_store(), _inbox())
+    if due_at:
+        _reopen_evening_gate()
     return {"ok": True, "loop": updated}
 
 
@@ -433,6 +459,7 @@ def create_watch(body: WatchCreateBody) -> Dict[str, Any]:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _reopen_evening_gate()
     return {"ok": True, "watch": watch}
 
 
@@ -488,6 +515,7 @@ def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
             profile=profile,
             inbox=_inbox(),
             door=_door(),
+            send=False,   # [proactivity-080] "Update Open Items": nothing is sent
         )
         result.pop("brief", None)
     except Exception as exc:
@@ -502,17 +530,13 @@ def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
         }
 
 
-@router.post("/sweep")
-def trigger_sweep(body: Optional[SweepRunBody] = None) -> Dict[str, Any]:
-    st = _store()
-    if not st.is_enabled():
-        raise HTTPException(status_code=400, detail="Turn Proactivity (Beta) on before running a check.")
-    force_brief = bool(body.force_brief) if body is not None else False
+def _start_check(st, force_brief: bool = False) -> tuple:
+    """Start one background chat scan unless one is already running: ``(started, check_state)``."""
     key = str(st.db_path)
     with _CHECKS_LOCK:
         current = _CHECKS.get(key) or {}
         if current.get("running") and time.time() - float(current.get("started") or 0) <= _CHECK_STALE_SECONDS:
-            return {"ok": True, "started": False, "check": _check_state_unlocked(current)}
+            return False, _check_state_unlocked(current)
         _CHECKS[key] = {
             "running": True, "started": time.time(), "started_at": _policy().iso_utc(),
             "finished_at": None, "result": None, "error": None,
@@ -524,7 +548,17 @@ def trigger_sweep(body: Optional[SweepRunBody] = None) -> Dict[str, Any]:
         target=run_ctx.run, args=(_run_check, bound, force_brief, key, prof),
         name="hq-proactive-check", daemon=True,
     ).start()
-    return {"ok": True, "started": True, "check": _check_state(st)}
+    return True, _check_state(st)
+
+
+@router.post("/sweep")
+def trigger_sweep(body: Optional[SweepRunBody] = None) -> Dict[str, Any]:
+    st = _store()
+    if not st.is_enabled():
+        raise HTTPException(status_code=400, detail="Turn Proactivity (Beta) on before running a check.")
+    force_brief = bool(body.force_brief) if body is not None else False
+    started, check = _start_check(st, force_brief)
+    return {"ok": True, "started": started, "check": check}
 
 
 @router.get("/sweep")
@@ -595,6 +629,18 @@ def hide_deck_task(card_id: str) -> Dict[str, Any]:
     return {"ok": True, "task": task}
 
 
+@router.post("/tasks/{card_id}/unhide")
+def unhide_deck_task(card_id: str) -> Dict[str, Any]:
+    """[proactivity-080] Undo a Hide made in the last 10 minutes (the card is back, and so is its topic)."""
+    cid = _validate_card_id(card_id)
+    task, undone = _store().unhide_deck_task(cid, actor="chat_card")
+    if task is None:
+        raise HTTPException(status_code=404, detail="Card not found.")
+    if not undone:
+        raise HTTPException(status_code=409, detail="That card can no longer be brought back here.")
+    return {"ok": True, "task": task}
+
+
 def _trigger_checkin_now(slot: str = "manual") -> Dict[str, Any]:
     st = _store()
     if not st.is_enabled():
@@ -612,8 +658,9 @@ def _trigger_checkin_now(slot: str = "manual") -> Dict[str, Any]:
         even_if_busy=True,
     )
     if not res.get("said"):
+        # [proactivity-080] A manual check-in is never tried again by itself: no retry promise, no raw code.
         why = str(res.get("why") or "unavailable")
-        raise HTTPException(status_code=409, detail=chat_m.HELD.get(why, f"Could not start check-in ({why})."))
+        raise HTTPException(status_code=409, detail=chat_m.manual_failure(why))
     st.log_audit(
         event_type="scout_started",
         trigger="dashboard",

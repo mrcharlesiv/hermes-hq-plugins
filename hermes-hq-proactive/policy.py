@@ -1,37 +1,18 @@
 """Restraint, quiet hours, deduplication, secret masking, and safety checks (0.6.0).
 
 Pure logic (zero I/O, zero Hermes runtime imports) so every guardrail is deterministic,
-fast, and exhaustively unit-testable. Tool fencing lives in ``fence.py``;
-``is_tool_allowed_in_sweep`` delegates to it for backward compatibility.
+fast, and exhaustively unit-testable. Tool fencing lives in ``fence.py``.
 """
 from __future__ import annotations
 
 import hashlib
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-try:
-    from . import fence
-except ImportError:  # pragma: no cover - loaded via spec_from_file_location
-    import importlib.util
-    import sys
-
-    def _load(mod_name: str, filename: str):
-        existing = sys.modules.get(mod_name)
-        if existing is not None:
-            return existing
-        spec = importlib.util.spec_from_file_location(mod_name, Path(__file__).with_name(filename))
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
-        return mod
-
-    fence = _load("hermes_hq_proactive_fence", "fence.py")
-
-BETA_VERSION = "0.7.0-beta.3"   # keep in step with plugin.yaml and dashboard/manifest.json (test_versions_agree)
+BETA_VERSION = "0.8.0-beta.1"   # keep in step with plugin.yaml and dashboard/manifest.json (test_one_version_everywhere)
 BETA_LABEL = "Beta"
 
 AUTONOMY_MODES = ("observe", "prep", "full")
@@ -58,21 +39,7 @@ WATCH_KINDS = MANUAL_WATCH_KINDS + HORIZON_WATCH_KINDS
 
 VALID_TIERS = (0, 1, 2)
 
-DEFAULT_THRESHOLD = 0.55
-MIN_THRESHOLD = 0.40
-MAX_THRESHOLD = 0.92
-AUTO_PAUSE_CONSECUTIVE_DISMISSALS = 3
-AUTO_PAUSE_DAYS = 7
-THRESHOLD_DECAY_PER_DAY = 0.02
-COOLDOWN_DECAY_PER_DAY = 0.10
-
-# Legacy names retained for backward compatibility with callers & tests; real enforcement is in fence.py.
-SWEEP_ALWAYS_ALLOWED_TOOLS = fence.HARD_ALLOW_TOOLS | frozenset({"proactive_task_deck"})
-SWEEP_ALWAYS_BLOCKED_TOOLS = fence.HARD_DENY_TOOLS
-
-CHAT_TURN_ALSO_ALLOWED = frozenset({"proactive_loop_resolve", "proactive_task_deck"})
-CHAT_TURN_NOT_ALLOWED = frozenset({"proactive_offer", "proactive_loop_track", "proactive_watch_add"})
-CHAT_TURN_NAME = "this Proactivity look-up"
+DEFAULT_THRESHOLD = 0.55   # the neutral bar the page's per-kind rows still report (nothing is held to it)
 
 _OUTSIDE_VERBS = r"send|pay|buy|book|post|delete|merge|push|purchase|order|publish|cancel|submit|email|reply|transfer"
 _UNASKED_ACTION_RES = (
@@ -122,31 +89,6 @@ def mask_secrets(text: str) -> str:
     for pat in (_SAID_SECRET_RE, _SAID_CODE_RE):
         out = pat.sub(lambda m: m.group(1) + m.group(2) + "[hidden]", out)
     return out
-
-
-def is_tool_allowed_in_sweep(
-    tool_name: str,
-    args: Optional[Mapping[str, Any]] = None,
-    *,
-    run: str = "the Proactivity brief run",
-    also_allowed: frozenset = frozenset(),
-    not_allowed: frozenset = frozenset(),
-    cli_read: bool = False,
-) -> tuple[bool, str]:
-    """Compatibility wrapper over ``fence.check``."""
-    allow_resolve = "proactive_loop_resolve" in also_allowed or run == CHAT_TURN_NAME
-    cfg = fence.FenceConfig(
-        kind="nudge" if run == CHAT_TURN_NAME else "brief",
-        cli_read=cli_read,
-        max_calls=0,
-        max_blocked=0,
-        allow_deck=True,
-        allow_resolve=allow_resolve,
-        also_allowed=frozenset(also_allowed),
-        not_allowed=frozenset(not_allowed),
-    )
-    verdict = fence.check(tool_name, args, cfg, run_override=run)
-    return verdict.allowed, verdict.reason
 
 
 def validate_offer_safety(title: str, summary: str, suggested_action: str = "") -> tuple[bool, str]:
@@ -249,8 +191,31 @@ def parse_iso(value: Optional[str]) -> Optional[datetime]:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        # [proactivity-080] A time with no offset is the person's wall clock (the model is told the
+        # Hermes clock and asked for offsets), not UTC. Rows saved before 0.8 were already stored
+        # with a Z, so this does not change them.
+        dt = dt.replace(tzinfo=_local_zone())
     return dt.astimezone(timezone.utc)
+
+
+def _local_zone():
+    """The Hermes clock's zone (``clock.zone()``), loaded lazily so this module stays import-light."""
+    try:
+        try:
+            from . import clock as _clock
+        except ImportError:
+            import importlib.util as _ilu
+            import sys as _sys
+
+            _clock = _sys.modules.get("hermes_hq_proactive_clock")
+            if _clock is None:
+                spec = _ilu.spec_from_file_location("hermes_hq_proactive_clock", Path(__file__).with_name("clock.py"))
+                _clock = _ilu.module_from_spec(spec)
+                _sys.modules["hermes_hq_proactive_clock"] = _clock
+                spec.loader.exec_module(_clock)
+        return _clock.zone()
+    except Exception:
+        return timezone.utc
 
 
 def utc_now() -> datetime:
@@ -261,101 +226,7 @@ def iso_utc(dt: Optional[datetime] = None) -> str:
     return (dt or utc_now()).astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-# ── Legacy Calibration Helpers (kept read-only / for API compatibility) ────────
-
-@dataclass(frozen=True)
-class CalibrationUpdate:
-    accepted: int
-    edited: int
-    snoozed: int
-    dismissed: int
-    ignored: int
-    consecutive_dismissals: int
-    threshold: float
-    cooldown_multiplier: float
-    auto_paused_until: Optional[str]
-    last_reason: str
-
-
-def update_calibration(
-    current: Mapping[str, Any],
-    outcome: str,
-    *,
-    now: Optional[datetime] = None,
-) -> CalibrationUpdate:
-    now = now or utc_now()
-    accepted = int(current.get("accepted", 0))
-    edited = int(current.get("edited", 0))
-    snoozed = int(current.get("snoozed", 0))
-    dismissed = int(current.get("dismissed", 0))
-    ignored = int(current.get("ignored", 0))
-    consec = int(current.get("consecutive_dismissals", 0))
-    threshold = float(current.get("threshold", DEFAULT_THRESHOLD))
-    cooldown_mult = float(current.get("cooldown_multiplier", 1.0))
-    auto_paused_until = current.get("auto_paused_until")
-    reason = str(current.get("last_reason") or "")
-
-    if outcome == "accepted":
-        accepted += 1
-        consec = 0
-        threshold = max(MIN_THRESHOLD, round(threshold - 0.04, 3))
-        cooldown_mult = max(1.0, round(cooldown_mult * 0.85, 2))
-        auto_paused_until = None
-        reason = "Kept responsive after accepted offer."
-    elif outcome == "edited_accepted":
-        edited += 1
-        consec = 0
-        threshold = max(MIN_THRESHOLD, round(threshold - 0.02, 3))
-        cooldown_mult = max(1.0, round(cooldown_mult * 0.9, 2))
-        auto_paused_until = None
-        reason = "Accepted with edits; threshold held steady."
-    elif outcome == "snoozed":
-        snoozed += 1
-        consec = 0
-        reason = "Snoozed — timing feedback, no penalty."
-    elif outcome == "dismissed":
-        dismissed += 1
-        consec += 1
-        step = 0.07 if consec < 2 else 0.09
-        threshold = min(MAX_THRESHOLD, round(threshold + step, 3))
-        cooldown_mult = min(4.0, round(cooldown_mult * 1.45, 2))
-        if consec >= AUTO_PAUSE_CONSECUTIVE_DISMISSALS:
-            auto_paused_until = iso_utc(now + timedelta(days=AUTO_PAUSE_DAYS))
-            reason = f"Auto-cooled for {AUTO_PAUSE_DAYS} days after {consec} consecutive dismissals."
-        else:
-            reason = f"Raised bar to {int(threshold * 100)}% after dismissal."
-    elif outcome in ("ignored", "expired"):
-        ignored += 1
-        reason = reason or "A suggestion aged out untouched; nothing was changed."
-
-    return CalibrationUpdate(
-        accepted=accepted,
-        edited=edited,
-        snoozed=snoozed,
-        dismissed=dismissed,
-        ignored=ignored,
-        consecutive_dismissals=consec,
-        threshold=threshold,
-        cooldown_multiplier=cooldown_mult,
-        auto_paused_until=auto_paused_until,
-        last_reason=reason,
-    )
-
-
-def effective_calibration(row: Optional[Mapping[str, Any]], *, now: Optional[datetime] = None) -> dict:
-    cal = dict(row or {})
-    threshold = float(cal.get("threshold", DEFAULT_THRESHOLD))
-    cooldown = float(cal.get("cooldown_multiplier", 1.0))
-    since = parse_iso(cal.get("updated_at"))
-    days = max(0.0, ((now or utc_now()) - since).total_seconds() / 86400.0) if since is not None else 0.0
-    if threshold > DEFAULT_THRESHOLD:
-        threshold = max(DEFAULT_THRESHOLD, round(threshold - THRESHOLD_DECAY_PER_DAY * days, 3))
-    if cooldown > 1.0:
-        cooldown = max(1.0, round(cooldown - COOLDOWN_DECAY_PER_DAY * days, 2))
-    cal["threshold"] = threshold
-    cal["cooldown_multiplier"] = cooldown
-    return cal
-
+# ── Per-kind counts (the page's "calibration" rows) ─────────────────────────────
 
 def acceptance_rate(row: Mapping[str, Any]) -> Optional[float]:
     pos = int(row.get("accepted", 0)) + int(row.get("edited", 0))
@@ -380,19 +251,15 @@ def evaluate_offer_gate(
     settings: Mapping[str, Any],
     category: str,
     requested_tier: int,
-    confidence: float = 0.75,
-    calibration: Optional[Mapping[str, Any]] = None,
     offers_last_24h: int = 0,
     interrupts_last_24h: int = 0,
     now_utc: Optional[datetime] = None,
     now_local: Optional[datetime] = None,
-    use_legacy_calibration: bool = False,
 ) -> GateDecision:
     """Decide whether a sweep offer may be surfaced, downgraded, or suppressed.
 
-    0.6.0 drops pseudo-math numeric confidence thresholds on normal paths (taste memory
-    governs topic suppression instead). Explicit `disabled_categories`, quiet hours,
-    autonomy mode, and daily budgets still hold.
+    Topic taste memory governs what comes up less (0.6.0); [proactivity-080] the per-kind bar and
+    pause are gone. Explicit `disabled_categories`, quiet hours, autonomy mode, and daily budgets hold.
     """
     now_utc = now_utc or utc_now()
     if now_local is None:
@@ -404,23 +271,6 @@ def evaluate_offer_gate(
     disabled_cats = set(settings.get("disabled_categories") or [])
     if category in disabled_cats:
         return GateDecision(False, 0, f"Category '{category}' is disabled in settings.")
-
-    if use_legacy_calibration and calibration is not None:
-        cal = effective_calibration(calibration, now=now_utc)
-        paused_until = parse_iso(cal.get("auto_paused_until"))
-        if paused_until is not None and paused_until > now_utc:
-            return GateDecision(
-                False,
-                0,
-                f"'{category}' is paused until {str(cal.get('auto_paused_until'))[:10]} after repeated dismissals.",
-            )
-        threshold = float(cal.get("threshold", DEFAULT_THRESHOLD))
-        if confidence < threshold:
-            return GateDecision(
-                False,
-                0,
-                f"Sureness {int(confidence * 100)}% is under the {int(threshold * 100)}% needed for '{category}'.",
-            )
 
     mode = str(settings.get("autonomy_mode") or "prep").lower()
     tier = max(0, min(2, int(requested_tier)))

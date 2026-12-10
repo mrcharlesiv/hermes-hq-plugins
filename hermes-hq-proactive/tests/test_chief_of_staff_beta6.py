@@ -224,9 +224,11 @@ def test_all_clear_is_recorded_and_keeps_queued_finds(tmp_path):
                  assistant_response="Nothing needs you today. I checked your chats and tasks.")
         assert st.list_checkins(limit=1)[0]["outcome"] == "all_clear"
 
-        # A real brief, or a deck call, is never mistaken for the all-clear.
-        res = pre_llm(user_message=marker, session_id="chat_1", turn_id="t2", platform="desktop")
-        post_llm(user_message=marker, session_id="chat_1", turn_id="t2",
+        # A real brief, or a deck call, is never mistaken for the all-clear. (0.8: a second scheduled
+        # morning the same day is held by the once-a-day guard, so this one is "Check In Now".)
+        manual = base.turns.checkin_envelope("manual")
+        res = pre_llm(user_message=manual, session_id="chat_1", turn_id="t2", platform="desktop")
+        post_llm(user_message=manual, session_id="chat_1", turn_id="t2",
                  assistant_response="Good morning. The venue contract needs your signature by Friday.")
         assert st.list_checkins(limit=1)[0]["outcome"] == "said"
 

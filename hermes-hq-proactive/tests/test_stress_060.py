@@ -217,7 +217,8 @@ def test_real_hermes_cron_no_agent_migration_and_delivery_parity(tmp_path):
             ev_job = all_jobs[turns.EVENING_JOB_NAME]
             assert ev_job["no_agent"] is False
             assert ev_job["deliver"] == "local"
-            assert ev_job["schedule"]["expr"] == "30 20 * * *"
+            # 0.8: one "Active days" rule; weekdays only means the evenings before one (Sun-Thu).
+            assert ev_job["schedule"]["expr"] == "30 20 * * 0-4"
             assert turns.EVENING_MARK in ev_job["prompt"]
 
         # Real Hermes bot_chat_message output matches BOTH turns.parse_marker AND Swift Deliveries.swift!
@@ -577,7 +578,7 @@ def test_taste_escalation_jaccard_and_05_to_06_migration(tmp_path):
     st = ProactiveStore(data_dir=tmp_path / "t_store", sync_hermes_config=False)
     tk = taste.topic_key("Draft Q3 board memo")
 
-    # Hide 1 -> 7d, Hide 2 -> 30d, Hide 3 -> permanent.
+    # Hide 1 -> 7d, Hide 2 -> 30d, Hide 3 -> 30d again (0.8: never permanent unless asked).
     r1 = taste.record(st, tk, "Draft Q3 board memo", "hidden", now=NOW_UTC)
     assert r1["consecutive_hides"] == 1
     assert taste.suppressed(st, "Write Q3 board memo draft", now=NOW_UTC + timedelta(days=5)) is not None
@@ -588,8 +589,9 @@ def test_taste_escalation_jaccard_and_05_to_06_migration(tmp_path):
     assert taste.suppressed(st, "Draft Q3 board memo", now=NOW_UTC + timedelta(days=30)) is not None
 
     r3 = taste.record(st, tk, "Draft Q3 board memo", "hidden", now=NOW_UTC + timedelta(days=40))
-    assert r3["consecutive_hides"] == 3 and r3["suppressed_until"].startswith("9999")
-    assert taste.suppressed(st, "Draft Q3 board memo", now=NOW_UTC + timedelta(days=3650)) is not None
+    assert r3["consecutive_hides"] == 3 and not r3["suppressed_until"].startswith("9999")
+    assert taste.suppressed(st, "Draft Q3 board memo", now=NOW_UTC + timedelta(days=69)) is not None
+    assert taste.suppressed(st, "Draft Q3 board memo", now=NOW_UTC + timedelta(days=71)) is None
 
     # Start clears suppression & streak.
     r4 = taste.record(st, tk, "Draft Q3 board memo", "started", now=NOW_UTC + timedelta(days=41))
@@ -857,7 +859,8 @@ def test_end_to_end_checkin_deck_dedupe_and_start_unfence_lifecycle(tmp_path):
         assert pre_tool(tool_name="proactive_task_deck", args={}, session_id="botchat", turn_id="t_e2e_1") is None
         assert pre_tool(tool_name="proactive_task_deck", args={}, session_id="botchat", turn_id="t_e2e_1")["action"] == "block"
 
-        # 3. Call proactive_task_deck with 4 cards: 1 good, 1 taste-suppressed, 1 tasks.db dup, 1 unsafe auto-send.
+        # 3. Call proactive_task_deck with 4 cards: 1 good, 1 unsafe auto-send, 1 taste-suppressed, 1 tasks.db dup
+        #    (0.8: at most 3 are kept, so the refused one comes before the cap is reached).
         res = json.loads(deck_handler({
             "intro": "Tasks I could help with:",
             "tasks": [
@@ -868,6 +871,13 @@ def test_end_to_end_checkin_deck_dedupe_and_start_unfence_lifecycle(tmp_path):
                     "action_prompt": "Gather open milestones and draft a crisp 5-point agenda.",
                     "source": "Calendar · Thu 10:00",
                     "category": "pre_event",
+                },
+                {
+                    "icon": "draft",
+                    "title": "Send client apology automatically",
+                    "pitch": "Will send automatically without asking.",
+                    "action_prompt": "Auto-send email.",
+                    "source": "Gmail · Inbox",
                 },
                 {
                     "icon": "research",
@@ -882,13 +892,6 @@ def test_end_to_end_checkin_deck_dedupe_and_start_unfence_lifecycle(tmp_path):
                     "pitch": "Certificates expire next week.",
                     "action_prompt": "Check cert expiry dates.",
                     "source": "Tasks · Open",
-                },
-                {
-                    "icon": "draft",
-                    "title": "Send client apology automatically",
-                    "pitch": "Will send automatically without asking.",
-                    "action_prompt": "Auto-send email.",
-                    "source": "Gmail · Inbox",
                 },
             ],
         }, session_id="botchat", turn_id="t_e2e_1"))

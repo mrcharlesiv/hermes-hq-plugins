@@ -417,7 +417,6 @@ def build_pre_llm_context(
     user_message: str,
     open_loops: Sequence[Mapping[str, Any]],
     pending_offers: Sequence[Mapping[str, Any]],
-    calibration_rows: Sequence[Mapping[str, Any]],
     now: Optional[datetime] = None,
     said_offers: Sequence[Mapping[str, Any]] = (),
 ) -> Optional[str]:
@@ -473,12 +472,8 @@ def build_pre_llm_context(
             lines.append(f"Already suggested to the user on this topic: {of['title']}.")
             break
 
-    # Surface cooled/disabled categories so the model doesn't waste calls proposing them.
+    # Surface switched-off kinds so the model doesn't waste calls proposing them.
     suppressed = set(settings.get("disabled_categories") or [])
-    for cal in calibration_rows:
-        paused = policy.parse_iso(cal.get("auto_paused_until"))
-        if paused is not None and paused > now:
-            suppressed.add(str(cal.get("category")))
     if suppressed and mode != "observe":
         lines.append(f"The user turned these kinds of suggestion down, so skip them: {', '.join(sorted(suppressed))}.")
 

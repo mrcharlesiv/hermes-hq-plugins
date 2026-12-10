@@ -590,7 +590,8 @@ def test_night_before_flight_horizon_and_situational_alert_lifecycle(tmp_path: P
     ctx = _HorizonFakeCtx(tmp_path / "horizon_e2e")
     pkg.register(ctx)
     # Verify BOTH auxiliary tasks are registered!
-    assert "proactive_sweep" in ctx.aux_tasks and "proactive_radar" in ctx.aux_tasks
+    # [proactivity-080] The "proactive_radar" model slot is gone: nothing ever used it.
+    assert "proactive_sweep" in ctx.aux_tasks and "proactive_radar" not in ctx.aux_tasks
 
     st = ProactiveStore(data_dir=tmp_path / "horizon_e2e", sync_hermes_config=False, state_db_path=db)
     st.update_settings({"enabled": True, "evening_lookahead": True, "evening_time": "20:30", "cli_read_enabled": True, "daily_message_budget": 3})

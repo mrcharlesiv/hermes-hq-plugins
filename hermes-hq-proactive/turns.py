@@ -34,10 +34,6 @@ _NUDGE_RE = re.compile(
     r'^\[Cronjob "Proactivity" output\b[^\]\n]*From the Proactivity plugin:\s*nudge\s+([a-z0-9_-]{4,40})\.?\]',
     re.I,
 )
-_LEGACY_HANDOFF_RE = re.compile(
-    r'^\[Cronjob "Proactivity" output\b[^\]\n]*From the Proactivity plugin,\s*(?:on its own|Chief-of-Staff check-in):',
-    re.I,
-)
 _CARD_RE = re.compile(
     r'^\s*\[Hermes HQ proactive ([a-z0-9_-]{6,32}):\s*(start|hide)\]',
     re.I,
@@ -49,7 +45,7 @@ STALE_FENCE_SECONDS = 60 * 60.0
 
 @dataclass(frozen=True)
 class Marker:
-    kind: Literal["checkin", "radar", "evening", "nudge", "legacy_handoff", "card"]
+    kind: Literal["checkin", "radar", "evening", "nudge", "card"]
     slot: str = ""      # morning | midday | evening | manual | radar
     ref: str = ""       # hand_off_id or card_id
     action: str = ""    # start | hide
@@ -110,7 +106,9 @@ def evening_prompt() -> str:
 
 
 def parse_marker(user_message: str) -> Optional[Marker]:
-    """Identify whether *user_message* is a Proactivity check-in, live radar, evening lookahead, nudge, legacy hand-off, or card tap."""
+    """Identify whether *user_message* is a Proactivity check-in, daytime or night-before heads-up, nudge, or card tap.
+
+    [proactivity-080] 0.4/0.5 hand-offs are no longer recognised: nothing has sent one since 0.6."""
     text = (user_message or "").lstrip()
     if not text:
         return None
@@ -139,9 +137,6 @@ def parse_marker(user_message: str) -> Optional[Marker]:
     m_nudge = _NUDGE_RE.match(text)
     if m_nudge:
         return Marker(kind="nudge", ref=m_nudge.group(1))
-
-    if _LEGACY_HANDOFF_RE.match(text):
-        return Marker(kind="legacy_handoff")
 
     return None
 
@@ -218,6 +213,14 @@ class Fence:
                     cand.last_active_at = now
                     return cand
         return None
+
+    def has_active(self, kinds: Tuple[str, ...]) -> bool:
+        """[proactivity-080] True while an in-memory fence of one of *kinds* (and not deny-all) is open."""
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            fences = list(self._by_turn.values()) + list(self._by_session.values())
+        return any(ft.kind in kinds and not ft.deny_all for ft in fences)
 
     def clear_session(self, session_id: str, *, turn_id: str = "") -> None:
         """Called when a new non-fenced user turn begins on *session_id*.
@@ -325,7 +328,7 @@ class Fence:
                 self._store.increment_checkin_calls(ft.ref, allowed=allowed)
             except Exception:
                 pass
-        elif ft.kind == "nudge" and ft.ref and ft.ref != "legacy" and hasattr(self._store, "increment_hand_off_calls"):
+        elif ft.kind == "nudge" and ft.ref and hasattr(self._store, "increment_hand_off_calls"):
             try:
                 self._store.increment_hand_off_calls(ft.ref, allowed=allowed, is_deck=is_deck)
             except Exception:

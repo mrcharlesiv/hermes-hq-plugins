@@ -1,9 +1,9 @@
 {
   "name": "hermes-hq-proactive",
-  "label": "Proactivity (Beta)",
-  "description": "Beta, off by default. Keeps track of what is left open in your chats with this bot, reads connected apps strictly read-only, and posts one short check-in with ready-to-start tasks in the bot's chat.",
+  "label": "Proactivity",
+  "description": "Proactivity lets your bot keep an eye on what you’ve left open (replies you owe, deadlines, trips) and tell you in its chat. It only reads; it never sends, books or changes anything for you.",
   "icon": "Sparkles",
-  "version": "0.7.0-beta.3",
+  "version": "0.8.0-beta.1",
   "tab": {
     "path": "/proactive",
     "position": "after:sessions"

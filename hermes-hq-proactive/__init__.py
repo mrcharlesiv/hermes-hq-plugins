@@ -1,4 +1,4 @@
-"""hermes-hq-proactive (Beta 0.7.0): Chief-of-Staff proactivity add-on for Hermes bots.
+"""hermes-hq-proactive (Beta 0.8.0): Chief-of-Staff proactivity add-on for Hermes bots.
 
 Off by default (``enabled: false``). While off:
 - ``pre_llm_call`` returns None (nothing added to chats)
@@ -17,6 +17,10 @@ Off by default (``enabled: false``). While off:
 - ``session_scan.py`` reads canonical ``Bot Chat`` (``hidden=1``), filters machinery
   ``display_kind`` rows, settles on human messages only, and reconciles against ``tasks.db``.
 - Topic-level taste memory (``taste.py``) driven by Start / Hide replaces numeric confidence bars.
+
+0.8.0 (see CHANGELOG.md): one quiet-run helper (``_open_look``) for daytime and night-before
+heads-ups, the 0.3–0.5 brief job retired by a one-time migration (``checkin._retire_legacy_jobs``),
+and kinds of suggestion are no longer learned (topic taste is the one learning system).
 """
 from __future__ import annotations
 
@@ -31,7 +35,6 @@ from typing import Any, Dict, List, Optional
 
 if __package__:
     from . import (
-        brief_job,
         chat,
         checkin,
         cli_read,
@@ -82,11 +85,13 @@ else:  # pragma: no cover - loaded via spec_from_file_location / hyphenated dir
     inbox = _load_sibling("hermes_hq_proactive_inbox", "inbox.py")
     chat = _load_sibling("hermes_hq_proactive_chat", "chat.py")
     checkin = _load_sibling("hermes_hq_proactive_checkin", "checkin.py")
-    brief_job = _load_sibling("hermes_hq_proactive_brief_job", "brief_job.py")
     packet = _load_sibling("hermes_hq_proactive_packet", "packet.py")
     sweep = _load_sibling("hermes_hq_proactive_sweep", "sweep.py")
 
 logger = logging.getLogger(PLUGIN_ID)
+EVENING_DELIVERY_PREFIX = str(getattr(sys.modules.get(ProactiveStore.__module__), "EVENING_DELIVERY_PREFIX", "evening:"))
+# [proactivity-080] Night-before heads-ups per evening (their own allowance, apart from extra nudges).
+_EVENING_ALLOWANCE = int(getattr(sys.modules.get(ProactiveStore.__module__), "EVENING_ALLOWANCE", 1) or 1)
 
 
 def _json(payload: Dict[str, Any]) -> str:
@@ -112,6 +117,12 @@ def _extract_text(raw: Any) -> str:
                 parts.append(str(item.get("text") or ""))
         return "\n".join(parts)
     return ""
+
+
+def _paused_until(settings: Dict[str, Any], now_utc: Any) -> Any:
+    """[proactivity-080] When the "Pause Until…" ends (UTC), or None when it is not paused."""
+    until = policy.parse_iso(str(settings.get("paused_until") or ""))
+    return until if (until is not None and until > now_utc) else None
 
 
 def _number(value: Any, default: float, kind=float):
@@ -146,7 +157,7 @@ _TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "proactive_task_deck": {
         "name": "proactive_task_deck",
         "description": (
-            "Show a swipeable deck of 1 to 4 concrete, pre-researched tasks the user can Start or Hide with one tap "
+            "Show a swipeable deck of 1 to 3 concrete, pre-researched tasks the user can Start or Hide with one tap "
             "right in this chat (rendered as native cards in Hermes HQ). Call this ONCE after reviewing the pre-fetched "
             "context and connected read-only tools. Every card must cite a real `source` (e.g. 'Calendar · Thu 10:00', "
             "'Bot Chat · yesterday'), keep `title` crisp (<=70 chars), `pitch` 2-3 sentences (<=260 chars), and put "
@@ -163,7 +174,7 @@ _TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 4,
+                    "maxItems": deck.MAX_TASKS,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -184,11 +195,30 @@ _TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
         },
     },
     "proactive_cli_read": cli_read.tool_schema(),
+    # [proactivity-080] "Not this" said in chat: the bot works out which raised item the person means.
+    "proactive_not_this": {
+        "name": "proactive_not_this",
+        "description": (
+            "The user said they do not want to hear about something Proactivity raised (a check-in item, a "
+            "card or a heads-up), e.g. 'not this', 'stop telling me about the gym'. Work out which item they "
+            "mean, call this once with its short topic, then confirm in your own words what you will stop "
+            "bringing up and for how long. It comes back after 7 days the first time and 30 days after that; "
+            "set forever=true only when they said never or for good. Never call it for a plain 'done' or 'no need'."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "2-5 word topic of the item, e.g. 'gym membership renewal'."},
+                "forever": {"type": "boolean", "default": False, "description": "True only if the user said never / for good."},
+            },
+            "required": ["topic"],
+        },
+    },
     "proactive_radar_alert": {
         "name": "proactive_radar_alert",
         "description": (
-            "Interrupt the user's private Bot Chat ONCE during a silent daytime look or night-before horizon "
-            "lookahead when a genuinely time-sensitive update or travel/weather/schedule impact needs their "
+            "Interrupt the user's private Bot Chat ONCE during a silent daytime heads-up or night-before heads-up "
+            "run when a genuinely time-sensitive update or travel/weather/schedule impact needs their "
             "attention now. Use mode='situational' for a finished zero-card heads-up (e.g. weather/flight "
             "advisory) or mode='action_card' when a concrete write/send/book action awaits one-tap Start."
         ),
@@ -235,15 +265,6 @@ def register(ctx) -> None:
     except Exception as exc:
         logger.debug("proactive_sweep aux task registration skipped: %s", exc)
 
-    try:
-        ctx.register_auxiliary_task(
-            "proactive_radar",
-            display_name="Proactivity live looks (Beta)",
-            description="Optional fast model for hermes-hq-proactive's silent daytime & night-before looks.",
-        )
-    except Exception as exc:
-        logger.debug("proactive_radar aux task registration skipped: %s", exc)
-
     def _enabled() -> bool:
         try:
             return store.is_enabled()
@@ -270,7 +291,12 @@ def register(ctx) -> None:
         except Exception:
             pass
 
-    def _has_early_tomorrow_local_items(settings: Dict[str, Any], now_utc: Any, now_local: Any) -> bool:
+    def _has_early_tomorrow_local_items(
+        settings: Dict[str, Any], now_utc: Any, now_local: Any, *, horizon: bool = False
+    ) -> bool:
+        """Something local is due early on the day after *now_local* (00:00 to 2.5 h past the morning
+        check-in). With *horizon*, an active travel/event/delivery watch on that day counts too
+        (the night-before gate asks ahead of time, so it cannot run the horizon milestones)."""
         ch, cm = policy.parse_hhmm(str(settings.get("checkin_time") or "08:00"), (8, 0))
         tomorrow = (now_local + timedelta(days=1)).date()
         cutoff_utc = clock.local_day_at(tomorrow, dt_time(ch, cm), now_local.tzinfo) + timedelta(hours=2.5)
@@ -283,10 +309,82 @@ def register(ctx) -> None:
             dt = tasks_link._parse_due(t.due)
             if dt is not None and start_utc <= dt <= cutoff_utc:
                 return True
+        if horizon:
+            day_end = clock.local_day_at(tomorrow, dt_time(23, 59), now_local.tzinfo)
+            for w in store.list_watches(active_only=True):
+                if str(w.get("kind") or "") not in policy.HORIZON_WATCH_KINDS:
+                    continue
+                ev = policy.parse_iso(str((w.get("condition") or {}).get("event_at") or ""))
+                if ev is not None and now_utc <= ev <= day_end:
+                    return True
         return False
 
+    def _early_tomorrow_for_gate(run_local: Any) -> bool:
+        """[proactivity-080] For the night-before gate: is anything early the day after *run_local*?"""
+        return _has_early_tomorrow_local_items(
+            store.get_settings(), policy.utc_now(), run_local, horizon=True
+        )
+
+    def _refresh_gates() -> None:
+        try:
+            checkin.refresh_gates(store, early_tomorrow=_early_tomorrow_for_gate)
+        except Exception as exc:
+            logger.debug("proactive gates not refreshed: %s", exc)
+
     def _reconcile_checkins() -> Dict[str, str]:
-        return checkin.reconcile(store, home=home)
+        return checkin.reconcile(store, home=home, early_tomorrow=_early_tomorrow_for_gate)
+
+    def _remember_raised(*, slot: str, items: List[Dict[str, str]], excerpt: str = "", now_utc: Any = None) -> None:
+        """[proactivity-080] What a check-in or heads-up just raised, given to the bot on the next turn
+        so "not this" can be matched to one item (``proactive_not_this``)."""
+        clean = [i for i in items if str(i.get("label") or "").strip()][:6]
+        if not clean and not excerpt.strip():
+            return
+        try:
+            store.set_meta(
+                "last_raised",
+                json.dumps({
+                    "at": policy.iso_utc(now_utc),
+                    "slot": slot,
+                    "items": clean,
+                    "excerpt": policy.mask_secrets(" ".join(excerpt.split()))[:500],
+                    "pending": True,
+                }),
+            )
+        except Exception:
+            pass
+
+    def _raised_context(now_utc: Any) -> str:
+        """The once-only reminder of what was last raised (empty when there is none or it is stale)."""
+        try:
+            raw = json.loads(store.get_meta("last_raised") or "null")
+        except (ValueError, sqlite3.Error, OSError):
+            return ""
+        if not isinstance(raw, dict) or not raw.get("pending"):
+            return ""
+        at_dt = policy.parse_iso(str(raw.get("at") or ""))
+        if at_dt is None or (now_utc - at_dt) > timedelta(hours=24):
+            return ""
+        raw["pending"] = False
+        try:
+            store.set_meta("last_raised", json.dumps(raw))
+        except Exception:
+            pass
+        when = clock.to_local(at_dt).strftime("%I:%M %p").lstrip("0")
+        lines = [f"[Proactivity: what it raised at {when}]"]
+        for item in raw.get("items") or []:
+            label = str(item.get("label") or "").strip()
+            topic = str(item.get("topic") or "").strip()
+            if label:
+                lines.append(f"- {label}" + (f" (topic: {topic})" if topic and topic.lower() != label.lower() else ""))
+        if raw.get("excerpt") and len(lines) == 1:
+            lines.append(f"- In the message: {raw['excerpt']}")
+        lines.append(
+            "If the user says they do not want one of these (or anything like it) any more, work out which one, "
+            "call proactive_not_this with its topic (forever=true only if they said never), and confirm in your "
+            "own words. A plain 'done' or 'no need' means it is settled, not unwanted. Otherwise ignore this note."
+        )
+        return "\n".join(lines)
 
     def _cron_execution() -> Any:
         try:
@@ -351,6 +449,195 @@ def register(ctx) -> None:
                 pass
         return res
 
+    # ── Runs (check-ins and heads-ups) ───────────────────────────────────────────
+
+    def _gather_reads(
+        slot: str, settings: Dict[str, Any], now_utc: Any, now_local: Any, *, include_tomorrow: bool
+    ) -> Any:
+        """[proactivity-080] The reads every run shares, before the model starts: the pre-fetch (only
+        with "Read Mail and Calendar Directly" on) and the watches it implies, plus the horizon
+        milestones due now. ``(prefetch, horizon_triggers, early_tomorrow_events)``."""
+        pf = prefetch.EMPTY
+        early_tom: List[prefetch.CalendarEvent] = []
+        checkin_time = str(settings.get("checkin_time") or "08:00")
+        try:
+            if settings.get("cli_read_enabled", False):
+                pf = prefetch.collect(settings, now_utc=now_utc, now_local=now_local, include_tomorrow=include_tomorrow)
+                if pf.available:
+                    cands = watches.extract_from_prefetch(
+                        pf, now_utc=now_utc, tz=now_local.tzinfo, checkin_time=checkin_time
+                    )
+                    watches.sync_auto_watches(store, cands, now_utc=now_utc)
+                    if slot == "evening":
+                        early_tom = prefetch.early_tomorrow_events(pf, checkin_time=checkin_time)
+        except Exception as exc:
+            logger.debug("proactive prefetch in %s skipped: %s", slot, exc)
+        h_triggers: List[watches.HorizonTrigger] = []
+        try:
+            h_triggers = watches.evaluate_horizon(
+                store, slot=slot, now_utc=now_utc, now_local=now_local, checkin_time=checkin_time
+            )
+        except Exception as exc:
+            logger.debug("proactive horizon evaluation in %s skipped: %s", slot, exc)
+        return pf, h_triggers, early_tom
+
+    def _radar_gate(settings: Dict[str, Any], now_utc: Any, now_local: Any, ck_id: str) -> str:
+        """Why a daytime heads-up does not look at all (before any read), or ''."""
+        skip_reason = ""
+        held_line = ""
+        if not settings.get("scout_tools_enabled", True):
+            skip_reason = "Connected app reading is off"
+        elif not clock.is_active_day(now_local.date(), str(settings.get("checkin_days") or "daily")):
+            skip_reason = "Today is not an active day"
+        elif policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"]):
+            skip_reason = "Quiet hours are active"
+        elif _paused_until(settings, now_utc) is not None:
+            skip_reason = "Proactivity is paused"
+            held_line = "Held back a daytime heads-up: Proactivity is paused."
+        else:
+            # [proactivity-080] The extra-nudge allowance resets at local midnight. While it is used
+            # up the daytime heads-ups are held, and each held look says so in History.
+            nb = store.nudge_budget(now=now_utc, settings=settings)
+            if nb["used_up"]:
+                skip_reason = "Today's extra nudges are used"
+                held_line = (
+                    "Held back: today's extra nudges are used."
+                    if nb["limit"] > 0
+                    else "Held back: extra nudges are set to 0 a day."
+                )
+        if held_line:
+            try:
+                store.log_audit(
+                    event_type="look_held",
+                    trigger="live_radar",
+                    summary=held_line,
+                    outcome="held",
+                    details={"slot": "radar", "checkin_id": ck_id},
+                )
+            except Exception:
+                pass
+        return skip_reason
+
+    def _evening_gate(settings: Dict[str, Any], now_utc: Any, now_local: Any, ck_id: str) -> str:
+        """Why the night-before heads-up does not look at all (before any read), or ''.
+        [proactivity-080] It has its own allowance (one an evening) and is no longer stopped by the
+        extra-nudge allowance. It runs on evenings before an active day."""
+        if not settings.get("evening_lookahead", True):
+            return "Night-before heads-up is off"
+        if not clock.is_active_day((now_local + timedelta(days=1)).date(), str(settings.get("checkin_days") or "daily")):
+            return "Tomorrow is not an active day"
+        if policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"]):
+            return "Quiet hours are active"
+        if _paused_until(settings, now_utc) is not None:
+            return "Proactivity is paused"
+        if store.count_evening_alerts(now_local.strftime("%Y-%m-%d")) >= _EVENING_ALLOWANCE:
+            return "Tonight's heads-up was already sent"
+        return ""
+
+    # slot -> (gate before reads, read tomorrow too?, renderer, skip header)
+    _LOOKS: Dict[str, Any] = {
+        "radar": (
+            _radar_gate,
+            lambda now_local: now_local.hour >= 17,
+            packet.render_radar_context,
+            "[Proactivity Silent Daytime Live Radar]",
+        ),
+        "evening": (
+            _evening_gate,
+            lambda now_local: True,
+            packet.render_evening_context,
+            "[Proactivity Night-Before Horizon Lookahead]",
+        ),
+    }
+
+    def _open_look(slot: str, *, sid: str, turn_id: str) -> Dict[str, str]:
+        """[proactivity-080] One quiet heads-up run (daytime ``radar`` or night-before ``evening``),
+        fenced from the first line: gate, shared reads, the "nothing to say" skip, then the packet."""
+        gate, include_tomorrow, render, header = _LOOKS[slot]
+        turn_fence.open(turn_id=turn_id, session_id=sid, kind=slot, ref="")
+        settings = store.get_settings()
+        now_utc = policy.utc_now()
+        now_local = clock.to_local(now_utc)
+        ck = store.open_checkin(
+            slot=slot,
+            local_date=now_local.strftime("%Y-%m-%d"),
+            trigger="cron",
+            session_id=sid,
+            turn_id=turn_id,
+            packet_chars=0,
+            packet_summary={},
+            now=now_utc,
+        )
+        if not settings.get("enabled"):
+            skip_reason = "Proactivity is off"
+        elif str(settings.get("autonomy_mode") or "prep").lower() == "observe":
+            skip_reason = "Observe-only mode"
+        elif str(settings.get("finds_go_to") or "chat") == "page":
+            skip_reason = "Everything stays on the Proactivity page"
+        else:
+            skip_reason = gate(settings, now_utc, now_local, ck["id"])
+
+        pf = prefetch.EMPTY
+        h_triggers: List[watches.HorizonTrigger] = []
+        if not skip_reason:
+            pf, h_triggers, early_tom = _gather_reads(
+                slot, settings, now_utc, now_local, include_tomorrow=include_tomorrow(now_local)
+            )
+            if slot == "radar":
+                if pf.available and prefetch.is_unchanged(store, pf, scope="radar") and not h_triggers:
+                    skip_reason = "Nothing changed since the last look"
+            elif not h_triggers and not early_tom and not _has_early_tomorrow_local_items(settings, now_utc, now_local):
+                # Quiet-night skip when the pre-fetch confirmed tomorrow morning is clear, and
+                # [proactivity-080] also when there is no pre-fetch and nothing local is early tomorrow
+                # (the evening gate script usually skips that case before any model starts).
+                skip_reason = "Nothing early tomorrow needs night-before attention"
+
+        if skip_reason:
+            turn_fence.open(turn_id=turn_id, session_id=sid, kind=slot, ref=ck["id"], deny_all=True)
+            try:
+                store.update_checkin_packet(
+                    ck["id"],
+                    packet_chars=0,
+                    packet_summary={"deny_all": True, "skip_reason": skip_reason},
+                )
+            except Exception:
+                pass
+            return {"context": f"{header}\nSkipped ({skip_reason}). Call NO tools and reply with exactly: SILENT"}
+
+        if slot == "radar" and pf.available:
+            prefetch.save_fingerprint(store, pf, scope="radar")
+        turn_fence.open(
+            turn_id=turn_id,
+            session_id=sid,
+            kind=slot,
+            ref=ck["id"],
+            horizon_triggers=tuple((t.watch_id, t.milestone) for t in h_triggers),
+        )
+        try:
+            tasks_link.reconcile_loops(store, profile, now_utc=now_utc)
+        except Exception:
+            pass
+        pkt = packet.build(
+            store,
+            slot=slot,
+            now_utc=now_utc,
+            home=home,
+            profile=profile,
+            settings=settings,
+            prefetch_snapshot=pf if pf.available else None,
+            horizon_triggers=h_triggers,
+        )
+        rendered_ctx = render(pkt, settings=settings, max_calls=8)
+        try:
+            store.update_checkin_packet(
+                ck["id"],
+                packet_chars=len(rendered_ctx),
+                packet_summary=pkt.to_summary_dict(),
+            )
+        except Exception:
+            pass
+        return {"context": rendered_ctx}
+
     # ── Hooks ──────────────────────────────────────────────────────────────────
 
     def _on_pre_llm_call(user_message="", session_id="", **kwargs) -> Optional[Dict[str, str]]:
@@ -400,11 +687,38 @@ def register(ctx) -> None:
                 return {"context": "Proactivity is turned off. Reply with exactly [SILENT] and call no tools."}
             now_utc = policy.utc_now()
             now_local = clock.to_local(now_utc)
+            slot = marker.slot or "morning"
+            # [proactivity-080] A scheduled check-in posts nothing while paused or set to "Only on the
+            # Proactivity page", and the morning one runs at most once a local day (the script gates
+            # catch these first; this is the in-chat backstop). "Check In Now" was asked for, so it runs.
+            hold = ""
+            if slot != "manual":
+                if str(settings.get("finds_go_to") or "chat") == "page":
+                    hold = "Proactivity keeps everything on its page"
+                elif str(settings.get("autonomy_mode") or "prep").lower() == "observe":
+                    hold = "Proactivity is only keeping track"
+                elif _paused_until(settings, now_utc) is not None:
+                    hold = "Proactivity is paused"
+                elif slot == "morning" and checkin.morning_ran_today(store, local_date=now_local.strftime("%Y-%m-%d")):
+                    hold = "The morning check-in already ran today"
+            if hold:
+                turn_fence.open(turn_id=turn_id, session_id=sid, kind="checkin", ref="", deny_all=True)
+                try:
+                    store.log_audit(
+                        event_type="checkin_held",
+                        trigger="proactivity",
+                        summary=f"Held back the {slot} check-in: {hold[0].lower() + hold[1:]}.",
+                        outcome="held",
+                        details={"slot": slot},
+                    )
+                except Exception:
+                    pass
+                return {"context": f"{hold}. Reply with exactly [SILENT] and call no tools."}
             # Persist the active check-in row BEFORE packet/reconcile I/O so even a hook timeout leaves a durable fence!
             ck = store.open_checkin(
-                slot=marker.slot or "morning",
+                slot=slot,
                 local_date=now_local.strftime("%Y-%m-%d"),
-                trigger="manual" if marker.slot == "manual" else "cron",
+                trigger="manual" if slot == "manual" else "cron",
                 session_id=sid,
                 turn_id=turn_id,
                 packet_chars=0,
@@ -412,32 +726,13 @@ def register(ctx) -> None:
                 now=now_utc,
             )
             turn_fence.open(turn_id=turn_id, session_id=sid, kind="checkin", ref=ck["id"])
+            if slot == "morning":
+                checkin.mark_morning_done(store, now_utc=now_utc)
             try:
                 tasks_link.reconcile_loops(store, profile, now_utc=now_utc)
             except Exception:
                 pass
-            pf = prefetch.EMPTY
-            try:
-                if settings.get("cli_read_enabled", False):
-                    pf = prefetch.collect(settings, now_utc=now_utc, now_local=now_local, include_tomorrow=True)
-                    if pf.available:
-                        cands = watches.extract_from_prefetch(
-                            pf, now_utc=now_utc, tz=now_local.tzinfo, checkin_time=str(settings.get("checkin_time") or "08:00")
-                        )
-                        watches.sync_auto_watches(store, cands, now_utc=now_utc)
-            except Exception as exc:
-                logger.debug("proactive prefetch in check-in skipped: %s", exc)
-            h_triggers: List[watches.HorizonTrigger] = []
-            try:
-                h_triggers = watches.evaluate_horizon(
-                    store,
-                    slot=marker.slot or "morning",
-                    now_utc=now_utc,
-                    now_local=now_local,
-                    checkin_time=str(settings.get("checkin_time") or "08:00"),
-                )
-            except Exception as exc:
-                logger.debug("proactive horizon evaluation in check-in skipped: %s", exc)
+            pf, h_triggers, _ = _gather_reads(slot, settings, now_utc, now_local, include_tomorrow=True)
             if h_triggers:
                 turn_fence.open(
                     turn_id=turn_id,
@@ -448,7 +743,7 @@ def register(ctx) -> None:
                 )
             pkt = packet.build(
                 store,
-                slot=marker.slot or "morning",
+                slot=slot,
                 now_utc=now_utc,
                 home=home,
                 profile=profile,
@@ -472,241 +767,25 @@ def register(ctx) -> None:
             try:
                 # Only expire prior-checkin cards on morning check-ins (and only if >= 18h old);
                 # midday/manual only expire >72h stale cards so morning cards stay active all day.
-                prior_id = ck["id"] if (marker.slot or "morning") == "morning" else None
+                prior_id = ck["id"] if slot == "morning" else None
                 taste.expire_unanswered(store, before_checkin_id=prior_id, now=now_utc)
             except Exception:
                 pass
             return {"context": rendered_ctx}
 
-        # 2b. Silent daytime live radar (isolated `platform="cron"`, `deliver="local"`) -> FAIL-CLOSED!
-        if marker is not None and marker.kind == "radar":
-            # Only trusted cron execution may enter live-radar mode (never spoofable from any chat).
+        # 2b/2c. Quiet daytime and night-before heads-ups (isolated `platform="cron"`, `deliver="local"`).
+        # Only trusted cron execution may enter them (never spoofable from any chat). FAIL-CLOSED.
+        if marker is not None and marker.kind in ("radar", "evening"):
             if str(kwargs.get("platform") or "").strip().lower() != "cron":
                 return None
-            turn_fence.open(turn_id=turn_id, session_id=sid, kind="radar", ref="")
-            settings = store.get_settings()
-            now_utc = policy.utc_now()
-            now_local = clock.to_local(now_utc)
-            ck = store.open_checkin(
-                slot="radar",
-                local_date=now_local.strftime("%Y-%m-%d"),
-                trigger="cron",
-                session_id=sid,
-                turn_id=turn_id,
-                packet_chars=0,
-                packet_summary={},
-                now=now_utc,
-            )
-            skip_reason = ""
-            if not settings.get("enabled"):
-                skip_reason = "Proactivity is off"
-            elif str(settings.get("autonomy_mode") or "prep").lower() == "observe":
-                skip_reason = "Observe-only mode"
-            elif not settings.get("scout_tools_enabled", True):
-                skip_reason = "Connected app reading is off"
-            elif policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"]):
-                skip_reason = "Quiet hours are active"
-            else:
-                msg_limit = max(0, int(settings.get("daily_message_budget", 1)))
-                if msg_limit <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= msg_limit:
-                    skip_reason = "Daily urgent-message limit reached"
+            return _open_look(marker.kind, sid=sid, turn_id=turn_id)
 
-            pf = prefetch.EMPTY
-            h_triggers_r: List[watches.HorizonTrigger] = []
-            if not skip_reason:
-                try:
-                    if settings.get("cli_read_enabled", False):
-                        pf = prefetch.collect(
-                            settings,
-                            now_utc=now_utc,
-                            now_local=now_local,
-                            include_tomorrow=(now_local.hour >= 17),
-                        )
-                        if pf.available:
-                            cands = watches.extract_from_prefetch(
-                                pf, now_utc=now_utc, tz=now_local.tzinfo, checkin_time=str(settings.get("checkin_time") or "08:00")
-                            )
-                            watches.sync_auto_watches(store, cands, now_utc=now_utc)
-                except Exception as exc:
-                    logger.debug("proactive prefetch in radar skipped: %s", exc)
-                try:
-                    h_triggers_r = watches.evaluate_horizon(
-                        store,
-                        slot="radar",
-                        now_utc=now_utc,
-                        now_local=now_local,
-                        checkin_time=str(settings.get("checkin_time") or "08:00"),
-                    )
-                except Exception as exc:
-                    logger.debug("proactive horizon evaluation in radar skipped: %s", exc)
-                if pf.available and prefetch.is_unchanged(store, pf, scope="radar") and not h_triggers_r:
-                    skip_reason = "Nothing changed since the last look"
-
-            if skip_reason:
-                turn_fence.open(turn_id=turn_id, session_id=sid, kind="radar", ref=ck["id"], deny_all=True)
-                try:
-                    store.update_checkin_packet(
-                        ck["id"],
-                        packet_chars=0,
-                        packet_summary={"deny_all": True, "skip_reason": skip_reason},
-                    )
-                except Exception:
-                    pass
-                return {
-                    "context": (
-                        f"[Proactivity Silent Daytime Live Radar]\n"
-                        f"Skipped ({skip_reason}). Call NO tools and reply with exactly: SILENT"
-                    )
-                }
-
-            if pf.available:
-                prefetch.save_fingerprint(store, pf, scope="radar")
-            turn_fence.open(
-                turn_id=turn_id,
-                session_id=sid,
-                kind="radar",
-                ref=ck["id"],
-                horizon_triggers=tuple((t.watch_id, t.milestone) for t in h_triggers_r),
-            )
-            try:
-                tasks_link.reconcile_loops(store, profile, now_utc=now_utc)
-            except Exception:
-                pass
-            pkt = packet.build(
-                store,
-                slot="radar",
-                now_utc=now_utc,
-                home=home,
-                profile=profile,
-                settings=settings,
-                prefetch_snapshot=pf if pf.available else None,
-                horizon_triggers=h_triggers_r,
-            )
-            rendered_ctx = packet.render_radar_context(pkt, settings=settings, max_calls=8)
-            try:
-                store.update_checkin_packet(
-                    ck["id"],
-                    packet_chars=len(rendered_ctx),
-                    packet_summary=pkt.to_summary_dict(),
-                )
-            except Exception:
-                pass
-            return {"context": rendered_ctx}
-
-        # 2c. Silent Night-Before Horizon Lookahead (isolated `platform="cron"`, `deliver="local"`) -> FAIL-CLOSED!
-        if marker is not None and marker.kind == "evening":
-            if str(kwargs.get("platform") or "").strip().lower() != "cron":
-                return None
-            turn_fence.open(turn_id=turn_id, session_id=sid, kind="evening", ref="")
-            settings = store.get_settings()
-            now_utc = policy.utc_now()
-            now_local = clock.to_local(now_utc)
-            ck = store.open_checkin(
-                slot="evening",
-                local_date=now_local.strftime("%Y-%m-%d"),
-                trigger="cron",
-                session_id=sid,
-                turn_id=turn_id,
-                packet_chars=0,
-                packet_summary={},
-                now=now_utc,
-            )
-            skip_reason = ""
-            if not settings.get("enabled"):
-                skip_reason = "Proactivity is off"
-            elif str(settings.get("autonomy_mode") or "prep").lower() == "observe":
-                skip_reason = "Observe-only mode"
-            elif not settings.get("evening_lookahead", True):
-                skip_reason = "Night-before look is off"
-            elif policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"]):
-                skip_reason = "Quiet hours are active"
-            else:
-                msg_limit = max(0, int(settings.get("daily_message_budget", 1)))
-                if msg_limit <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= msg_limit:
-                    skip_reason = "Daily urgent-message limit reached"
-
-            pf = prefetch.EMPTY
-            h_triggers_e: List[watches.HorizonTrigger] = []
-            early_tom: List[prefetch.CalendarEvent] = []
-            if not skip_reason:
-                try:
-                    if settings.get("cli_read_enabled", False):
-                        pf = prefetch.collect(settings, now_utc=now_utc, now_local=now_local, include_tomorrow=True)
-                        if pf.available:
-                            cands = watches.extract_from_prefetch(
-                                pf, now_utc=now_utc, tz=now_local.tzinfo, checkin_time=str(settings.get("checkin_time") or "08:00")
-                            )
-                            watches.sync_auto_watches(store, cands, now_utc=now_utc)
-                            early_tom = prefetch.early_tomorrow_events(
-                                pf, checkin_time=str(settings.get("checkin_time") or "08:00")
-                            )
-                except Exception as exc:
-                    logger.debug("proactive prefetch in evening skipped: %s", exc)
-                try:
-                    h_triggers_e = watches.evaluate_horizon(
-                        store,
-                        slot="evening",
-                        now_utc=now_utc,
-                        now_local=now_local,
-                        checkin_time=str(settings.get("checkin_time") or "08:00"),
-                    )
-                except Exception as exc:
-                    logger.debug("proactive horizon evaluation in evening skipped: %s", exc)
-                has_local_early = _has_early_tomorrow_local_items(settings, now_utc, now_local)
-                # 0-token quiet-night skip when pre-fetch succeeded and confirmed tomorrow morning is clear.
-                if pf.available and not h_triggers_e and not early_tom and not has_local_early:
-                    skip_reason = "Nothing early tomorrow needs night-before attention"
-                elif not settings.get("scout_tools_enabled", True) and not h_triggers_e and not early_tom and not has_local_early:
-                    skip_reason = "Nothing early tomorrow needs night-before attention"
-
-            if skip_reason:
-                turn_fence.open(turn_id=turn_id, session_id=sid, kind="evening", ref=ck["id"], deny_all=True)
-                try:
-                    store.update_checkin_packet(
-                        ck["id"],
-                        packet_chars=0,
-                        packet_summary={"deny_all": True, "skip_reason": skip_reason},
-                    )
-                except Exception:
-                    pass
-                return {
-                    "context": (
-                        f"[Proactivity Night-Before Horizon Lookahead]\n"
-                        f"Skipped ({skip_reason}). Call NO tools and reply with exactly: SILENT"
-                    )
-                }
-
-            turn_fence.open(
-                turn_id=turn_id,
-                session_id=sid,
-                kind="evening",
-                ref=ck["id"],
-                horizon_triggers=tuple((t.watch_id, t.milestone) for t in h_triggers_e),
-            )
-            try:
-                tasks_link.reconcile_loops(store, profile, now_utc=now_utc)
-            except Exception:
-                pass
-            pkt = packet.build(
-                store,
-                slot="evening",
-                now_utc=now_utc,
-                home=home,
-                profile=profile,
-                settings=settings,
-                prefetch_snapshot=pf if pf.available else None,
-                horizon_triggers=h_triggers_e,
-            )
-            rendered_ctx = packet.render_evening_context(pkt, settings=settings, max_calls=8)
-            try:
-                store.update_checkin_packet(
-                    ck["id"],
-                    packet_chars=len(rendered_ctx),
-                    packet_summary=pkt.to_summary_dict(),
-                )
-            except Exception:
-                pass
-            return {"context": rendered_ctx}
+        # [proactivity-080] A 0.3–0.5 brief job that the one-time migration has not converted yet
+        # (Hermes could not be reached when it ran): answer silently with no tools at all. This
+        # replaces the old per-tool-call brief fence.
+        if str(kwargs.get("platform") or "").strip().lower() == "cron" and checkin.is_legacy_brief_prompt(msg_text):
+            turn_fence.open(turn_id=turn_id, session_id=sid, kind="checkin", ref="", deny_all=True)
+            return {"context": "This old Proactivity brief job is retired. Reply with exactly [SILENT] and call no tools."}
 
         # 3. Urgent nudge turn (short bracket-safe header; instructions stored in hand_offs.context).
         if marker is not None and marker.kind == "nudge":
@@ -723,11 +802,6 @@ def register(ctx) -> None:
                 return {"context": ho["context"]} if ho.get("context") else None
             return {"context": f"[Proactivity Nudge]\n{chat._LOOK}"}
 
-        # 4. Legacy 0.4/0.5 hand-off still in flight -> keep fenced.
-        if marker is not None and marker.kind == "legacy_handoff":
-            turn_fence.open(turn_id=turn_id, session_id=sid, kind="nudge", ref="legacy")
-            return None
-
         # 5. Ordinary turn: clear any session-only fence and read snapshot in one SQLite open.
         turn_fence.clear_session(sid, turn_id=turn_id)
         snap = store.get_turn_snapshot()
@@ -737,37 +811,28 @@ def register(ctx) -> None:
 
         execution = _cron_execution()
         kind = _turn_kind(msg_text, sid, kwargs, execution)
-        if kind == origin.BACKGROUND:
-            if checkin.is_brief_run(store, session_id=sid, execution=execution):
-                brief, _ = sweep.refresh_brief(store)
-                return {
-                    "context": brief_job.context_for_run(
-                        brief,
-                        scout_tools=bool(settings.get("scout_tools_enabled", True)),
-                        deck_cards=store.deck_cards_enabled(),
-                        focus_note=str(settings.get("focus_note") or ""),
-                        skip_note=str(settings.get("skip_note") or ""),
-                    )
-                }
-            return None
         if kind != origin.PRIVATE:
             return None
+
+        # [proactivity-080] The turn after a check-in or heads-up hears what it raised, once, so a
+        # "not this" can be matched to one item with proactive_not_this.
+        raised_ctx = _raised_context(policy.utc_now())
 
         # Keep ordinary user turns lightweight: skip generic filler when nothing relevant is open.
         open_loops = snap["open_loops"]
         said_offers = snap["said_offers"]
         if not open_loops and not said_offers and not settings.get("focus_note") and not settings.get("skip_note"):
             if not settings.get("in_turn_enabled", True):
-                return None
+                return {"context": raised_ctx} if raised_ctx else None
         context = radar.build_pre_llm_context(
             settings=settings,
             user_message=msg_text,
             open_loops=open_loops,
             pending_offers=snap["pending_offers"],
-            calibration_rows=[],
             said_offers=said_offers,
         )
-        return {"context": context} if context else None
+        joined = "\n\n".join(part for part in (raised_ctx, context) if part)
+        return {"context": joined} if joined else None
 
     def _on_post_llm_call(user_message="", session_id="", assistant_response="", **kwargs) -> None:
         sid = str(session_id or "")
@@ -787,6 +852,15 @@ def register(ctx) -> None:
                     blocked_calls=closed.blocked_calls,
                 )
                 if outcome == "said" and finished is not None:
+                    try:
+                        raised: List[Dict[str, str]] = []
+                        for cid in finished.get("card_ids") or []:
+                            card = store.get_deck_task(str(cid))
+                            if card is not None and str(card.get("title") or "").strip():
+                                raised.append({"label": str(card["title"])[:100], "topic": str(card.get("topic_key") or "").replace("|", " ")[:80]})
+                        _remember_raised(slot=str(finished.get("slot") or "checkin"), items=raised, excerpt=reply_text)
+                    except Exception:
+                        pass
                     q_ids = (finished.get("packet") or {}).get("queued_offer_ids") or []
                     if q_ids:
                         try:
@@ -813,7 +887,7 @@ def register(ctx) -> None:
                             watches.mark_milestone_fired(store, wid, ms)
                         except Exception:
                             pass
-            elif closed.kind == "nudge" and closed.ref and closed.ref != "legacy":
+            elif closed.kind == "nudge" and closed.ref:
                 store.finish_hand_off(closed.ref)
             return
 
@@ -858,7 +932,9 @@ def register(ctx) -> None:
                     pass
 
         if settings.get("loop_radar_enabled", True):
+            captured_any = False
             for cand_lp in radar.extract_loops_from_text(msg_text):
+                captured_any = True
                 store.add_loop(
                     kind=cand_lp.kind,
                     title=cand_lp.title,
@@ -876,9 +952,13 @@ def register(ctx) -> None:
                     checkin_time=str(settings.get("checkin_time") or "08:00"),
                 )
                 if w_cands:
+                    captured_any = True
                     watches.sync_auto_watches(store, w_cands)
             except Exception:
                 pass
+            if captured_any:
+                # [proactivity-080] Something new may be early tomorrow: let the night-before gate know.
+                _refresh_gates()
             reply_text = _extract_text(assistant_response)
             if reply_text:
                 for prom in radar.extract_bot_promises(reply_text):
@@ -1028,34 +1108,6 @@ def register(ctx) -> None:
                 pass
             return {"action": "block", "message": reason}
 
-        # Fallback fence for any pre-0.6 legacy agent-mode brief cron run still executing.
-        try:
-            if not _enabled():
-                return None
-            is_legacy_brief = checkin.is_brief_run(store, session_id=sid, execution=_cron_execution())
-        except (sqlite3.Error, OSError):
-            return None
-        if is_legacy_brief:
-            settings = store.get_settings()
-            cfg = fence.FenceConfig(
-                kind="brief",
-                cli_read=bool(settings.get("cli_read_enabled", False)),
-                max_calls=0,
-                max_blocked=0,
-                allow_deck=store.deck_cards_enabled(),
-                allow_resolve=True,
-            )
-            verdict = fence.check(name, tool_args, cfg)
-            if verdict.allowed:
-                return None
-            store.log_audit(
-                event_type="fence_blocked_tool",
-                trigger="pre_tool_call",
-                summary=f"Stopped '{name}' in the brief run, which only reads.",
-                outcome="blocked",
-                details={"reason": verdict.reason},
-            )
-            return {"action": "block", "message": verdict.reason}
         return None
 
     def _on_session_end(**kwargs) -> None:
@@ -1104,7 +1156,7 @@ def register(ctx) -> None:
         ft = turn_fence.lookup(turn_id=turn_id, session_id=str(session_id or ""))
         active_ck_id = ft.ref if (ft is not None and ft.kind == "checkin" and ft.ref) else None
         active_offer_id: Optional[str] = None
-        if active_ck_id is None and ft is not None and ft.kind == "nudge" and ft.ref and ft.ref != "legacy":
+        if active_ck_id is None and ft is not None and ft.kind == "nudge" and ft.ref:
             # Attribute cards spawned from radar/evening nudge hand-offs cleanly (no orphaned checkin_id=NULL).
             ho = store.get_hand_off(ft.ref)
             if ho is not None:
@@ -1264,10 +1316,16 @@ def register(ctx) -> None:
                 return _json({"ok": False, "alerted": False, "error": "proactive_radar_alert is only available during silent daytime or night-before looks."})
             active_radar_id = ft.ref
             active_slot = ft.kind
-        elif hasattr(store, "find_latest_running_checkin"):
+        elif hasattr(store, "find_latest_running_checkin") and sid:
+            # [proactivity-080] Recover the look's row only for the look's own session, so an ordinary
+            # chat that happens to run while a look is open can never send an alert.
             for cand_slot in ("radar", "evening"):
                 running_look = store.find_latest_running_checkin(slot=cand_slot, max_age_minutes=15)
-                if running_look is not None and not (running_look.get("packet") or {}).get("deny_all"):
+                if (
+                    running_look is not None
+                    and not (running_look.get("packet") or {}).get("deny_all")
+                    and str(running_look.get("session_id") or "") == sid
+                ):
                     active_radar_id = str(running_look["id"])
                     active_slot = cand_slot
                     break
@@ -1281,11 +1339,18 @@ def register(ctx) -> None:
         settings = store.get_settings()
         if str(settings.get("autonomy_mode") or "prep").lower() == "observe":
             return _json({"ok": False, "alerted": False, "error": "Proactivity is in observe-only mode."})
+        if str(settings.get("finds_go_to") or "chat") == "page":
+            return _json({"ok": False, "alerted": False, "error": "Everything stays on the Proactivity page; nothing is posted."})
         if policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"]):
             return _json({"ok": False, "alerted": False, "error": "Quiet hours are active."})
-        msg_limit = max(0, int(settings.get("daily_message_budget", 1)))
-        if msg_limit <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= msg_limit:
-            return _json({"ok": False, "alerted": False, "error": "Daily urgent-message limit reached."})
+        if _paused_until(settings, now_utc) is not None:
+            return _json({"ok": False, "alerted": False, "error": "Proactivity is paused."})
+        if active_slot == "evening":
+            # [proactivity-080] Its own allowance: one heads-up an evening, apart from the extra nudges.
+            if store.count_evening_alerts(now_local.strftime("%Y-%m-%d")) >= _EVENING_ALLOWANCE:
+                return _json({"ok": False, "alerted": False, "error": "Tonight's heads-up was already sent."})
+        elif store.nudge_budget(now=now_utc, settings=settings)["used_up"]:
+            return _json({"ok": False, "alerted": False, "error": "Today's extra nudges are used."})
 
         title = policy.mask_secrets(" ".join(str(args.get("title") or "").split()))[:90].strip()
         summary = policy.mask_secrets(" ".join(str(args.get("summary") or "").split()))[:380].strip()
@@ -1397,11 +1462,14 @@ def register(ctx) -> None:
         if res.get("said"):
             delivery_id = str(res.get("delivery_id") or f"{active_slot}:{offer_id}")
             store.mark_offer_delivered(offer_id, delivered_to="chat")
-            store.mark_offers_said([offer_id], delivery_id=delivery_id, now=now_utc)
+            # The night-before heads-up is marked so it never counts against the extra nudges.
+            said_id = f"{EVENING_DELIVERY_PREFIX}{delivery_id}" if active_slot == "evening" else delivery_id
+            store.mark_offers_said([offer_id], delivery_id=said_id, now=now_utc)
             store.attach_checkin_cards(active_radar_id, [offer_id])
             _remember_last_proactive_topic(
                 topic_key=tkey, label=topic or title, category=category, now_utc=now_utc
             )
+            _remember_raised(slot=active_slot, items=[{"label": title, "topic": topic or ""}], now_utc=now_utc)
             store.log_audit(
                 event_type="live_radar_alert",
                 category=category,
@@ -1426,13 +1494,82 @@ def register(ctx) -> None:
             return False
 
     def _radar_alert_enabled() -> bool:
+        """[proactivity-080] Offered only inside a daytime or night-before heads-up run, never in an
+        ordinary chat: our own look job is running here, or a look's fence is open."""
         try:
             if not _enabled():
                 return False
-            s = store.get_settings()
-            return int(s.get("live_radar_hours") or 0) in (2, 3, 4) or bool(s.get("evening_lookahead", True))
+            if turn_fence.has_active(("radar", "evening")):
+                return True
+            execution = _cron_execution()
+            if execution is not None:
+                job_ids = {
+                    store.get_meta(checkin.META_JOB_ID["radar"]) or "",
+                    store.get_meta(checkin.META_JOB_ID["evening"]) or "",
+                } - {""}
+                if str(getattr(execution, "job_id", "") or "") in job_ids:
+                    return True
+                if str(getattr(execution, "job_name", "") or "") in (turns.RADAR_JOB_NAME, turns.EVENING_JOB_NAME):
+                    return True
+            if hasattr(store, "find_latest_running_checkin"):
+                for look_slot in ("radar", "evening"):
+                    row = store.find_latest_running_checkin(slot=look_slot, max_age_minutes=15)
+                    if row is not None and not (row.get("packet") or {}).get("deny_all"):
+                        return True
+            return False
         except (TypeError, ValueError, sqlite3.Error, OSError):
             return False
+
+    try:  # The answer changes from turn to turn, so Hermes must not cache it.
+        from tools.registry import no_cache_check_fn
+
+        no_cache_check_fn(_radar_alert_enabled)
+    except Exception:
+        pass
+
+    def _handle_not_this(args: Dict[str, Any], session_id: str = "", **kwargs) -> str:
+        """[proactivity-080] "Not this" said in chat, matched to one raised item by the bot."""
+        if not _enabled():
+            return _disabled_reply()
+        topic = policy.mask_secrets(" ".join(str(args.get("topic") or "").split()))[:80].strip()
+        if len(topic) < 3:
+            return _json({"ok": False, "error": "Give the item's topic in a few words."})
+        forever = bool(args.get("forever", False))
+        now_utc = policy.utc_now()
+        try:
+            row = taste.not_this(store, topic, forever=forever, now=now_utc)
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            return _json({"ok": False, "error": str(exc)[:200]})
+        until = str(row.get("suppressed_until") or "")
+        if until.startswith("9999-"):
+            for_how_long = "for good (until the user allows it again on the Proactivity page)"
+            until_out = "never"
+        else:
+            until_dt = policy.parse_iso(until)
+            day = clock.to_local(until_dt).strftime("%b %d").replace(" 0", " ") if until_dt else ""
+            for_how_long = f"until {day}" if day else "for a while"
+            until_out = until
+        try:
+            store.log_audit(
+                event_type="taste_not_this",
+                category=str(row.get("category") or ""),
+                trigger="chat_reply",
+                summary=f"Stopped bringing up '{row.get('label') or topic}' {for_how_long}, as you asked in chat.",
+                outcome="hidden",
+                details={"topic_key": row.get("topic_key"), "forever": forever},
+            )
+            raw = json.loads(store.get_meta("last_raised") or "null")
+            if isinstance(raw, dict) and raw.get("pending"):
+                raw["pending"] = False
+                store.set_meta("last_raised", json.dumps(raw))
+        except (ValueError, sqlite3.Error, OSError):
+            pass
+        return _json({
+            "ok": True,
+            "topic": row.get("label") or topic,
+            "hidden_until": until_out,
+            "note": f"Confirm to the user in your own words that you will stop bringing this up {for_how_long}.",
+        })
 
     def _deck_enabled() -> bool:
         try:
@@ -1445,6 +1582,7 @@ def register(ctx) -> None:
         ("proactive_loop_resolve", _handle_loop_resolve, "✅", _enabled),
         ("proactive_cli_read", _handle_cli_read, "🔎", _cli_read_enabled),
         ("proactive_radar_alert", _handle_radar_alert, "📡", _radar_alert_enabled),
+        ("proactive_not_this", _handle_not_this, "🙅", _enabled),
     )
     for name, fn, emoji, check in tool_specs:
         schema = _TOOL_SCHEMAS[name]
@@ -1460,7 +1598,7 @@ def register(ctx) -> None:
 
     # ── Commands (/proactivity and `hermes proactivity`) ───────────────────────
 
-    def _run_sweep_with_ctx(*, force_brief: bool = False, trigger: str = "manual") -> Dict[str, Any]:
+    def _run_sweep_with_ctx(*, force_brief: bool = False, trigger: str = "manual", send: bool = True) -> Dict[str, Any]:
         return sweep.run_signal_sweep(
             store,
             llm=ctx.llm,
@@ -1472,24 +1610,54 @@ def register(ctx) -> None:
             profile=profile,
             inbox=ideas_inbox,
             door=chat_door,
+            send=send,
         )
 
-    COMMANDS = "on | off | mode <observe|prep|full> | scout | packet | brief | loops | taste | check | reset"
+    COMMANDS = "on | off | pause | resume | mode <observe|prep|full> | scout | packet | brief | loops | taste | check | reset"
+
+    def _start_first_scan() -> bool:
+        """[proactivity-080] Turning it on starts one chat scan at once, so something is there to see
+        before the first check-in. It runs in the background and never posts."""
+        def _run() -> None:
+            try:
+                _run_sweep_with_ctx(force_brief=False, trigger="manual", send=False)
+                _refresh_gates()
+            except Exception as exc:
+                logger.debug("proactive first scan failed: %s", exc)
+
+        try:
+            import threading
+
+            threading.Thread(target=_run, name="hq-proactive-first-scan", daemon=True).start()
+            return True
+        except Exception:
+            return False
 
     def _slash_proactive(raw_args: str = "") -> str:
         parts = (raw_args or "").strip().split()
         cmd = parts[0].lower() if parts else "status"
 
         if cmd in ("on", "enable"):
+            was_on = _enabled()
             store.update_settings({"enabled": True}, actor="slash_command")
             _reconcile_checkins()
+            scanning = (not was_on) and _start_first_scan()
             st = store.get_status(inbox=inbox.describe(store, ideas_inbox, chat_door))
             return (
                 "Proactivity (Beta) is ON.\n"
                 f"Morning check-in at {st['settings']['checkin_time']} ({st['timezone']}), "
                 f"quiet hours {st['settings']['quiet_start']}–{st['settings']['quiet_end']}.\n"
-                "It only reads and suggests ready-to-start tasks; nothing is sent, booked, or paid without you."
+                + ("It is reading your recent chats now (nothing is sent).\n" if scanning else "")
+                + "It only reads and suggests ready-to-start tasks; nothing is sent, booked, or paid without you."
             )
+        if cmd == "pause":
+            store.update_settings({"paused_until": "tomorrow"}, actor="slash_command")
+            _refresh_gates()
+            return "Paused until tomorrow. It keeps track quietly and posts nothing until then. `/proactivity resume` resumes."
+        if cmd == "resume":
+            store.update_settings({"paused_until": ""}, actor="slash_command")
+            _refresh_gates()
+            return "Resumed. Check-ins and heads-ups are back on their schedule."
         if cmd in ("off", "disable"):
             store.update_settings({"enabled": False}, actor="slash_command")
             _reconcile_checkins()
@@ -1552,8 +1720,7 @@ def register(ctx) -> None:
                 even_if_busy=True,
             )
             if not res.get("said"):
-                why = str(res.get("why") or "unavailable")
-                return chat.HELD.get(why, f"Could not start Chief-of-Staff check-in ({why}).")
+                return chat.manual_failure(str(res.get("why") or "unavailable"))
             store.log_audit(
                 event_type="scout_started",
                 trigger="slash_command",
@@ -1575,8 +1742,9 @@ def register(ctx) -> None:
             f"({st['timezone']}), {'on now' if st['quiet_hours_active'] else 'not now'}.\n"
             f"{st['counts']['open_loops']} open, {st['counts']['pending_offers']} queued, "
             f"{st['counts']['active_watches']} watched. "
-            f"Extra nudges today: {st['budgets']['messages_used_24h']} of {st['budgets']['messages_limit_24h']}.\n"
-            f"{st['inbox']['note']}\n"
+            f"Extra nudges today: {st['budgets']['messages_used_today']} of {st['budgets']['messages_limit_today']}.\n"
+            + (f"Paused until {st['paused_until']}.\n" if st.get("paused_until") else "")
+            + f"{st['inbox']['note']}\n"
             + (f"Last check: {last.get('summary')}\n" if last.get("summary") else "")
             + f"Commands: {COMMANDS}"
         )
@@ -1584,8 +1752,8 @@ def register(ctx) -> None:
     ctx.register_command(
         "proactivity",
         _slash_proactive,
-        description="Proactivity (Beta): status, on/off, mode, scout/checkin, packet preview, taste, loops, check, reset.",
-        args_hint="[status|on|off|mode|scout|checkin|packet|brief|loops|taste|check|reset]",
+        description="Proactivity (Beta): status, on/off, pause/resume, mode, scout/checkin, packet preview, taste, loops, check, reset.",
+        args_hint="[status|on|off|pause|resume|mode|scout|checkin|packet|brief|loops|taste|check|reset]",
         argument_mode="mixed",
     )
 
@@ -1595,7 +1763,7 @@ def register(ctx) -> None:
             nargs="?",
             default="status",
             choices=[
-                "status", "on", "off", "enable", "disable", "mode", "brief", "loops",
+                "status", "on", "off", "enable", "disable", "pause", "resume", "mode", "brief", "loops",
                 "check", "sweep", "scout", "checkin", "packet", "taste", "reset", "reset-calibration",
             ],
         )
@@ -1610,7 +1778,7 @@ def register(ctx) -> None:
         try:
             ctx.register_cli_command(
                 cli_name,
-                help="Proactivity (Beta) for this bot: status, on, off, mode, scout, packet, taste, loops, check, reset",
+                help="Proactivity (Beta) for this bot: status, on, off, pause, resume, mode, scout, packet, taste, loops, check, reset",
                 setup_fn=_setup_cli,
                 handler_fn=_run_cli,
             )
@@ -1623,6 +1791,9 @@ def register(ctx) -> None:
         if not _enabled():
             return "disabled"
         res = _run_sweep_with_ctx(force_brief=False, trigger="idle_task")
+        # [proactivity-080] Keep the night-before gate fresh (its "nothing early tomorrow" answer is
+        # trusted for two hours only).
+        _refresh_gates()
         if not res.get("ran"):
             return str(res.get("reason") or "skipped")
         return f"{res.get('summary', 'checked')} tokens={res.get('tokens_used', 0)}"
@@ -1645,6 +1816,8 @@ def register(ctx) -> None:
             or store.get_meta(checkin.META_JOB_ID["midday"])
             or store.get_meta(checkin.META_JOB_ID["evening"])
             or store.get_meta(checkin.META_JOB_ID["radar"])
+            # [proactivity-080] Once, so an old 0.3–0.5 brief job is converted or removed even here.
+            or (store.db_path.exists() and not store.get_meta(checkin.META_LEGACY_DONE))
         ):
             _reconcile_checkins()
     except Exception as exc:

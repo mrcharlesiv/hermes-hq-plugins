@@ -9,6 +9,11 @@
  *     it learned and what it did. Settings saves each change as you make it.
  *   - Anything you add or edit opens in a sheet, never a form that pushes the list down.
  *   - One thing spins at a time: only the control you touched waits for its own answer.
+ *
+ * [proactivity-080] Inside Hermes HQ (window.__HQ_HOST__ is set) the app's own Settings ›
+ * Proactivity (Beta) page holds every setting, so this page keeps the records only: no Settings
+ * tab, no on/off switch, no turn-on screen, and one line that says where settings live. In a
+ * plain browser everything stays as it was.
  */
 (function () {
   "use strict";
@@ -39,12 +44,28 @@
 
   // ---- The words the page uses. One name per thing, everywhere. ----------------------------
 
-  const TABS = [
+  const ALL_TABS = [
     ["today", "Today"],
     ["loops", "Open Items"],
     ["history", "History"],
     ["settings", "Settings"],
   ];
+
+  // [proactivity-080] Hermes HQ shows this page with its own settings screen beside it. Asked each
+  // time, because the host sets its marker before this script runs but a test may set it later.
+  function inHQ() {
+    return !!(WIN && WIN.__HQ_HOST__);
+  }
+  function tabList() {
+    return inHQ() ? ALL_TABS.filter(function (entry) { return entry[0] !== "settings"; }) : ALL_TABS;
+  }
+  const HQ_SETTINGS_LINE = "Change settings in Settings › Proactivity (Beta).";
+
+  // [proactivity-080] The one sentence that says what it is, and the one that says what it reads.
+  // [proactivity-080] Word for word the app's ProactivityBeta.featureSentence and .disclosure (’ included).
+  const FEATURE_LINE = "Proactivity lets your bot keep an eye on what you’ve left open (replies you owe, deadlines, trips) and tell you in its chat. It only reads; it never sends, books or changes anything for you.";
+  const READS_LINE = "It reads this bot’s 1:1 chats, its connected apps (calendar, mail, Slack, Notion) and, on your main bot, your chats with your other bots and their unanswered reports — read-only. It can optionally run read-only command-line tools. What it reads goes only to the model your bot already uses.";
+  const SPEAK_UP_OFF = "Keeping track quietly. Nothing is posted until you turn Speak Up back on.";
 
   const CATEGORIES = {
     next_step: { label: "Next steps", icon: "lightbulb" },
@@ -54,12 +75,6 @@
     pattern_automation: { label: "Requests you repeat", icon: "repeat" },
     stale_check: { label: "Things gone quiet", icon: "hourglass" },
   };
-
-  const MODES = [
-    ["observe", "Keep track only", "Notes what is left open. No check-ins and no messages."],
-    ["prep", "Keep track and speak up", "Looks into what is due and tells you."],
-    ["full", "Speak up, overdue ones first", "The same, and what is overdue jumps the line."],
-  ];
 
   const KINDS = {
     waiting_on: { label: "Waiting on someone", short: "Waiting on", icon: "hourglass" },
@@ -81,9 +96,10 @@
 
   // Where a find goes. The value is the setting's; the words are the choice as the page offers it.
   const PLACES = [
-    ["chat", "In this bot's chat", "The bot messages you with what it found."],
-    ["ideas", "As cards in Tasks › Ideas", "Swipe them there, in your own time."],
-    ["page", "Only on this page", "Nothing is sent. Look here when you like."],
+    // [proactivity-080] The app's placeChoices words; the page does not know the bot's name.
+    ["chat", "In this bot's chat", "Messages you right in chat when something needs you."],
+    ["ideas", "Tasks › Ideas", "Saves cards in Tasks › Ideas to review on your own time."],
+    ["page", "Only on the Proactivity page", "Nothing is posted in chat: check-ins, heads-ups and nudges all wait on the Proactivity page."],
   ];
 
   const WATCH_KINDS = {
@@ -108,10 +124,13 @@
   const SLOT_LABELS = {
     morning: "Morning check-in",
     midday: "Midday check-in",
-    evening: "Night-before look",
+    evening: "Night-Before Heads-Up",
     manual: "Check-in you started",
-    radar: "Daytime look",
+    radar: "Daytime Heads-Up",
   };
+
+  // A scheduled job as a person says it: "Hermes refused the morning timer".
+  const JOB_WORDS = { morning: "morning", midday: "midday", evening: "night-before", radar: "daytime heads-up" };
 
   const OUTCOMES = {
     said: { label: "Posted", dot: "green" },
@@ -193,20 +212,20 @@
     {
       id: "light",
       label: "Light",
-      sub: "One check-in each morning.",
-      patch: { morning_checkin: true, midday_checkin: false, live_radar_hours: 0 },
+      sub: "One check-in each morning. Nothing else.",
+      patch: { morning_checkin: true, midday_checkin: false, live_radar_hours: 0, evening_lookahead: false },
     },
     {
       id: "standard",
       label: "Standard",
-      sub: "Morning, and a quiet look every 3 hours.",
-      patch: { morning_checkin: true, midday_checkin: false, live_radar_hours: 3 },
+      sub: "Morning, the night before, and urgent heads-ups every 3 hours.",
+      patch: { morning_checkin: true, midday_checkin: false, live_radar_hours: 3, evening_lookahead: true },
     },
     {
       id: "attentive",
       label: "Attentive",
-      sub: "Morning and midday, a look every 2 hours.",
-      patch: { morning_checkin: true, midday_checkin: true, live_radar_hours: 2 },
+      sub: "Morning and midday, and heads-ups every 2 hours.",
+      patch: { morning_checkin: true, midday_checkin: true, live_radar_hours: 2, evening_lookahead: true },
     },
   ];
 
@@ -376,6 +395,11 @@
     return text && text.length < 200 ? text : fallback;
   }
 
+  // A route this Hermes does not have yet: HQ sets `status`; Hermes Desktop starts its message with it.
+  function routeMissing(err) {
+    return !!err && (Number(err.status) === 404 || /^(Error:\s*)?404\b/.test(String(err.message || "")));
+  }
+
   // ---- The schedule, in words ---------------------------------------------------------------
 
   function morningTime(cfg) {
@@ -402,16 +426,50 @@
     return new Date().getDay();
   }
 
-  // A check-in the settings ask for that Hermes could not put on its timer.
+  function eveningOn(cfg) {
+    return cfg.evening_lookahead !== false;
+  }
+
+  // A check-in or heads-up the settings ask for that Hermes could not put on its timer.
+  // [proactivity-080] A Hermes that says which job and why (`schedule_trouble`) is taken at its
+  // word; an older one is read from the four job states, the night-before and daytime ones too.
+  // `state` is "unavailable" when this Hermes can't run scheduled jobs at all, else "degraded".
   function scheduleTrouble(st) {
     const cfg = st.settings || {};
     if (!st.enabled || keepsTrackOnly(cfg)) return null;
+    const told = st.schedule_trouble;
+    if (told && typeof told === "object" && told.job) {
+      const job = JOB_WORDS[told.job] ? told.job : "morning";
+      return {
+        state: told.kind === "unsupported" ? "unavailable" : "degraded",
+        job: job,
+        morning: job === "morning",
+        midday: job === "midday",
+        message: told.message ? String(told.message) : "",
+      };
+    }
     const bad = function (state) { return state === "degraded" || state === "unavailable"; };
-    const morning = morningOn(cfg) && bad(st.brief_job);
-    const midday = !!cfg.midday_checkin && bad(st.midday_job);
-    if (!morning && !midday) return null;
-    const state = (morning ? st.brief_job : st.midday_job) === "unavailable" ? "unavailable" : "degraded";
-    return { state: state, morning: morning, midday: midday };
+    const jobs = [
+      ["morning", morningOn(cfg), st.brief_job],
+      ["midday", !!cfg.midday_checkin, st.midday_job],
+      ["evening", eveningOn(cfg), st.evening_job],
+      ["radar", Number(cfg.live_radar_hours || 0) > 0 && cfg.scout_tools_enabled !== false, st.radar_job],
+    ].filter(function (row) { return row[1] && bad(row[2]); });
+    if (jobs.length === 0) return null;
+    const first = jobs[0];
+    return {
+      state: first[2] === "unavailable" ? "unavailable" : "degraded",
+      job: first[0],
+      morning: jobs.some(function (row) { return row[0] === "morning"; }),
+      midday: jobs.some(function (row) { return row[0] === "midday"; }),
+      message: "",
+    };
+  }
+
+  // "Hermes refused the morning timer", or "This Hermes can't run scheduled jobs".
+  function troubleWords(trouble) {
+    if (!trouble) return "";
+    return trouble.state === "unavailable" ? "This Hermes can't run scheduled jobs" : "Hermes refused the " + JOB_WORDS[trouble.job] + " timer";
   }
 
   function dayName(distance, weekday, date) {
@@ -466,7 +524,8 @@
   }
 
   function nextCheckin(st) {
-    if (!st.enabled) return null;
+    // With Speak Up off nothing is posted, so there is no next check-in to promise.
+    if (!st.enabled || keepsTrackOnly(st.settings || {})) return null;
     if (st.next_checkin === undefined) return nextFromSettings(st);
     return st.next_checkin ? nextFromStatus(st.next_checkin) : null;
   }
@@ -477,13 +536,76 @@
     return (overview.checkins || [])[0] || null;
   }
 
-  // What the 24-hour row counts: messages when finds are said in the chat, suggestions otherwise.
+  // What today's row counts: extra nudges when finds are said in the chat, suggestions otherwise.
+  // [proactivity-080] Nudges reset at midnight on the Hermes clock (`messages_*_today`); an older
+  // Hermes only has its rolling 24 hours, which it sends under the old names.
   function usageFor(st) {
     const b = st.budgets || {};
-    if (st.inbox && st.inbox.to_chat && b.messages_limit_24h !== undefined) {
-      return { label: "Messages today", used: Number(b.messages_used_24h || 0), limit: Number(b.messages_limit_24h || 0) };
+    const today = b.messages_limit_today !== undefined;
+    if (st.inbox && st.inbox.to_chat && (today || b.messages_limit_24h !== undefined)) {
+      return {
+        label: "Nudges Today",
+        used: Number((today ? b.messages_used_today : b.messages_used_24h) || 0),
+        limit: Number((today ? b.messages_limit_today : b.messages_limit_24h) || 0),
+      };
     }
-    return { label: "Suggestions today", used: Number(b.offers_used_24h || 0), limit: Number(b.offers_limit_24h || 0) };
+    return { label: "Suggestions Today", used: Number(b.offers_used_24h || 0), limit: Number(b.offers_limit_24h || 0) };
+  }
+
+  // "until tomorrow" for a moment on the Hermes clock, or "until Friday, 9:00 AM".
+  function untilWords(iso) {
+    if (iso === "tomorrow") return "until tomorrow";
+    const when = nextFromStatus({ at: iso });
+    if (!when) return "for now";
+    if (when.day === "Tomorrow" && /T00:00/.test(String(iso))) return "until tomorrow";
+    return "until " + lowerFirst(when.text);
+  }
+
+  // [proactivity-080] "Pause Until Tomorrow": nothing is posted until then, tracking goes on.
+  // The setting is read first, since a pick made here shows there before Hermes answers.
+  function pausedUntil(st) {
+    const cfg = st.settings || {};
+    const value = cfg.paused_until !== undefined ? cfg.paused_until : st.paused_until;
+    if (!value) return null;
+    if (value === "tomorrow") return { at: value, words: "Paused until tomorrow" };
+    const d = validDate(value);
+    if (!d || d.getTime() <= Date.now()) return null;
+    return { at: value, words: "Paused " + untilWords(value) };
+  }
+
+  // [proactivity-080] Today's extra nudges are used up, so daytime heads-ups wait until midnight.
+  function nudgesPaused(st) {
+    const value = st.nudges_paused_until;
+    const d = value ? validDate(value) : null;
+    return !!d && d.getTime() > Date.now();
+  }
+
+  // [proactivity-080] A scheduled check-in that did not run, in words: "This morning's check-in didn't run".
+  function missedWords(missed) {
+    if (!missed || typeof missed !== "object") return null;
+    const slot = JOB_WORDS[missed.slot] && missed.slot !== "radar" ? missed.slot : "morning";
+    const name = slot === "evening" ? "night-before heads-up" : JOB_WORDS[slot] + " check-in";
+    const day = plainDay(missed.date);
+    const distance = day ? dayDistance(day) : 0;
+    const title = distance === 0
+      ? (slot === "morning" ? "This morning's check-in didn't run" : "Today's " + name + " didn't run")
+      : distance === -1
+        ? "Yesterday's " + name + " didn't run"
+        : "The " + name + " on " + shortDay(day) + " didn't run";
+    const why = {
+      host_offline: "Hermes was offline at the time.",
+      schedule_refused: "Hermes refused its timer.",
+    }[missed.reason] || "";
+    return { title: title, sub: (why ? why + " " : "") + "Check In Now posts one whenever you like." };
+  }
+
+  // [proactivity-080] Where finds really go, when it is not where you picked (no chat to post in,
+  // say). Older Hermes calls it `goes_to`.
+  function placeNote(st) {
+    const inbox = st.inbox || {};
+    const where = inbox.where !== undefined ? inbox.where : inbox.goes_to;
+    const picked = (st.settings || {}).finds_go_to || "chat";
+    return where && where !== picked && inbox.note ? String(inbox.note) : null;
   }
 
   // The one line under the name, and the look of the tile beside it. First match wins.
@@ -493,17 +615,28 @@
     if (!st.enabled) {
       return { dot: "hollow", text: "Off · Nothing is read, noted or sent", icon: "sunrise", tone: "muted" };
     }
+    // [proactivity-080] The app's order and words (ProactivityBeta.headline): off, schedule trouble,
+    // checking in, paused, keeping track quietly, page only, quiet hours, next, heads-ups only, none.
     const next = nextCheckin(st);
     const nextWords = next ? "Next check-in " + lowerFirst(next.text) : "";
-    if (scheduleTrouble(st)) {
-      return { dot: "orange", text: "Check-in couldn't be scheduled", icon: "warning", tone: "orange", details: true };
+    const trouble = scheduleTrouble(st);
+    if (trouble) {
+      return { dot: "orange", text: troubleWords(trouble), icon: "warning", tone: "orange", details: true };
     }
     const last = lastCheckin(overview);
     if (last && last.outcome === "running") {
-      return { dot: "pulse", text: "Checking in now in this bot's chat…", icon: "sunrise", tone: "tint" };
+      return { dot: "pulse", text: "Checking in now…", icon: "sunrise", tone: "tint" };
     }
     if (checking) {
       return { dot: "pulse", text: "Scanning recent chats…", icon: "sunrise", tone: "tint" };
+    }
+    const paused = pausedUntil(st);
+    if (paused) {
+      return { dot: "hollow", text: paused.words, icon: "moon", tone: "ink", resume: true };
+    }
+    if (keepsTrackOnly(cfg)) return { dot: "green", text: "On · Keeping track quietly", icon: "sunrise", tone: "tint" };
+    if (String(cfg.finds_go_to || "chat") === "page") {
+      return { dot: "green", text: "On · Only on the Proactivity page", icon: "sunrise", tone: "tint" };
     }
     if (st.quiet_hours_active) {
       return {
@@ -514,8 +647,15 @@
       };
     }
     if (next) return { dot: "green", text: "On · " + nextWords, icon: "sunrise", tone: "tint" };
-    if (keepsTrackOnly(cfg)) return { dot: "green", text: "On · Keeping track only", icon: "sunrise", tone: "tint" };
+    if (headsUpsOnly(cfg)) return { dot: "green", text: "On · Heads-ups only", icon: "sunrise", tone: "tint" };
     return { dot: "orange", text: "On · No check-in scheduled", icon: "sunrise", tone: "tint" };
+  }
+
+  // No check-in is on, but the night-before or daytime heads-ups are: a choice, not a fault.
+  function headsUpsOnly(cfg) {
+    if (morningOn(cfg) || cfg.midday_checkin === true) return false;
+    const looks = Number(cfg.live_radar_hours || 0) > 0 && cfg.scout_tools_enabled !== false;
+    return cfg.evening_lookahead !== false || looks;
   }
 
   // "Checked: read 4 new messages…" reads better after "Chats scanned 7m ago" without its first word.
@@ -1252,7 +1392,7 @@
   }
 
   // The bar at the bottom: what just happened, and Undo when it can be taken back.
-  function Snackbar({ snack, onUndo, onHold }) {
+  function Snackbar({ snack, onUndo, onAction, onHold }) {
     const isError = snack.tone === "error";
     return h(
       "div",
@@ -1266,7 +1406,8 @@
         onBlur: function () { if (onHold) onHold(false); },
       },
       h("span", { className: "hq-pro-snack-text" }, snack.message),
-      snack.undo ? h("button", { type: "button", className: "hq-pro-snack-undo", onClick: onUndo }, "Undo") : null
+      snack.undo ? h("button", { type: "button", className: "hq-pro-snack-undo", onClick: onUndo }, "Undo") : null,
+      snack.action ? h("button", { type: "button", className: "hq-pro-snack-undo", onClick: onAction }, snack.action.label) : null
     );
   }
 
@@ -1328,6 +1469,7 @@
   // ---- The top: tile, name, one status line, the tabs and the switch ------------------------
 
   function TabBar({ tab, onTab, counts }) {
+    const TABS = tabList();
     const onKey = function (e, idx) {
       let next = -1;
       if (e.key === "ArrowRight") next = (idx + 1) % TABS.length;
@@ -1390,17 +1532,27 @@
             h("span", { className: "hq-pro-status-text" }, state.text),
             state.details
               ? h("button", { type: "button", className: "hq-pro-link", onClick: function () { app.openSheet({ kind: "trouble" }); } }, "Details")
+              : null,
+            state.resume
+              ? h(
+                  "button",
+                  { type: "button", className: "hq-pro-link", disabled: app.isPending("setting:paused_until"), onClick: app.resume },
+                  "Resume"
+                )
               : null
           )
         )
       ),
       showTabs ? h(TabBar, { tab: tab, onTab: onTab, counts: counts }) : null,
-      h(Switch, {
-        label: "Proactivity",
-        checked: !!st.enabled,
-        busy: app.isPending("head"),
-        onChange: function (on) { app.turn(on); },
-      })
+      // In Hermes HQ the switch lives on the app's own settings page.
+      inHQ()
+        ? null
+        : h(Switch, {
+            label: "Proactivity",
+            checked: !!st.enabled,
+            busy: app.isPending("head"),
+            onChange: function (on) { app.turn(on); },
+          })
     );
   }
 
@@ -1458,7 +1610,7 @@
         { className: "hq-pro-welcome-head" },
         h(Tile, { icon: "sunrise", tone: "tint", size: 56 }),
         h("h2", { className: "hq-pro-welcome-title" }, "Keep track without the noise"),
-        h("p", { className: "hq-pro-welcome-sub" }, "Your bot notices what is left open and tells you when it matters.")
+        h("p", { className: "hq-pro-welcome-sub" }, FEATURE_LINE)
       ),
       h(
         CardBox,
@@ -1508,9 +1660,24 @@
         cfg.scan_recent_chats === false
           ? "It starts from now. Reading your chats is off in Settings."
           : "First reads the last " + plural(days, "day") + " of your chats with this bot."
-      )
+      ),
+      h("p", { className: "hq-pro-foot is-center" }, READS_LINE)
     );
     return h("div", { className: cx("hq-pro-welcome", wide && "is-wide") }, card, wide ? h(SampleCard, null) : null);
+  }
+
+  // [proactivity-080] Off, inside Hermes HQ: the app turns it on, so this page only says where.
+  function OffInHQ() {
+    return h(
+      CardBox,
+      null,
+      h(Empty, { title: "Proactivity is off for this bot.", sub: HQ_SETTINGS_LINE })
+    );
+  }
+
+  // [proactivity-080] The one line under every tab inside Hermes HQ.
+  function HQSettingsLine() {
+    return h("p", { className: "hq-pro-foot is-center" }, HQ_SETTINGS_LINE);
   }
 
   // ---- Today --------------------------------------------------------------------------------
@@ -1769,26 +1936,40 @@
     const usage = usageFor(st);
     const looks = cfg.scout_tools_enabled === false ? 0 : Number(cfg.live_radar_hours || 0);
     const reached = usage.limit > 0 && usage.used >= usage.limit;
+    const held = looks > 0 && nudgesPaused(st);
+    const paused = pausedUntil(st);
+    const checkinTrouble = trouble && (trouble.morning || trouble.midday);
     return [
       {
         icon: "sunrise",
-        tone: trouble ? "orange" : "tint",
+        tone: checkinTrouble ? "orange" : "tint",
         title: "Next check-in",
-        value: trouble ? "Not scheduled" : next ? next.text : "None",
-        sub: trouble
-          ? "Hermes couldn't set its timer."
-          : next
-            ? (next.slot === "midday" ? "Midday" : "Morning") + ", in this bot's chat"
-            : keepsTrackOnly(cfg)
-              ? "It is set to keep track only."
-              : "Turn one on in Settings.",
+        value: checkinTrouble ? "Not scheduled" : next ? next.text : "None",
+        sub: checkinTrouble
+          ? troubleWords(trouble) + "."
+          : paused
+            ? paused.words + "."
+            : next
+              ? (next.slot === "midday" ? "Midday" : "Morning") + ", in this bot's chat"
+              : keepsTrackOnly(cfg)
+                ? "Speak Up is off."
+                : inHQ()
+                  ? HQ_SETTINGS_LINE
+                  : "Turn one on in Settings.",
       },
       {
         icon: "radar",
-        tone: looks ? "tint" : "grey",
-        title: "Daytime looks",
-        value: looks ? "Every " + looks + " hours" : "Off",
-        sub: looks ? "Quiet unless something is urgent." : null,
+        tone: held ? "orange" : looks ? "tint" : "grey",
+        title: "Daytime Heads-Ups",
+        value: held ? "Paused until tomorrow" : looks ? "Every " + looks + " hours" : "Off",
+        sub: held ? "Today's extra nudges are used." : looks ? "Quiet unless something is urgent." : null,
+      },
+      {
+        icon: "moon",
+        tone: eveningOn(cfg) ? "tint" : "grey",
+        title: "Night-Before Heads-Up",
+        value: eveningOn(cfg) ? clockWords(cfg.evening_time || "20:30") : "Off",
+        sub: eveningOn(cfg) ? "Only if something early tomorrow needs it." : null,
       },
       {
         icon: "moon",
@@ -1802,7 +1983,9 @@
         tone: reached ? "orange" : "grey",
         title: usage.label,
         value: usage.used + " of " + usage.limit,
-        sub: reached ? "The daily limit is reached." : null,
+        sub: reached
+          ? usage.label === "Nudges Today" ? "Today's extra nudges are used. Check-ins still come." : "Today's limit is reached."
+          : usage.label === "Nudges Today" ? "Beyond scheduled check-ins." : null,
       },
     ];
   }
@@ -1820,7 +2003,7 @@
   function lookStatus(overview, checking) {
     const last = overview.status.last_check;
     return {
-      line: checking ? "Scanning recent chats…" : last && last.at ? "Chats scanned " + ago(last.at) : "Chats not scanned yet",
+      line: checking ? "Scanning recent chats…" : last && last.at ? "Chats scanned " + ago(last.at) : "No chats scanned yet",
       sub: checking
         ? "This can take a minute. You can leave this page."
         : last && last.summary
@@ -1866,14 +2049,14 @@
     const sub = checking
       ? "Scanning recent chats… This can take a minute."
       : last && last.at
-        ? "Scanned " + ago(last.at) + (last.summary ? " · " + lookWords(last.summary) : ".")
-        : "Hasn't scanned yet. Reads your 1:1 chats on its own.";
+        ? upperFirst(ago(last.at)) + (last.summary ? " · " + lookWords(last.summary) : ".")
+        : "Not yet. Reads your 1:1 chats on its own.";
     return h(
       Row,
       {
         icon: "magnifier",
         tone: checking ? "tint" : "grey",
-        title: "Recent chats",
+        title: "Chats Scanned",
         sub: sub,
       },
       h(
@@ -1883,7 +2066,7 @@
           busy: checking || app.isPending("look"),
           onClick: app.lookNow,
         },
-        "Scan Chats"
+        "Update Open Items"
       )
     );
   }
@@ -1893,7 +2076,7 @@
       Group,
       {
         title: "Chat scan",
-        foot: "Quietly updates open items from your 1:1 chats without messaging you.",
+        foot: "Update Open Items reads your 1:1 chats again. Nothing is sent.",
       },
       h(CardBox, { className: inset ? "is-inset" : null }, h(ChatScanRow, { overview: overview, checking: checking, app: app }))
     );
@@ -1904,7 +2087,7 @@
     const st = overview.status;
     const usage = usageFor(st);
     const reached = usage.limit > 0 && usage.used >= usage.limit;
-    const flag = scheduleTrouble(st) ? "Check-in not scheduled" : reached ? "Daily limit reached" : null;
+    const flag = scheduleTrouble(st) ? "Not scheduled" : reached ? "Daily limit reached" : null;
     const words = lookStatus(overview, checking);
     return h(
       "section",
@@ -1960,14 +2143,18 @@
     const checkins = overview.checkins || [];
     const next = nextCheckin(st);
 
-    if (!st.enabled) return h(Welcome, { overview: overview, wide: wide, app: app });
+    if (!st.enabled) return inHQ() ? h(OffInHQ, null) : h(Welcome, { overview: overview, wide: wide, app: app });
 
+    const missed = missedWords(st.missed_checkin);
+    const notice = missed
+      ? h(CardBox, { key: "missed" }, h(Row, { icon: "warning", tone: "orange", title: missed.title, sub: missed.sub }))
+      : null;
     const waiting = h(
       Group,
       {
         title: "Waiting for you",
         count: finds.waiting.length || null,
-        foot: st.inbox && st.inbox.note ? st.inbox.note : null,
+        foot: placeNote(st),
       },
       finds.waiting.length === 0
         ? h(
@@ -2018,7 +2205,7 @@
       return h(
         "div",
         { className: "hq-pro-cols" },
-        h("div", { className: "hq-pro-main" }, waiting, quiet, deck),
+        h("div", { className: "hq-pro-main" }, notice, waiting, quiet, deck),
         h(
           "aside",
           { className: "hq-pro-aside" },
@@ -2032,6 +2219,7 @@
       "div",
       { className: "hq-pro-stack" },
       h(PulseBar, { overview: overview, checking: checking, app: app }),
+      notice,
       waiting,
       quiet,
       deck,
@@ -2048,12 +2236,15 @@
         title: "Schedule",
         onClose: app.closeSheet,
         footer: [
-          h(Btn, { key: "settings", kind: "soft", size: "md", icon: "sliders", onClick: function () { app.closeSheet(); app.setTab("settings"); } }, "Change in Settings"),
+          inHQ()
+            ? null
+            : h(Btn, { key: "settings", kind: "soft", size: "md", icon: "sliders", onClick: function () { app.closeSheet(); app.setTab("settings"); } }, "Change in Settings"),
           h(Btn, { key: "done", size: "md", onClick: app.closeSheet }, "Done"),
         ],
       },
       h(CardBox, { className: "is-inset" }, h(FactRows, { overview: overview })),
-      h(ChatScanCard, { overview: overview, checking: checking, inset: true, app: app })
+      h(ChatScanCard, { overview: overview, checking: checking, inset: true, app: app }),
+      inHQ() ? h(HQSettingsLine, null) : null
     );
   }
 
@@ -2085,10 +2276,10 @@
     return h(
       Sheet,
       {
-        title: gone ? "The check-in is scheduled" : "Check-in couldn't be scheduled",
+        title: gone ? "It is scheduled" : troubleWords(trouble),
         onClose: app.closeSheet,
         footer: [
-          gone
+          gone || none
             ? null
             : h(Btn, { key: "retry", kind: "soft", size: "md", busy: app.isPending("setting:schedule"), onClick: app.retrySchedule }, "Try Again"),
           h(Btn, { key: "done", size: "md", onClick: app.closeSheet }, "Done"),
@@ -2100,9 +2291,10 @@
         gone
           ? "Hermes has it on its timer now."
           : none
-            ? "This Hermes has no timer to run check-ins on, so none will be posted on their own."
-            : "Your check-in is saved, but Hermes couldn't put it on its timer. It tries again each time Hermes starts or you change a check-in setting."
+            ? "This Hermes has no timer to run scheduled jobs on, so nothing will be posted on its own."
+            : "Your setting is saved, but Hermes refused to put it on its timer. It tries again each time Hermes starts or you change a check-in setting."
       ),
+      trouble && trouble.message ? h("p", { className: "hq-pro-note" }, trouble.message) : null,
       gone
         ? null
         : h("p", { className: "hq-pro-note" }, "Everything else keeps working, and Check In Now on Today still posts one whenever you ask.")
@@ -2339,8 +2531,9 @@
               disabled: checking || app.isPending("look"),
               onClick: app.lookNow,
             },
-            checking ? "Scanning recent chats…" : "Scan chats now"
+            checking ? "Scanning recent chats…" : "Update Open Items"
           ),
+          checking ? null : h("span", { key: "quiet" }, " · Nothing is sent."),
         ],
       },
       h(
@@ -2760,7 +2953,7 @@
     if (forever) {
       out.status = "Hidden";
       out.dot = "hollow";
-      out.reason = "Skipped from now on, after you hid it three times.";
+      out.reason = "Skipped from now on, because you asked never to see it.";
     } else if (paused) {
       out.status = "Paused until " + monthDay(sup);
       out.dot = "orange";
@@ -2901,11 +3094,13 @@
       .replace(/^(Checked|New suggestion|Changed):\s*/i, "")
       .replace(/^Stopped '([^']+)' in ([a-z]+), which only reads\.?$/i, function (_all, tool, kind) {
         const action = { send_message: "sending a message", terminal: "running a terminal command", write_file: "changing a file", patch: "changing a file" }[tool] || "taking an outside action";
-        const whenKind = { morning: "the morning check-in", midday: "the midday check-in", manual: "a check-in", radar: "a daytime look" }[kind] || "a check-in";
+        const whenKind = { morning: "the morning check-in", midday: "the midday check-in", manual: "a check-in", radar: "a daytime heads-up", evening: "the night-before heads-up" }[kind] || "a check-in";
         return "Kept it from " + action + " during " + whenKind + ". It only reads.";
       })
       .replace(/Chief-of-Staff\s+/gi, "")
-      .replace(/daytime live radar/gi, "daytime looks")
+      .replace(/daytime live radar/gi, "daytime heads-ups")
+      .replace(/daytime looks?\b/gi, function (all) { return /s$/i.test(all) ? "daytime heads-ups" : "daytime heads-up"; })
+      .replace(/night-before look\b/gi, "night-before heads-up")
       .replace(/^Live radar alerted Bot Chat:/i, "Alerted you in this bot's chat:")
       .replace(/^Reset calibration for all categories\.?$/i, "Forgot what it had learned.")
       .replace(/^Reset calibration for (.+?)\.?$/i, function (_all, what) {
@@ -3064,6 +3259,19 @@
     return Math.max(0, Math.min(100, (minutes / 1440) * 100)) + "%";
   }
 
+  // [proactivity-080] What quiet hours really do, the same sentences as the app (ProactivityBeta.quietOverlapNote):
+  // a check-in set inside quiet hours still posts at its time; the night-before heads-up is skipped.
+  function quietOverlapWords(marks, evening, at) {
+    const morning = marks.filter(function (mark) { return mark.id === "morning" && mark.clash; })[0];
+    const midday = marks.filter(function (mark) { return mark.id === "midday" && mark.clash; })[0];
+    const sentences = [];
+    if (morning && midday) sentences.push("The morning and midday check-ins still post at their times, inside quiet hours.");
+    else if (morning) sentences.push("The morning check-in still posts at " + at(morning) + ", inside quiet hours.");
+    else if (midday) sentences.push("The midday check-in still posts at " + at(midday) + ", inside quiet hours.");
+    if (evening && evening.clash) sentences.push("The night-before heads-up is skipped while quiet hours are on.");
+    return sentences.join(" ");
+  }
+
   // The day as one line: when it is quiet, when it checks in, when it looks.
   function DayRibbon({ cfg }) {
     const quietStart = minutesOf(cfg.quiet_start, 22, 0);
@@ -3077,19 +3285,24 @@
       }
     }
     const marks = [];
-    if (morningOn(cfg)) marks.push({ id: "morning", name: "morning", at: minutesOf(morningTime(cfg), 8, 0) });
-    if (cfg.midday_checkin) marks.push({ id: "midday", name: "midday", at: minutesOf(cfg.midday_time || "13:00", 13, 0) });
+    if (morningOn(cfg)) marks.push({ id: "morning", name: "morning check-in", at: minutesOf(morningTime(cfg), 8, 0) });
+    if (cfg.midday_checkin) marks.push({ id: "midday", name: "midday check-in", at: minutesOf(cfg.midday_time || "13:00", 13, 0) });
+    // [proactivity-080] The night-before heads-up is on the day too, and can clash with quiet hours.
+    const evening = eveningOn(cfg) ? { id: "evening", name: "night-before heads-up", at: minutesOf(cfg.evening_time || "20:30", 20, 30) } : null;
     marks.forEach(function (mark) { mark.clash = inQuietHours(mark.at, cfg); });
-    const clashes = marks.filter(function (mark) { return mark.clash; });
+    if (evening) evening.clash = inQuietHours(evening.at, cfg);
+    const clashes = marks.concat(evening ? [evening] : []).filter(function (mark) { return mark.clash; });
     const looks = lookHours(cfg);
     const words = [];
+    const at = function (mark) { return clockWords(padTime(Math.floor(mark.at / 60) + ":" + String(mark.at % 60).padStart(2, "0"))); };
     if (marks.length) {
-      words.push("Check-ins at " + marks.map(function (mark) { return clockWords(padTime(Math.floor(mark.at / 60) + ":" + String(mark.at % 60).padStart(2, "0"))); }).join(" and "));
+      words.push("Check-ins at " + marks.map(at).join(" and "));
     } else {
       words.push("No check-ins");
     }
     if (spans.length) words.push("quiet from " + clockWords(cfg.quiet_start) + " to " + clockWords(cfg.quiet_end));
-    if (looks.length) words.push(plural(looks.length, "daytime look"));
+    if (looks.length) words.push(plural(looks.length, "daytime heads-up"));
+    if (evening) words.push("a night-before heads-up at " + at(evening));
     return h(
       "div",
       { className: "hq-pro-ribbon" },
@@ -3104,7 +3317,10 @@
         }),
         marks.map(function (mark) {
           return h("span", { key: mark.id, className: cx("hq-pro-ribbon-dot", mark.clash && "is-warn"), style: { left: pct(mark.at) } });
-        })
+        }),
+        evening
+          ? h("span", { key: "evening", className: cx("hq-pro-ribbon-tick", evening.clash && "is-warn"), style: { left: pct(evening.at) } })
+          : null
       ),
       h(
         "div",
@@ -3115,16 +3331,16 @@
         "div",
         { className: "hq-pro-legend", "aria-hidden": "true" },
         h("span", null, h("i", { className: "hq-pro-ribbon-dot" }), "Check-in"),
-        h("span", null, h("i", { className: "hq-pro-ribbon-tick" }), "Daytime look"),
+        h("span", null, h("i", { className: "hq-pro-ribbon-tick" }), "Heads-up"),
         h("span", null, h("i", { className: "hq-pro-ribbon-quiet" }), "Quiet hours")
       ),
+      // [proactivity-080] One sentence for a clash, the same on every screen.
       clashes.length
         ? h(
             "p",
             { className: "hq-pro-warn" },
             h(Icon, { name: "warning", size: 14 }),
-            "The " + clashes.map(function (mark) { return mark.name; }).join(" and ") + " check-in " +
-              (clashes.length > 1 ? "are" : "is") + " set inside quiet hours. Move one or the other."
+            quietOverlapWords(marks, evening, at)
           )
         : null
     );
@@ -3136,7 +3352,8 @@
       return (
         morningOn(cfg) === preset.patch.morning_checkin &&
         !!cfg.midday_checkin === preset.patch.midday_checkin &&
-        looks === preset.patch.live_radar_hours
+        looks === preset.patch.live_radar_hours &&
+        eveningOn(cfg) === preset.patch.evening_lookahead
       );
     })[0];
     return match ? match.id : null;
@@ -3377,7 +3594,13 @@
       ];
     };
 
-    const mode = MODES.filter(function (m) { return m[0] === (cfg.autonomy_mode || "prep"); })[0] || MODES[1];
+    // [proactivity-080] Speak Up: on posts check-ins and heads-ups, off keeps track quietly.
+    // "Put Overdue Items First" (Advanced) is the same switch's stronger setting.
+    const speaking = !keepsTrackOnly(cfg);
+    const overdueFirst = String(cfg.autonomy_mode || "prep") === "full";
+    const paused = pausedUntil(st);
+    const nudgesHeld = looks > 0 && nudgesPaused(st);
+    const note = placeNote(st);
 
     return h(
       "div",
@@ -3387,9 +3610,41 @@
         Group,
         {
           title: "Check-ins",
-          saved: app.saved === "schedule",
+          saved: app.saved === "schedule" || app.saved === "speak",
           foot: "Times are on your Hermes clock" + (st.timezone ? " (" + st.timezone + ")" : "") + ".",
         },
+        h(
+          CardBox,
+          null,
+          h(
+            Row,
+            {
+              icon: "bubble",
+              tone: speaking ? "tint" : "grey",
+              title: "Speak Up",
+              sub: !speaking
+                ? SPEAK_UP_OFF
+                : paused
+                  ? paused.words + ". It keeps track meanwhile."
+                  : "Posts check-ins and heads-ups where you pick below.",
+              below: speaking
+                ? h(
+                    "div",
+                    { className: "hq-pro-inline" },
+                    paused
+                      ? h(Btn, { kind: "soft", busy: app.isPending("setting:paused_until"), onClick: app.resume }, "Resume")
+                      : h(Btn, { kind: "soft", icon: "moon", busy: app.isPending("setting:paused_until"), onClick: app.pauseUntilTomorrow }, "Pause Until Tomorrow")
+                  )
+                : null,
+            },
+            h(Switch, {
+              label: "Speak Up",
+              checked: speaking,
+              busy: app.isPending("setting:autonomy_mode"),
+              onChange: function (on) { app.speakUp(!!on); },
+            })
+          )
+        ),
         h(CardBox, { className: "is-padded" }, h(DayRibbon, { cfg: cfg })),
         h(
           "div",
@@ -3426,12 +3681,6 @@
                     label: "Morning check-in time",
                     value: morningTime(cfg),
                     onChange: function (next) { app.set("checkin_time", next, "schedule"); },
-                  }),
-                  h(Seg, {
-                    label: "Morning check-in days",
-                    value: cfg.checkin_days === "weekdays" ? "weekdays" : "daily",
-                    options: [["daily", "Every day"], ["weekdays", "Weekdays"]],
-                    onChange: function (next) { app.set("checkin_days", next, "schedule"); },
                   })
                 )
               : null,
@@ -3443,7 +3692,7 @@
                 checked: cfg.morning_all_clear !== false,
               })
             : null,
-          toggle("midday_checkin", "Midday check-in", "Weekdays. Only speaks up if something new came in since morning.", "schedule", {
+          toggle("midday_checkin", "Midday check-in", "Only speaks up if something new came in since morning.", "schedule", {
             icon: "sun",
             tone: "orange",
             below: cfg.midday_checkin
@@ -3458,16 +3707,16 @@
                 )
               : null,
           }),
-          toggle("evening_lookahead", "Night-before look", "Checks tomorrow morning the evening before. Silent unless travel, weather or an early plan needs a heads-up.", "schedule", {
+          toggle("evening_lookahead", "Night-Before Heads-Up", "The evening before an active day. Silent unless travel, weather or an early plan needs a heads-up.", "schedule", {
             icon: "moon",
             tone: "ink",
-            checked: cfg.evening_lookahead !== false,
-            below: cfg.evening_lookahead !== false
+            checked: eveningOn(cfg),
+            below: eveningOn(cfg)
               ? h(
                   "div",
                   { className: "hq-pro-inline" },
                   h(TimePick, {
-                    label: "Night-before look time",
+                    label: "Night-Before Heads-Up time",
                     value: cfg.evening_time || "20:30",
                     onChange: function (next) { app.set("evening_time", next, "schedule"); },
                   })
@@ -3476,17 +3725,31 @@
           }),
           h(Row, {
             icon: "radar",
-            tone: "tint",
-            title: "Daytime looks",
-            sub: appsOn
-              ? "Looks quietly through the day. Silent unless something is urgent."
-              : "Needs Connected apps, under What it may read.",
+            tone: nudgesHeld ? "orange" : "tint",
+            title: "Daytime Heads-Ups",
+            sub: !appsOn
+              ? "Needs Connected apps, under What it may read."
+              : nudgesHeld
+                ? "Paused until tomorrow. Today's extra nudges are used."
+                : "Looks quietly through the day. Silent unless something is urgent.",
             below: h(Chips, {
               small: true,
-              label: "Daytime looks",
+              label: "Daytime Heads-Ups",
               options: LOOKS,
               value: looks,
               onChange: function (next) { app.set("live_radar_hours", Number(next) || 0, "schedule"); },
+            }),
+          }),
+          h(Row, {
+            icon: "calendar",
+            tone: "tint",
+            title: "Active Days",
+            sub: "For every check-in and heads-up.",
+            below: h(Seg, {
+              label: "Active Days",
+              value: cfg.checkin_days === "weekdays" ? "weekdays" : "daily",
+              options: [["daily", "Every day"], ["weekdays", "Weekdays"]],
+              onChange: function (next) { app.set("checkin_days", next, "schedule"); },
             }),
           })
         )
@@ -3494,7 +3757,7 @@
 
       h(
         Group,
-        { title: "Where it tells you", saved: app.saved === "place" },
+        { title: "Where it tells you", saved: app.saved === "place", foot: note },
         h(
           CardBox,
           null,
@@ -3528,7 +3791,7 @@
               h(TimePick, { label: "Quiet hours end", value: cfg.quiet_end || "08:00", onChange: function (next) { app.set("quiet_end", next, "quiet"); } })
             ),
           }),
-          stepper("daily_message_budget", "Messages a day", "The most it sends you in a day.", 0, 10, "quiet", { icon: "bubble", tone: "tint", zeroWord: "None" })
+          stepper("daily_message_budget", "Extra Nudges a Day", "Beyond scheduled check-ins", 0, 10, "quiet", { icon: "bubble", tone: "tint", zeroWord: "None" })
         )
       ),
 
@@ -3592,16 +3855,31 @@
         h(
           CardBox,
           null,
-          fold("speak", "bubble", "How it speaks up", mode[1], differs(cfg, ["autonomy_mode", "in_turn_enabled"]), [
-            h(RadioRows, {
-              key: "mode",
-              label: "How it speaks up",
-              options: MODES,
-              value: mode[0],
-              onChange: function (next) { app.set("autonomy_mode", next, "advanced"); },
-            }),
-            toggle("in_turn_enabled", "Go one step further in chats", "The bot does the one obvious read-only check and tells you, instead of only suggesting it.", "advanced"),
-          ]),
+          fold(
+            "speak",
+            "bubble",
+            "How it speaks up",
+            overdueFirst ? "Overdue items first" : speaking ? "In the order things come" : "Speak Up is off",
+            overdueFirst || differs(cfg, ["in_turn_enabled"]),
+            [
+              h(
+                Row,
+                {
+                  key: "overdue",
+                  title: "Put Overdue Items First",
+                  sub: speaking ? "What is overdue jumps the line." : "Turn Speak Up on first.",
+                },
+                h(Switch, {
+                  label: "Put Overdue Items First",
+                  checked: overdueFirst,
+                  disabled: !speaking,
+                  busy: app.isPending("setting:autonomy_mode"),
+                  onChange: function (on) { app.set("autonomy_mode", on ? "full" : "prep", "advanced"); },
+                })
+              ),
+              toggle("in_turn_enabled", "Go one step further in chats", "The bot does the one obvious read-only check and tells you, instead of only suggesting it.", "advanced"),
+            ]
+          ),
           fold(
             "track",
             "list",
@@ -3664,11 +3942,11 @@
             "tools",
             "terminal",
             "Tools and teammates",
-            (cfg.cli_read_enabled ? "Command-line tools on" : "Command-line tools off") + " · " +
+            (cfg.cli_read_enabled ? "Reads mail and calendar directly" : "Through connected apps only") + " · " +
               (bots.length ? plural(bots.length, "teammate") : (overview.is_main_bot && cfg.watch_all_bots !== false ? "all teammates" : "no teammates")),
             differs(cfg, ["cli_read_enabled"]) || bots.length > 0,
             [
-              toggle("cli_read_enabled", "Read with command-line tools", "During check-ins, read-only lookups with the tools you pick. No general shell is opened.", "advanced", {
+              toggle("cli_read_enabled", "Read Mail and Calendar Directly", "Off unless you turn it on. During check-ins, read-only lookups with the command-line tools you pick. No general shell is opened.", "advanced", {
                 below: cfg.cli_read_enabled
                   ? h(ToggleChips, {
                       label: "Command-line tools it may read with",
@@ -3694,7 +3972,9 @@
 
   // ---- The page -----------------------------------------------------------------------------
 
-  const TAB_IDS = TABS.map(function (entry) { return entry[0]; });
+  function tabIds() {
+    return tabList().map(function (entry) { return entry[0]; });
+  }
   const TAB_KEY = "hq-pro-tab";
   const WIDE_FROM = 860;
 
@@ -3702,13 +3982,13 @@
   function readTab() {
     try {
       const fromHash = String((WIN && WIN.location && WIN.location.hash) || "").replace(/^#/, "");
-      if (TAB_IDS.indexOf(fromHash) !== -1) return fromHash;
+      if (tabIds().indexOf(fromHash) !== -1) return fromHash;
     } catch (_err) {
       /* no address to read */
     }
     try {
       const kept = WIN && WIN.sessionStorage ? WIN.sessionStorage.getItem(TAB_KEY) : null;
-      if (TAB_IDS.indexOf(kept) !== -1) return kept;
+      if (tabIds().indexOf(kept) !== -1) return kept;
     } catch (_err) {
       /* storage is off */
     }
@@ -3762,6 +4042,8 @@
     const inflight = useRef(0);
     const alive = useRef(true);
     const opener = useRef(null);
+    const loudMode = useRef("prep");
+    const noUnhide = useRef(false);
 
     // Everything below reads the page through refs and setters only, so a function made on one
     // draw of the page still does the right thing when a timer or a late answer calls it.
@@ -3830,8 +4112,8 @@
         if (idx !== -1) heldCommits.current.splice(idx, 1);
         prev.commit();
       }
-      const duration = more.undo ? 5000 : 3600;
-      const entry = { message: message, tone: more.tone || "ok", undo: more.undo || null, commit: more.commit || null, done: false, duration: duration };
+      const duration = more.undo || more.action ? 5000 : 3600;
+      const entry = { message: message, tone: more.tone || "ok", undo: more.undo || null, action: more.action || null, commit: more.commit || null, done: false, duration: duration };
       if (entry.commit) heldCommits.current.push(entry);
       snackRef.current = entry;
       setSnack(entry);
@@ -4057,9 +4339,19 @@
         return request("/settings", "PATCH", patch)
           .then(function (res) {
             if (res && res.status) changeOverview(function (ov) { return Object.assign({}, ov, { status: res.status }); });
+            // [proactivity-080] Hermes starts one chat scan the moment it is turned on.
+            if (on && res && res.first_scan_started) setChecking(true);
             return load(true).then(function () {
               mark("head", false);
-              notify(on ? "Proactivity is on." : "Proactivity is off.");
+              if (!on) {
+                notify("Proactivity is off.");
+                return true;
+              }
+              // [proactivity-080] Say when the first check-in comes, and offer one now.
+              const next = ovRef.current ? nextCheckin(ovRef.current.status) : null;
+              notify(next ? "First check-in " + lowerFirst(next.day) + " at " + next.time + "." : "Proactivity is on.", {
+                action: { label: "Check In Now", run: function () { app.checkInNow(); } },
+              });
               return true;
             });
           })
@@ -4079,9 +4371,29 @@
         return saveSettings(patch, { group: group, key: key });
       },
       setSoon: setSoon,
+      // [proactivity-080] Speak Up off keeps track quietly; on again puts back how it spoke before.
+      speakUp: function (on) {
+        const mode = String(((ovRef.current && ovRef.current.status.settings) || {}).autonomy_mode || "prep");
+        if (mode !== "observe") loudMode.current = mode;
+        return saveSettings({ autonomy_mode: on ? loudMode.current : "observe" }, { group: "speak" });
+      },
+      pauseUntilTomorrow: function () {
+        return saveSettings({ paused_until: "tomorrow" }, { group: "speak" });
+      },
+      resume: function () {
+        return saveSettings({ paused_until: "" }, { group: "speak" });
+      },
       retrySchedule: function () {
-        const trouble = scheduleTrouble(ovRef.current.status);
-        const patch = trouble && !trouble.morning ? { midday_checkin: true } : { morning_checkin: true };
+        const st = ovRef.current.status;
+        const trouble = scheduleTrouble(st);
+        const job = trouble ? trouble.job : "morning";
+        const patch = job === "midday"
+          ? { midday_checkin: true }
+          : job === "evening"
+            ? { evening_lookahead: true }
+            : job === "radar"
+              ? { live_radar_hours: Number((st.settings || {}).live_radar_hours || 0) }
+              : { morning_checkin: true };
         return saveSettings(patch, { key: "schedule", applied: true, before: {} }).then(function (ok) {
           if (ok) load(true);
           return ok;
@@ -4140,8 +4452,33 @@
       },
       taskAction: function (card, action) {
         const start = action === "start";
-        return act("task:" + card.card_id, "/tasks/" + encodeURIComponent(card.card_id) + "/" + (start ? "start" : "hide"), "POST", {}, {
-          done: start ? "Marked started" : "Hidden. You can allow the topic again in History.",
+        const path = "/tasks/" + encodeURIComponent(card.card_id) + "/";
+        // [proactivity-080] A hide can be taken back for a little while. A Hermes without that
+        // route answers 404 once; after that no Undo is offered.
+        const unhide = function () {
+          mark("task:" + card.card_id, true);
+          return request(path + "unhide", "POST", {})
+            .then(function () {
+              return load(true).then(function () {
+                mark("task:" + card.card_id, false);
+                notify("Back on the list");
+                return true;
+              });
+            })
+            .catch(function (err) {
+              mark("task:" + card.card_id, false);
+              if (routeMissing(err)) {
+                noUnhide.current = true;
+                notify("This Hermes can't undo a hide. Allow the topic again in History.", { tone: "error" });
+              } else {
+                notify(errorText(err, "Couldn't undo that."), { tone: "error" });
+              }
+              return false;
+            });
+        };
+        return act("task:" + card.card_id, path + (start ? "start" : "hide"), "POST", {}, {
+          done: start ? "Marked started" : "Hidden · Fewer like this",
+          undo: start || noUnhide.current ? null : unhide,
           failed: "Couldn't update that task.",
         });
       },
@@ -4409,7 +4746,7 @@
     } else {
       const st = overview.status;
       const showTabs = !!st.enabled || hasPast(overview);
-      const shown = showTabs ? tab : "today";
+      const shown = showTabs && tabIds().indexOf(tab) !== -1 ? tab : "today";
       const finds = sortFinds(overview.pending_offers);
       const tasks = (overview.deck_tasks || []).filter(function (card) { return card.status === "pending"; }).length;
       const loopCounts = countLoops(overview.loops);
@@ -4442,6 +4779,8 @@
             : { key: "welcome", className: "hq-pro-panel" },
           content
         ),
+        // Inside Hermes HQ, one line says where the settings are (the off card already says it).
+        inHQ() && (st.enabled || shown !== "today") ? h(HQSettingsLine, { key: "hq" }) : null,
       ];
 
       if (sheet) {
@@ -4476,6 +4815,17 @@
         ? h(Snackbar, {
             snack: snack,
             onHold: holdSnack,
+            onAction: function () {
+              const current = snack;
+              current.done = true;
+              if (timers.current.snack) {
+                clearTimeout(timers.current.snack);
+                timers.current.snack = null;
+              }
+              snackRef.current = null;
+              setSnack(null);
+              if (current.action && current.action.run) current.action.run();
+            },
             onUndo: function () {
               const current = snack;
               const undo = current.undo;
