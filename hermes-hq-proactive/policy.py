@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-BETA_VERSION = "0.8.0-beta.1"   # keep in step with plugin.yaml and dashboard/manifest.json (test_one_version_everywhere)
+BETA_VERSION = "0.8.0-beta.2"   # keep in step with plugin.yaml and dashboard/manifest.json (test_one_version_everywhere)
 BETA_LABEL = "Beta"
 
 AUTONOMY_MODES = ("observe", "prep", "full")
