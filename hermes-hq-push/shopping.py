@@ -761,7 +761,8 @@ LAPSED_NOTE = (
     "[Hermes HQ app note, not from the person: the order card {order} expired (nobody answered it for a day), so this "
     "Pay places nothing. Don't place the order. Go back to the checkout, and if they still want it, show a new card "
     "with order_card.]")
-# A second Pay on a card already paid (two devices, or a stale tap), and a Cancel that comes after the Pay.
+# A second Pay on a card already paid (two devices, or a stale tap), a Cancel that comes after the Pay, and a Pay
+# that comes after the Cancel.
 ALREADY_PAID_NOTE = (
     "[Hermes HQ app note, not from the person: the order card {order} was already answered with Pay once, so this "
     "Pay places nothing more. Don't place the order again; tell them what came of the first Pay (it was placed, or "
@@ -770,6 +771,10 @@ CANCEL_AFTER_PAY_NOTE = (
     "[Hermes HQ app note, not from the person: the order card {order} was already answered with Pay, so this Cancel "
     "comes after it. If the order was placed, say so and tell them how to cancel it with the store; don't say nothing "
     "was charged.]")
+PAY_AFTER_CANCEL_NOTE = (
+    "[Hermes HQ app note, not from the person: the order card {order} was already answered with Cancel, so this Pay "
+    "places nothing. Don't place the order. If they still want it, go back to the checkout and show a new card with "
+    "order_card.]")
 REPLACED_NOTE = (
     "[Hermes HQ app note, not from the person: the order card {order} was replaced by a newer card, so this answer "
     "doesn't count. Don't place the order; point them to the newest order card.]")
@@ -858,7 +863,7 @@ def decision(user_message) -> tuple[str, str] | None:
 
 def note_decision(data_dir: Path, user_message, session_id: str = "", now: float | None = None) -> str | None:
     """pre_llm_call: the person tapped a card. Pay or Cancel on the chat's waiting order settles it (and lifts the
-    block); an answer to an order already paid, lapsed or replaced settles nothing and returns a note for the bot.
+    block); an answer to an order already paid, a Pay after its Cancel, and a Pay on one lapsed or replaced settle nothing and returns a note for the bot.
     Any other message, a typed "yes go ahead" included, changes nothing."""
     found = decision(user_message)
     if not found:
@@ -884,6 +889,8 @@ def note_decision(data_dir: Path, user_message, session_id: str = "", now: float
                 changed = True
             elif order.get("state") == "pay":
                 note = (ALREADY_PAID_NOTE if answer == "pay" else CANCEL_AFTER_PAY_NOTE).format(order=key)
+            elif answer == "pay" and order.get("state") == "cancel":
+                note = PAY_AFTER_CANCEL_NOTE.format(order=key)
             elif answer == "pay" and order.get("state") == "lapsed":
                 note = LAPSED_NOTE.format(order=key)
             elif answer == "pay" and order.get("state") == "replaced":

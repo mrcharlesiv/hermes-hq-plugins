@@ -1413,8 +1413,8 @@ def _notify_args(tool_calls) -> list[dict]:
 
 
 def shown_alert(db: sqlite3.Connection, session: str, reply_id: int) -> str:
-    """The alert card this reply's turn showed (its last notify_message call that was shown), as "<from>: <body>";
-    "" for none."""
+    """The alert card this reply's turn showed, as "<from>: <body>": its last notify_message call, once a call in the
+    turn was shown (a refused card has nothing to say alone); "" for none."""
     try:
         start = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ? AND id < ? AND role = 'user'",
                            (session, reply_id)).fetchone()[0]

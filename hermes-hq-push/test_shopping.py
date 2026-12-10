@@ -573,6 +573,11 @@ def test_a_cancel_after_pay_says_how_to_cancel_with_the_store():
     shopping.remember_order(other, "s1", "o-0123abcd", "Example Outfitters", 9.5, "USD")
     shopping.note_decision(other, "[Hermes HQ order o-0123abcd: cancel]", "s1")
     assert shopping.note_decision(other, "[Hermes HQ order o-0123abcd: cancel]", "s1") is None
+    # A Pay after the Cancel (another device still showed the card) places nothing: a new card, if they still want it.
+    note = shopping.note_decision(other, "[Hermes HQ order o-0123abcd: pay]", "s1")
+    assert note == shopping.PAY_AFTER_CANCEL_NOTE.format(order="o-0123abcd") and "Don't place the order" in note
+    assert shopping.order_state(other, "o-0123abcd") == "cancel"
+    assert shopping.blocked_message(other, "browser_click", {}, "s1") is None
     assert shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: pay]", "s2") is None
 
 
