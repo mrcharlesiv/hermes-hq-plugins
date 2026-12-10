@@ -149,6 +149,14 @@ try:  # the server's own turns and its Passwords page read a key saved a moment 
 except Exception:
     onepassword_allow.log.debug("hermes-hq-push: allow in 1Password not installed", exc_info=True)
 
+if "hermes_hq_link_wallet" in sys.modules:
+    link_wallet = sys.modules["hermes_hq_link_wallet"]
+else:
+    _link_spec = importlib.util.spec_from_file_location("hermes_hq_link_wallet", Path(__file__).parents[1] / "link_wallet.py")
+    link_wallet = importlib.util.module_from_spec(_link_spec)
+    sys.modules["hermes_hq_link_wallet"] = link_wallet
+    _link_spec.loader.exec_module(link_wallet)
+
 if "hermes_hq_tasks" in sys.modules:
     tasks = sys.modules["hermes_hq_tasks"]
 else:
@@ -262,7 +270,7 @@ def status():
             **tasks.status(), **goals.status(), **drafts.status(push.data_dir()), **shopping.status(push.data_dir()), **travel.status(push.data_dir()),
             **tool_permissions.status(), **asks.status(push.data_dir()), **alerts.status(push.data_dir()),
             **plugin_updates.status(),
-            **onepassword_allow.status(), "sessionPRStatus": session_pr_status.supported(),
+            **onepassword_allow.status(), **link_wallet.status(), "sessionPRStatus": session_pr_status.supported(),
             # 0.9.70: the owner's "closed" mark on a chat, and repositories linked per project from the app.
             "sessionPRMarks": session_pr_status.supported(), "sessionPRRepos": session_pr_status.supported()}
 
@@ -386,6 +394,49 @@ def onepassword_move_finish(job: str, body: MoveFinishIn):
 @router.delete("/vault/onepassword")
 def onepassword_disconnect():
     return _allow_call(lambda: onepassword_allow.disconnect(push.data_dir()))
+
+
+# ---------------------------------------------------------------------------
+# Stripe Link wallet setup (`linkWallet` in status; link_wallet.py): installs/configures
+# @stripe/link-cli and runs device-code approval on Hermes's computer. Tokens and raw card
+# numbers never appear in any response here.
+# ---------------------------------------------------------------------------
+
+class LinkConnectIn(BaseModel):
+    client_name: str = Field(default="Hermes Agent", max_length=64)
+
+
+def _link_call(call):
+    try:
+        return call()
+    except link_wallet.LinkWalletError as error:
+        return JSONResponse(status_code=error.status_code, content={"ok": False, "detail": error.detail, "code": error.code})
+
+
+@router.get("/vault/link")
+def link_wallet_state():
+    return _link_call(lambda: link_wallet.state(push.data_dir()))
+
+
+@router.post("/vault/link/connect")
+def link_wallet_connect_start(body: LinkConnectIn | None = None):
+    name = body.client_name if body is not None else "Hermes Agent"
+    return _link_call(lambda: link_wallet.start_connect(push.data_dir(), client_name=name))
+
+
+@router.get("/vault/link/connect/{job}")
+def link_wallet_connect_job(job: str):
+    return _link_call(lambda: link_wallet.get_job(job))
+
+
+@router.post("/vault/link/add-card")
+def link_wallet_add_card():
+    return _link_call(lambda: link_wallet.add_card_url(push.data_dir()))
+
+
+@router.delete("/vault/link")
+def link_wallet_disconnect():
+    return _link_call(lambda: link_wallet.disconnect(push.data_dir()))
 
 
 @router.put("/drafts/cards")
