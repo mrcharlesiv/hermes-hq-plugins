@@ -468,7 +468,7 @@ ACTORS = ["browser_exec", "browser_cdp", "browser_dialog", "browser_vault", "bro
           "browser_navigate", "browser_click", "browser_type", "browser_press", "browser_back", "browser_console",
           "browser_vault_fill", "browser_vault_save_login", "browser_select_option", "browser_upload_file",
           "mcp_playwright_browser_click", "browser_x", "BROWSER_CLICK",
-          "drive_preview", "computer_use", "link_card_stage"]
+          "drive_preview", "computer_use", "link_card_stage", "link_pay_token_fill"]
 READERS = ["browser_snapshot", "browser_screenshot", "browser_vision", "browser_get_images", "browser_get_text",
            "browser_get_content", "browser_list_tabs", "browser_tabs", "browser_scroll", "mcp_playwright_browser_snapshot"]
 OTHERS = ["web_search", "web_extract", "cronjob", "clarify", "terminal", "read_file", "link_card_cleanup",

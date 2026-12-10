@@ -721,7 +721,7 @@ BROWSER_READERS = frozenset({
 # Tools without a `browser_` part that drive a page or pay all the same: the desktop app's in-app browser pane
 # (drive_preview; desktop_preview opens pages, its `read` only reads), the whole screen (computer_use, which can click
 # in any browser window), and the link-card-fill plugin's card staging (it makes a card the vault can type in).
-OTHER_ACTORS = frozenset({"drive_preview", "computer_use", "link_card_stage"})
+OTHER_ACTORS = frozenset({"drive_preview", "computer_use", "link_card_stage", "link_pay_token_fill"})
 _BROWSER_PART = re.compile(r"(?:^|_)(browser_[a-z0-9_]+)$")
 
 BLOCKED = (
