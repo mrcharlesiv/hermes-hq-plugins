@@ -65,6 +65,10 @@ def _taste_module():
 
 PLUGIN_ID = "hermes-hq-proactive"
 REAP_STALE_MINUTES = 15
+EVENING_DELIVERY_PREFIX = "evening:"   # [proactivity-080] marks a night-before heads-up in offers.chat_delivery_id
+EVENING_ALLOWANCE = 1                  # night-before heads-ups per evening, apart from the extra nudges
+UNHIDE_WINDOW_MINUTES = 10
+_SCHEDULE_WORDS = {"morning": "morning", "midday": "midday", "evening": "night-before", "radar": "daytime heads-up"}
 _SETTINGS_CACHE_TTL_SECONDS = 2.0
 _logger = logging.getLogger("hermes-hq-proactive")
 
@@ -74,7 +78,6 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "in_turn_enabled": True,
     "loop_radar_enabled": True,
     "idle_sweep_enabled": True,
-    "daily_brief_enabled": True,
     "morning_checkin": True,
     "checkin_time": "08:00",
     "checkin_days": "daily",
@@ -101,19 +104,22 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "daily_interrupt_budget": 2,
     "quiet_start": "22:00",
     "quiet_end": "08:00",
-    "brief_hour": 8,
     "stale_waiting_days": 3,
     "max_context_loops": 3,
     "focus_note": "",
     "skip_note": "",
     "disabled_categories": [],
+    # [proactivity-080] "" or an ISO time with offset: until then nothing is posted (it keeps track).
+    "paused_until": "",
 }
 
+# [proactivity-080] watch_bots and paused_until are mirrored now, so they follow the one rule every
+# other setting does (an edit in config.yaml, or on Hermes's own settings screen, sticks after the
+# app touched it). paused_until is saved there as a time, never as the word "tomorrow".
 _CONFIG_MIRROR_KEYS = frozenset(
     k for k in DEFAULT_SETTINGS
     if k not in (
         "disabled_categories",
-        "watch_bots",
         "cli_read_programs",
         "chat_lookup",
         "ideas_inbox",
@@ -219,6 +225,8 @@ CREATE TABLE IF NOT EXISTS briefs (
     created_at TEXT NOT NULL
 );
 
+-- [proactivity-080] No longer written: per-kind counts come from the offers themselves. Kept so an
+-- older database opens as it is; Start Over still clears it.
 CREATE TABLE IF NOT EXISTS calibration (
     category TEXT PRIMARY KEY,
     accepted INTEGER NOT NULL DEFAULT 0,
@@ -402,10 +410,101 @@ def _write_hermes_plugin_setting(key: str, value: Any) -> bool:
         return False
 
 
+# [proactivity-080] 0.5's names for the morning check-in. They are no longer settings: a PATCH (or a
+# config.yaml) that still uses them is read as the 0.6 name, unless that name is given too.
+LEGACY_ALIASES = {"daily_brief_enabled": "morning_checkin", "brief_hour": "checkin_time"}
+
+
+def _fold_aliases(patch: Mapping[str, Any], *, strict: bool = True) -> Dict[str, Any]:
+    """Map ``daily_brief_enabled``/``brief_hour`` onto ``morning_checkin``/``checkin_time``.
+
+    ``strict=False`` is for reading config.yaml: an old key it can't read is left out (so one bad
+    leftover value never stops every settings read), instead of refusing the whole patch."""
+    out = {k: v for k, v in patch.items() if k not in LEGACY_ALIASES}
+    for old, new in LEGACY_ALIASES.items():
+        if old not in patch or new in out:
+            continue
+        val = patch[old]
+        if old == "brief_hour":
+            try:
+                val = f"{max(0, min(23, int(val))):02d}:00"
+            except (TypeError, ValueError):
+                if not strict:
+                    _logger.debug("proactive store: ignoring unreadable legacy brief_hour %r", val)
+                    continue
+                raise ValueError("brief_hour must be a whole hour from 0 to 23") from None
+        out[new] = val
+    return out
+
+
+def _migrate_alias_rows(conn: sqlite3.Connection) -> None:
+    """Rewrite saved 0.5 alias rows as their 0.6 names (a saved 0.6 name wins), then drop them."""
+    rows = {
+        str(r["key"]): r
+        for r in conn.execute(
+            "SELECT key, value_json, updated_at, mirrored FROM settings WHERE key IN (?, ?, ?, ?)",
+            (*LEGACY_ALIASES, *LEGACY_ALIASES.values()),
+        ).fetchall()
+    }
+    for old, new in LEGACY_ALIASES.items():
+        row = rows.get(old)
+        if row is None or new in rows:
+            continue
+        try:
+            folded = _fold_aliases({old: json.loads(row["value_json"])})
+        except (ValueError, TypeError):
+            continue
+        value = folded[new] if new != "morning_checkin" else bool(folded[new])
+        conn.execute(
+            "INSERT INTO settings(key, value_json, updated_at, mirrored) VALUES (?, ?, ?, ?)",
+            (new, json.dumps(value), row["updated_at"], int(row["mirrored"] or 0)),
+        )
+    conn.execute("DELETE FROM settings WHERE key IN (?, ?)", tuple(LEGACY_ALIASES))
+
+
+# [proactivity-080] Shown once in History when an old 0.3 setting would have stopped check-ins.
+IDEAS_INBOX_MIGRATED_LINE = (
+    "Kept your check-ins on: Where It Tells You is now the chat. In 0.8 \u201cOnly on the Proactivity "
+    "page\u201d also stops check-ins, and an old setting had picked it for you. Pick it again if you "
+    "want nothing posted in chat."
+)
+
+
+def _migrate_ideas_inbox_row(conn: sqlite3.Connection) -> None:
+    """0.3's ``ideas_inbox: false`` (finds stay off Tasks \u203a Ideas) was read as "Only on the
+    Proactivity page" until a place was picked. From 0.8 that place stops check-ins as well, which
+    nobody with the old switch asked for. Save the chat as their place once, and say so in History."""
+    rows = {
+        str(r["key"]): r
+        for r in conn.execute(
+            "SELECT key, value_json, mirrored FROM settings WHERE key IN ('ideas_inbox', 'finds_go_to')"
+        ).fetchall()
+    }
+    old = rows.get("ideas_inbox")
+    if old is None or "finds_go_to" in rows:
+        return
+    try:
+        if json.loads(old["value_json"]) is not False:
+            return
+    except ValueError:
+        return
+    now_iso = policy.iso_utc()
+    conn.execute(
+        "INSERT INTO settings(key, value_json, updated_at, mirrored) VALUES ('finds_go_to', ?, ?, 0)",
+        (json.dumps("chat"), now_iso),
+    )
+    conn.execute(
+        "INSERT INTO audit_log(id, at, event_type, category, tier, trigger, summary, outcome, tokens_used, "
+        "cost_usd, details_json) VALUES (?, ?, 'settings_migrated', '', 0, 'upgrade', ?, 'chat', 0, NULL, ?)",
+        (f"au_{uuid.uuid4().hex[:12]}", now_iso, IDEAS_INBOX_MIGRATED_LINE,
+         json.dumps({"finds_go_to": "chat", "from": "ideas_inbox"})),
+    )
+
+
 def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate and coerce incoming settings fields cleanly."""
     clean: Dict[str, Any] = {}
-    for key, val in patch.items():
+    for key, val in _fold_aliases(patch).items():
         if key not in DEFAULT_SETTINGS:
             continue
         if key in (
@@ -413,7 +512,6 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             "in_turn_enabled",
             "loop_radar_enabled",
             "idle_sweep_enabled",
-            "daily_brief_enabled",
             "morning_checkin",
             "midday_checkin",
             "evening_lookahead",
@@ -464,8 +562,6 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             clean[key] = max(0, min(30, int(val)))
         elif key == "daily_interrupt_budget":
             clean[key] = max(0, min(10, int(val)))
-        elif key == "brief_hour":
-            clean[key] = max(0, min(23, int(val)))
         elif key == "live_radar_hours":
             hrs = int(val)
             if hrs not in (0, 2, 3, 4):
@@ -486,7 +582,49 @@ def _sanitize_settings_patch(patch: Mapping[str, Any]) -> Dict[str, Any]:
             if not isinstance(val, list):
                 raise ValueError("disabled_categories must be a list")
             clean[key] = sorted({str(c).strip() for c in val if str(c).strip() in policy.OFFER_CATEGORIES})
+        elif key == "paused_until":
+            clean[key] = _pause_value(val)
     return clean
+
+
+def _pause_value(val: Any) -> str:
+    """[proactivity-080] ``"tomorrow"`` is the next local midnight on the Hermes clock; an ISO time is
+    kept with its offset (no offset reads as the Hermes clock); ``""`` resumes."""
+    raw = str(val or "").strip()
+    if not raw:
+        return ""
+    if raw.lower() == "tomorrow":
+        return clock.next_midnight(clock.to_local(policy.utc_now())).isoformat(timespec="seconds")
+    when = policy.parse_iso(raw)
+    if when is None:
+        raise ValueError("paused_until must be 'tomorrow', an ISO date and time, or empty")
+    if when <= policy.utc_now():
+        return ""
+    return clock.to_local(when).isoformat(timespec="seconds")
+
+
+def _expire_pause(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """[proactivity-080] A pause that has ended reads as "" (never as a date in the past)."""
+    if settings.get("paused_until") and pause_active(settings) is None:
+        settings["paused_until"] = ""
+    return settings
+
+
+def _inbox_with_where(inbox: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """[proactivity-080] ``inbox.where`` names where a find really goes (``goes_to``), for the app."""
+    if inbox is None:
+        return None
+    out = dict(inbox)
+    out.setdefault("where", out.get("goes_to"))
+    return out
+
+
+def pause_active(settings: Mapping[str, Any], now: Optional[datetime] = None) -> Optional[datetime]:
+    """[proactivity-080] When the pause ends (UTC), or None when it is not paused."""
+    until = policy.parse_iso(str(settings.get("paused_until") or ""))
+    if until is None or until <= (now or policy.utc_now()):
+        return None
+    return until
 
 
 # A setting, as the Activity list names it.
@@ -496,17 +634,16 @@ _SETTING_WORDS = {
     "in_turn_enabled": "going one step further in chats",
     "loop_radar_enabled": "keeping track of what is left open",
     "idle_sweep_enabled": "the hourly check",
-    "daily_brief_enabled": "the morning check-in",
     "morning_checkin": "the morning check-in",
     "checkin_time": "morning check-in time",
-    "checkin_days": "morning check-in days",
+    "checkin_days": "active days",
     "midday_checkin": "the midday check-in",
     "midday_time": "midday check-in time",
-    "evening_lookahead": "night-before look",
-    "evening_time": "night-before look time",
-    "live_radar_hours": "daytime looks",
+    "evening_lookahead": "the night-before heads-up",
+    "evening_time": "night-before heads-up time",
+    "live_radar_hours": "daytime heads-ups",
     "scout_tools_enabled": "reading connected apps during check-ins",
-    "cli_read_enabled": "read-only CLI lookups",
+    "cli_read_enabled": "reading mail and calendar directly",
     "cli_read_programs": "allowed read-only CLI tools",
     "watch_bots": "watched teammate bots",
     "watch_all_bots": "reading your other bots",
@@ -518,19 +655,19 @@ _SETTING_WORDS = {
     "ideas_inbox": "sending suggestions to Tasks › Ideas",
     "finds_go_to": "what it does with a find",
     "chat_lookup": "looking things up before it messages you",
-    "daily_message_budget": "most messages a day",
+    "daily_message_budget": "extra nudges a day",
     "daily_offer_budget": "most finds a day",
     "daily_interrupt_budget": "most Time-sensitive ones a day",
     "quiet_start": "quiet hours start",
     "quiet_end": "quiet hours end",
-    "brief_hour": "morning brief hour",
     "stale_waiting_days": "days before a nudge",
     "max_context_loops": "open items mentioned per message",
     "focus_note": "what to watch for",
     "skip_note": "what to leave alone",
+    "paused_until": "paused until",
 }
 _MODE_WORDS = {"observe": "only keep track", "prep": "keep track and speak up", "full": "speak up, overdue ones first"}
-_PLACE_WORDS = {"chat": "message you in the bot's chat", "ideas": "send it to Tasks › Ideas", "page": "keep it on the Proactivity page"}
+_PLACE_WORDS = {"chat": "message you in the bot's chat", "ideas": "send it to Tasks › Ideas", "page": "only on the Proactivity page"}
 
 
 def _setting_words(key: str, value: Any) -> str:
@@ -546,6 +683,14 @@ def _setting_words(key: str, value: Any) -> str:
         return f"{name} off" if int(value or 0) == 0 else f"{name} every {int(value)} hours"
     if key in ("focus_note", "skip_note"):
         return f"{name} {'set' if str(value).strip() else 'cleared'}"
+    if key == "paused_until":
+        until = policy.parse_iso(str(value or ""))
+        if until is None:
+            return "resumed"
+        local = clock.to_local(until)
+        if local.hour == 0 and local.minute == 0 and local.date() == (clock.to_local(policy.utc_now()) + timedelta(days=1)).date():
+            return "paused until tomorrow"
+        return f"paused until {local.strftime('%a %b %d, %I:%M %p').replace(' 0', ' ')}"
     return f"{name} {value}"
 
 
@@ -692,6 +837,22 @@ class ProactiveStore:
                         "INSERT INTO meta(key, value) VALUES ('migrated_0_6', '1') "
                         "ON CONFLICT(key) DO UPDATE SET value='1'"
                     )
+                # [proactivity-080] One-time: 0.5's daily_brief_enabled/brief_hour become the
+                # morning_checkin/checkin_time they were kept in step with, then they are gone.
+                if conn.execute("SELECT value FROM meta WHERE key='migrated_0_8'").fetchone() is None:
+                    _migrate_alias_rows(conn)
+                    _migrate_ideas_inbox_row(conn)
+                    # [proactivity-080] Before 0.8 a third Hide made a topic hidden for good by itself;
+                    # nobody asked for "never". Those topics now rest 30 days from the upgrade instead,
+                    # so only a "never" said from 0.8 on is permanent.
+                    conn.execute(
+                        "UPDATE taste SET suppressed_until=?, updated_at=? WHERE suppressed_until LIKE '9999%'",
+                        (policy.iso_utc(policy.utc_now() + timedelta(days=30)), policy.iso_utc()),
+                    )
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('migrated_0_8', '1') "
+                        "ON CONFLICT(key) DO UPDATE SET value='1'"
+                    )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -714,7 +875,7 @@ class ProactiveStore:
                 and cached[0] == stat_key
                 and (not self._sync_hermes_config or (now_mono - cached[1]) < _SETTINGS_CACHE_TTL_SECONDS)
             ):
-                return dict(cached[2])
+                return _expire_pause(dict(cached[2]))
 
         merged = dict(DEFAULT_SETTINGS)
         db_vals: Dict[str, Any] = {}
@@ -737,8 +898,13 @@ class ProactiveStore:
                 merged[k] = v
                 chosen.add(k)
         if self._sync_hermes_config:
-            for k, v in _read_hermes_plugin_config().items():
+            # [proactivity-080] Lenient: a bad leftover brief_hour in config.yaml is skipped, like any bad value.
+            for k, v in _fold_aliases(_read_hermes_plugin_config(), strict=False).items():
                 if k not in DEFAULT_SETTINGS or k in unmirrored:
+                    continue
+                if k == "paused_until" and str(v or "").strip().lower() == "tomorrow":
+                    # A word, not a time: read every time, it would never end. The app and
+                    # /proactivity pause turn it into a time when they save it.
                     continue
                 try:
                     merged.update(_sanitize_settings_patch({k: v}))
@@ -749,19 +915,9 @@ class ProactiveStore:
         # That still holds until they pick a place themselves.
         if "finds_go_to" not in chosen and merged.get("ideas_inbox") is False:
             merged["finds_go_to"] = "page"
-        # Keep 0.6 morning_checkin/checkin_time aliases aligned with 0.5 daily_brief_enabled/brief_hour.
-        if "morning_checkin" in chosen and "daily_brief_enabled" not in chosen:
-            merged["daily_brief_enabled"] = bool(merged["morning_checkin"])
-        elif "daily_brief_enabled" in chosen and "morning_checkin" not in chosen:
-            merged["morning_checkin"] = bool(merged["daily_brief_enabled"])
-        if "checkin_time" in chosen and "brief_hour" not in chosen:
-            hh, _ = policy.parse_hhmm(str(merged["checkin_time"]), (8, 0))
-            merged["brief_hour"] = hh
-        elif "brief_hour" in chosen and "checkin_time" not in chosen:
-            merged["checkin_time"] = f"{max(0, min(23, int(merged['brief_hour']))):02d}:00"
         with self._settings_cache_lock:
             self._settings_cache = (self._db_stat_key(), time.monotonic(), dict(merged))
-        return merged
+        return _expire_pause(merged)
 
     def is_enabled(self) -> bool:
         try:
@@ -774,16 +930,6 @@ class ProactiveStore:
         clean = _sanitize_settings_patch(patch)
         if not clean:
             return self.get_settings()
-        # Keep paired aliases mirrored cleanly when one side is patched.
-        if "morning_checkin" in clean and "daily_brief_enabled" not in clean:
-            clean["daily_brief_enabled"] = clean["morning_checkin"]
-        elif "daily_brief_enabled" in clean and "morning_checkin" not in clean:
-            clean["morning_checkin"] = clean["daily_brief_enabled"]
-        if "checkin_time" in clean and "brief_hour" not in clean:
-            hh, _ = policy.parse_hhmm(str(clean["checkin_time"]), (8, 0))
-            clean["brief_hour"] = hh
-        elif "brief_hour" in clean and "checkin_time" not in clean:
-            clean["checkin_time"] = f"{max(0, min(23, int(clean['brief_hour']))):02d}:00"
         # Diff against current persisted settings so saving one field doesn't rewrite/log all 25.
         current = self.get_settings()
         has_db = self.db_path.exists()
@@ -1051,6 +1197,18 @@ class ProactiveStore:
 
     # ── Offers & Calibration ───────────────────────────────────────────────────
 
+    # [proactivity-080] Kinds of suggestion are no longer learned (topic taste is the one learning
+    # system). What the page shows per kind is counted from the answers themselves, since the last
+    # "Start Over", so nothing is written for it and no kind is ever paused or held to a bar.
+    _ANSWER_COUNTS = {
+        "accepted": "accepted",
+        "edited_accepted": "edited",
+        "snoozed": "snoozed",
+        "dismissed": "dismissed",
+        "expired": "ignored",
+    }
+    _META_KINDS_SINCE = "kinds_counted_since"
+
     @staticmethod
     def _fresh_calibration(category: str) -> Dict[str, Any]:
         return {
@@ -1068,35 +1226,57 @@ class ProactiveStore:
             "updated_at": policy.iso_utc(),
         }
 
-    def get_calibration(self, category: str) -> Dict[str, Any]:
-        with _lock_for(self.db_path):
-            conn = self._connect(create=False)
-            if conn is None:
-                return self._fresh_calibration(category)
-            with closing(conn):
-                row = conn.execute("SELECT * FROM calibration WHERE category=?", (category,)).fetchone()
-                return dict(row) if row else self._fresh_calibration(category)
+    def _kinds_since(self, conn: sqlite3.Connection) -> Dict[str, str]:
+        row = conn.execute("SELECT value FROM meta WHERE key=?", (self._META_KINDS_SINCE,)).fetchone()
+        try:
+            found = json.loads(row["value"]) if row is not None else {}
+        except ValueError:
+            found = {}
+        return found if isinstance(found, dict) else {}
 
     def list_calibration(self) -> List[Dict[str, Any]]:
-        """Every kind of suggestion as it counts today, in one read (this runs on every chat turn)."""
-        saved: Dict[str, Dict[str, Any]] = {}
+        """Every kind of suggestion with how its suggestions were answered (``calibration`` rows, the
+        page's 0.2 name). Counts only: no bar, no pause."""
+        rows = {cat: self._fresh_calibration(cat) for cat in policy.OFFER_CATEGORIES}
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is not None:
                 with closing(conn):
-                    saved = {str(r["category"]): dict(r) for r in conn.execute("SELECT * FROM calibration").fetchall()}
-        rows = []
-        for cat in policy.OFFER_CATEGORIES:
-            row = policy.effective_calibration(saved.get(cat) or self._fresh_calibration(cat))
+                    since = self._kinds_since(conn)
+                    for r in conn.execute(
+                        "SELECT category, status, answered_at FROM offers WHERE answered_at IS NOT NULL "
+                        "AND status IN ('accepted', 'edited_accepted', 'snoozed', 'dismissed', 'expired')"
+                    ).fetchall():
+                        row = rows.get(str(r["category"]))
+                        if row is None:
+                            continue
+                        start = max(str(since.get("*") or ""), str(since.get(row["category"]) or ""))
+                        if start and str(r["answered_at"] or "") <= start:
+                            continue   # answered before (or in the same second as) the last Start Over
+                        row[self._ANSWER_COUNTS[str(r["status"])]] += 1
+        out = []
+        for row in rows.values():
             row["acceptance_rate"] = policy.acceptance_rate(row)
-            rows.append(row)
-        return rows
+            out.append(row)
+        return out
+
+    def get_calibration(self, category: str) -> Dict[str, Any]:
+        for row in self.list_calibration():
+            if row["category"] == category:
+                return row
+        return self._fresh_calibration(category)
 
     def reset_calibration(self, category: Optional[str] = None) -> List[Dict[str, Any]]:
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is not None:
                 with closing(conn):
+                    since = self._kinds_since(conn)
+                    since[category or "*"] = policy.iso_utc()
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (self._META_KINDS_SINCE, json.dumps(since)),
+                    )
                     if category:
                         conn.execute("DELETE FROM calibration WHERE category=?", (category,))
                         conn.execute(
@@ -1128,8 +1308,11 @@ class ProactiveStore:
             "stale_check": "things gone quiet",
         }.get(str(category or "").strip(), str(category or "").replace("_", " "))
 
-    def count_recent_offers(self, *, hours: int = 24, min_tier: int = 1, now: Optional[datetime] = None) -> int:
-        cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(hours=hours))
+    def count_recent_offers(
+        self, *, hours: int = 24, min_tier: int = 1, now: Optional[datetime] = None, since: Optional[datetime] = None
+    ) -> int:
+        """Suggestions made since *since*, or in the last *hours* when it is not given."""
+        cutoff = policy.iso_utc(since if since is not None else (now or policy.utc_now()) - timedelta(hours=hours))
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
@@ -1147,7 +1330,6 @@ class ProactiveStore:
         cat: str,
         title: str,
         tier: int,
-        confidence: float,
         loop_id: Optional[str],
         now_dt: datetime,
         now_local: Optional[datetime],
@@ -1155,15 +1337,13 @@ class ProactiveStore:
         """Would this suggestion be let through right now? Reads only. ``ok`` plus, when it is
         not, ``status`` (``suppressed`` or ``duplicate``) and ``reason``."""
         now_iso = policy.iso_utc(now_dt)
-        cal = policy.effective_calibration(self.get_calibration(cat), now=now_dt)
         gate = policy.evaluate_offer_gate(
             settings=self.get_settings(),
             category=cat,
             requested_tier=tier,
-            confidence=float(confidence),
-            calibration=cal,
-            offers_last_24h=self.count_recent_offers(hours=24, min_tier=1, now=now_dt),
-            interrupts_last_24h=self.count_recent_offers(hours=24, min_tier=2, now=now_dt),
+            # [proactivity-080] Like extra nudges, the suggestion and time-sensitive allowances reset at local midnight.
+            offers_last_24h=self.count_recent_offers(min_tier=1, since=self._today_start(now_dt)),
+            interrupts_last_24h=self.count_recent_offers(min_tier=2, since=self._today_start(now_dt)),
             now_utc=now_dt,
             now_local=now_local or clock.to_local(now_dt),
         )
@@ -1202,7 +1382,7 @@ class ProactiveStore:
                                 "reason": "The same suggestion is already waiting or cooling down.",
                                 "existing_id": row["id"],
                             }
-        return {"ok": True, "gate": gate, "calibration": cal, "fingerprint": fp}
+        return {"ok": True, "gate": gate, "fingerprint": fp}
 
     def precheck_offer(
         self,
@@ -1224,7 +1404,6 @@ class ProactiveStore:
             cat=cat,
             title=(title or "").strip()[:160],
             tier=tier,
-            confidence=confidence,
             loop_id=loop_id,
             now_dt=now_utc or policy.utc_now(),
             now_local=now_local,
@@ -1287,7 +1466,6 @@ class ProactiveStore:
             cat=cat,
             title=title_clean,
             tier=tier,
-            confidence=confidence,
             loop_id=loop_id,
             now_dt=now_dt,
             now_local=now_local,
@@ -1306,7 +1484,7 @@ class ProactiveStore:
 
         gate = admit["gate"]
         fp = admit["fingerprint"]
-        cooldown_hours = 24.0 * float(admit["calibration"].get("cooldown_multiplier", 1.0))
+        cooldown_hours = 24.0
 
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
@@ -1433,7 +1611,7 @@ class ProactiveStore:
         loop_outcome: Optional[str] = None,
         keep_loop: bool = False,
     ) -> Optional[Dict[str, Any]]:
-        """Record the person's answer and adapt the category's bar. Accepting closes the loop the
+        """Record the person's answer. Accepting closes the loop the
         suggestion was about (*loop_outcome* names why: ``task`` when it became a task);
         ``loop_outcome="idea_dismissed"`` on a dismiss drops it, so it stops coming back.
         *keep_loop* leaves the loop as it is: a chat message that was welcome says nothing about
@@ -1465,10 +1643,6 @@ class ProactiveStore:
                     return None
                 offer = dict(row)
                 cat = offer["category"]
-                cal_row = conn.execute("SELECT * FROM calibration WHERE category=?", (cat,)).fetchone()
-                # From the bar as it counts today, so an old raise that has since eased is not re-applied.
-                cal_dict = policy.effective_calibration(dict(cal_row), now=now_dt) if cal_row else {"category": cat}
-                next_cal = policy.update_calibration(cal_dict, status, now=now_dt)
 
                 snoozed_until = (
                     policy.iso_utc(now_dt + timedelta(hours=max(1.0, float(snooze_hours))))
@@ -1477,48 +1651,11 @@ class ProactiveStore:
                 )
                 cooldown_until = offer["cooldown_until"]
                 if status == "dismissed":
-                    cooldown_until = policy.iso_utc(
-                        now_dt + timedelta(hours=48.0 * next_cal.cooldown_multiplier)
-                    )
+                    cooldown_until = policy.iso_utc(now_dt + timedelta(hours=48.0))
 
                 conn.execute(
                     "UPDATE offers SET status=?, answered_at=?, snoozed_until=?, cooldown_until=? WHERE id=?",
                     (status, now_iso, snoozed_until, cooldown_until, offer_id),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO calibration(
-                        category, accepted, edited, snoozed, dismissed, ignored,
-                        consecutive_dismissals, threshold, cooldown_multiplier,
-                        auto_paused_until, last_reason, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(category) DO UPDATE SET
-                        accepted=excluded.accepted,
-                        edited=excluded.edited,
-                        snoozed=excluded.snoozed,
-                        dismissed=excluded.dismissed,
-                        ignored=excluded.ignored,
-                        consecutive_dismissals=excluded.consecutive_dismissals,
-                        threshold=excluded.threshold,
-                        cooldown_multiplier=excluded.cooldown_multiplier,
-                        auto_paused_until=excluded.auto_paused_until,
-                        last_reason=excluded.last_reason,
-                        updated_at=excluded.updated_at
-                    """,
-                    (
-                        cat,
-                        next_cal.accepted,
-                        next_cal.edited,
-                        next_cal.snoozed,
-                        next_cal.dismissed,
-                        next_cal.ignored,
-                        next_cal.consecutive_dismissals,
-                        next_cal.threshold,
-                        next_cal.cooldown_multiplier,
-                        next_cal.auto_paused_until,
-                        next_cal.last_reason,
-                        now_iso,
-                    ),
                 )
                 # If linked loop was snoozed together with offer snooze, honor it gently.
                 if status == "snoozed" and offer.get("loop_id") and snoozed_until:
@@ -1550,7 +1687,6 @@ class ProactiveStore:
             trigger=actor[:60],
             summary=f"'{updated_offer['title']}' was {status.replace('_', ' ')}.",
             outcome=status,
-            details={"calibration_reason": next_cal.last_reason, "threshold": next_cal.threshold},
         )
         return {"offer": updated_offer, "calibration": self.get_calibration(cat)}
 
@@ -1581,11 +1717,6 @@ class ProactiveStore:
                     conn.execute(
                         "UPDATE offers SET status='expired', answered_at=? WHERE id=?",
                         (now_iso, row["id"]),
-                    )
-                    conn.execute(
-                        "INSERT INTO calibration(category, ignored, updated_at) VALUES (?, 1, ?) "
-                        "ON CONFLICT(category) DO UPDATE SET ignored = ignored + 1",
-                        (row["category"], now_iso),
                     )
                     expired += 1
                 conn.commit()
@@ -1655,19 +1786,71 @@ class ProactiveStore:
                     )
                 conn.commit()
 
-    def count_chat_messages(self, *, hours: int = 24, now: Optional[datetime] = None) -> int:
-        """Messages the plugin had the bot write in its chat in the last *hours* (one can carry several finds)."""
-        cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(hours=hours))
+    def count_chat_messages(
+        self, *, hours: int = 24, now: Optional[datetime] = None, since: Optional[datetime] = None
+    ) -> int:
+        """Extra nudges the plugin had the bot write in its chat since *since* (else the last *hours*);
+        one can carry several finds. [proactivity-080] The night-before heads-up has its own allowance
+        and is not counted here."""
+        start = since if since is not None else (now or policy.utc_now()) - timedelta(hours=hours)
+        cutoff = policy.iso_utc(start)
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return 0
             with closing(conn):
                 row = conn.execute(
-                    "SELECT COUNT(DISTINCT chat_delivery_id) AS n FROM offers WHERE said_at IS NOT NULL AND said_at >= ?",
-                    (cutoff,),
+                    "SELECT COUNT(DISTINCT chat_delivery_id) AS n FROM offers WHERE said_at IS NOT NULL AND said_at >= ? "
+                    "AND COALESCE(chat_delivery_id, '') NOT LIKE ?",
+                    (cutoff, f"{EVENING_DELIVERY_PREFIX}%"),
                 ).fetchone()
                 return int(row["n"]) if row else 0
+
+    @staticmethod
+    def _today_start(now: Optional[datetime] = None) -> datetime:
+        """[proactivity-080] Local midnight today on the Hermes clock, in UTC."""
+        return clock.last_midnight(clock.to_local(now or policy.utc_now())).astimezone(timezone.utc)
+
+    def nudge_budget(self, *, now: Optional[datetime] = None, settings: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """[proactivity-080] Today's extra-nudge allowance, reset at local midnight on the Hermes clock:
+        ``{"used", "limit", "reset_at", "used_up", "paused_until"}`` (times are ISO with offset)."""
+        now_dt = now or policy.utc_now()
+        cfg = settings if settings is not None else self.get_settings()
+        local_now = clock.to_local(now_dt)
+        try:
+            limit = max(0, int(cfg.get("daily_message_budget", 1)))
+        except (TypeError, ValueError):
+            limit = 1
+        used = self.count_chat_messages(since=clock.last_midnight(local_now).astimezone(timezone.utc))
+        reset_at = clock.next_midnight(local_now).isoformat(timespec="seconds")
+        used_up = used >= limit
+        return {
+            "used": used,
+            "limit": limit,
+            "reset_at": reset_at,
+            "used_up": used_up,
+            # Only an allowance that was really spent pauses the day; 0 a day is "off", not "paused".
+            "paused_until": reset_at if (used_up and limit > 0) else None,
+        }
+
+    def count_evening_alerts(self, local_date: str) -> int:
+        """[proactivity-080] Night-before heads-ups sent on the evening of *local_date* (its own allowance)."""
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return 0
+            with closing(conn):
+                rows = conn.execute(
+                    "SELECT card_ids_json FROM checkins WHERE slot='evening' AND local_date=?", (str(local_date)[:16],)
+                ).fetchall()
+        n = 0
+        for r in rows:
+            try:
+                if json.loads(r["card_ids_json"] or "[]"):
+                    n += 1
+            except ValueError:
+                continue
+        return n
 
     def times_said(self, loop_id: str) -> int:
         """How many times this open item has already been brought up in the chat."""
@@ -2115,8 +2298,9 @@ class ProactiveStore:
         settings = self.get_settings()
         now_local = now_local or clock.to_local()
         quiet = policy.is_quiet_hours(now_local, settings["quiet_start"], settings["quiet_end"])
-        offers_24h = self.count_recent_offers(hours=24, min_tier=1)
-        interrupts_24h = self.count_recent_offers(hours=24, min_tier=2)
+        # [proactivity-080] Today's counts (since local midnight); the *_24h keys carry them for an older app.
+        offers_24h = self.count_recent_offers(min_tier=1, since=self._today_start())
+        interrupts_24h = self.count_recent_offers(min_tier=2, since=self._today_start())
         pending_offer_rows = self.list_offers(status="pending", limit=200)
         pending_offers = len(pending_offer_rows)
         waiting_offers = sum(
@@ -2132,6 +2316,9 @@ class ProactiveStore:
             1 for task in self.list_recent_deck_tasks(days=7, limit=25) if task.get("status") == "pending"
         )
         last_check = self.get_last_check()
+        now_utc = now_local.astimezone(timezone.utc)
+        nudges = self.nudge_budget(now=now_utc, settings=settings)
+        paused = pause_active(settings, now_utc)
         return {
             "plugin": PLUGIN_ID,
             "version": policy.BETA_VERSION,
@@ -2147,9 +2334,21 @@ class ProactiveStore:
                 "offers_limit_24h": int(settings["daily_offer_budget"]),
                 "interrupts_used_24h": interrupts_24h,
                 "interrupts_limit_24h": int(settings["daily_interrupt_budget"]),
-                "messages_used_24h": self.count_chat_messages(hours=24),
-                "messages_limit_24h": int(settings["daily_message_budget"]),
+                "offers_used_today": offers_24h,
+                "offers_limit_today": int(settings["daily_offer_budget"]),
+                # [proactivity-080] The allowance resets at local midnight; the 24h keys stay for older
+                # apps and carry the same (today) numbers.
+                "messages_used_24h": nudges["used"],
+                "messages_limit_24h": nudges["limit"],
+                "messages_used_today": nudges["used"],
+                "messages_limit_today": nudges["limit"],
+                "messages_reset_at": nudges["reset_at"],
             },
+            "nudges_paused_until": nudges["paused_until"],
+            "paused_until": (settings.get("paused_until") or None) if paused is not None else None,
+            "missed_checkin": self.missed_checkin(),
+            "schedule_trouble": self.schedule_trouble(),
+            "quiet_clash": self.quiet_clash(settings),
             "counts": {
                 "pending_offers": pending_offers,
                 "waiting_offers": waiting_offers,
@@ -2163,7 +2362,7 @@ class ProactiveStore:
             "last_check": last_check,
             "last_sweep": last_check,   # 0.2.0 name, kept for an older page still open in a browser
             "last_auto_check_at": self.get_meta("last_auto_check_at"),
-            "inbox": dict(inbox) if inbox is not None else None,
+            "inbox": _inbox_with_where(inbox),
             "brief_job": self.get_meta("brief_job_state") or "",
             "midday_job": self.get_meta("midday_job_state") or "",
             "evening_job": self.get_meta("evening_job_state") or "",
@@ -2172,6 +2371,54 @@ class ProactiveStore:
             "deckCardsShown": self.deck_cards_enabled(),
             "settings": settings,
         }
+
+    def missed_checkin(self) -> Optional[Dict[str, Any]]:
+        """[proactivity-080] ``{"slot", "date", "reason"}`` for a scheduled morning check-in that did not
+        run (set by the hourly scan, cleared when the next one runs), else None."""
+        try:
+            found = json.loads(self.get_meta("missed_checkin") or "null")
+        except ValueError:
+            return None
+        if not isinstance(found, dict) or not found.get("date"):
+            return None
+        return {"slot": str(found.get("slot") or "morning"), "date": str(found["date"]), "reason": str(found.get("reason") or "")}
+
+    def schedule_trouble(self) -> Optional[Dict[str, str]]:
+        """[proactivity-080] The first scheduled job Hermes would not set up, in plain words, or None.
+        ``kind`` is ``refused`` (try again may work) or ``unsupported`` (this Hermes has no scheduler)."""
+        for job, meta_key in (
+            ("morning", "brief_job_state"),
+            ("midday", "midday_job_state"),
+            ("evening", "evening_job_state"),
+            ("radar", "radar_job_state"),
+        ):
+            state = str(self.get_meta(meta_key) or "")
+            if state == "degraded":
+                return {"job": job, "kind": "refused", "message": f"Hermes refused the {_SCHEDULE_WORDS[job]} timer."}
+            if state == "unavailable":
+                return {"job": job, "kind": "unsupported", "message": "This Hermes can't run scheduled jobs."}
+        return None
+
+    @staticmethod
+    def quiet_clash(settings: Mapping[str, Any]) -> List[Dict[str, str]]:
+        """[proactivity-080] Check-ins and heads-ups set inside quiet hours: ``[{"slot", "at", "quiet_end"}]``.
+        The night-before heads-up is included (it is skipped inside quiet hours)."""
+        out: List[Dict[str, str]] = []
+        if not settings.get("enabled"):
+            return out
+        qs, qe = str(settings.get("quiet_start") or "22:00"), str(settings.get("quiet_end") or "08:00")
+        slots = (
+            ("morning", "checkin_time", "08:00", bool(settings.get("morning_checkin", True))),
+            ("midday", "midday_time", "13:00", bool(settings.get("midday_checkin", False))),
+            ("evening", "evening_time", "20:30", bool(settings.get("evening_lookahead", True))),
+        )
+        for slot, key, fallback, wanted in slots:
+            if not wanted:
+                continue
+            hh, mm = policy.parse_hhmm(str(settings.get(key) or fallback), policy.parse_hhmm(fallback, (8, 0)))
+            if policy.is_quiet_hours(datetime(2000, 1, 3, hh, mm), qs, qe):
+                out.append({"slot": slot, "at": f"{hh:02d}:{mm:02d}", "quiet_end": qe})
+        return out
 
     @staticmethod
     def next_checkin(settings: Mapping[str, Any], now_local: datetime) -> Optional[Dict[str, Any]]:
@@ -2183,20 +2430,19 @@ class ProactiveStore:
             return None
         if str(settings.get("autonomy_mode") or "prep").lower() == "observe":
             return None
+        # [proactivity-080] "Only on the Proactivity page" posts no check-ins at all.
+        if str(settings.get("finds_go_to") or "chat") == "page":
+            return None
+        weekdays_rule = str(settings.get("checkin_days") or "daily").strip().lower() == "weekdays"
+        pause_end = pause_active(settings, now_local.astimezone(timezone.utc))
         slots: List[Tuple[str, int, int, bool]] = []
-        if bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True))):
-            raw = str(settings.get("checkin_time") or "").strip()
-            if not raw:
-                try:
-                    raw = f"{max(0, min(23, int(settings.get('brief_hour', 8)))):02d}:00"
-                except (TypeError, ValueError):
-                    raw = "08:00"
-            hh, mm = policy.parse_hhmm(raw, (8, 0))
-            weekdays = str(settings.get("checkin_days") or "daily").strip().lower() == "weekdays"
-            slots.append(("morning", hh, mm, weekdays))
+        if bool(settings.get("morning_checkin", True)):
+            hh, mm = policy.parse_hhmm(str(settings.get("checkin_time") or "08:00"), (8, 0))
+            slots.append(("morning", hh, mm, weekdays_rule))
         if settings.get("midday_checkin"):
+            # [proactivity-080] Midday follows the one "Active days" rule too (it was weekdays only).
             hh, mm = policy.parse_hhmm(str(settings.get("midday_time") or "13:00"), (13, 0))
-            slots.append(("midday", hh, mm, True))
+            slots.append(("midday", hh, mm, weekdays_rule))
         if not slots:
             return None
         tz = now_local.tzinfo
@@ -2221,6 +2467,8 @@ class ProactiveStore:
                     continue
                 at = datetime(day.year, day.month, day.day, hh, mm, tzinfo=tz)
                 if at <= now_local:
+                    continue
+                if pause_end is not None and at < pause_end:
                     continue
                 if best is None or at < best[0]:
                     best = (at, slot, weekdays)
@@ -2248,12 +2496,12 @@ class ProactiveStore:
         """Single-connection lightweight read for `pre_llm_call` on ordinary user turns."""
         settings = self.get_settings()
         if not settings.get("enabled"):
-            return {"settings": settings, "open_loops": [], "pending_offers": [], "said_offers": [], "calibration": []}
+            return {"settings": settings, "open_loops": [], "pending_offers": [], "said_offers": []}
         cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(hours=hours))
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
-                return {"settings": settings, "open_loops": [], "pending_offers": [], "said_offers": [], "calibration": []}
+                return {"settings": settings, "open_loops": [], "pending_offers": [], "said_offers": []}
             with closing(conn):
                 open_loops = [
                     dict(r)
@@ -2279,7 +2527,6 @@ class ProactiveStore:
             "open_loops": open_loops,
             "pending_offers": pending_offers,
             "said_offers": said_offers,
-            "calibration": [],
         }
 
     # ── Check-ins & Hand-offs (0.6.0) ──────────────────────────────────────────
@@ -2989,14 +3236,17 @@ class ProactiveStore:
                 return expired
 
     def get_deck_task_states(self, *, limit: int = 500) -> Dict[str, str]:
-        """Return ``{card_id: 'started' | 'hidden'}`` for cross-device deck sync."""
+        """Return ``{card_id: 'started' | 'hidden' | 'expired'}`` for cross-device deck sync.
+
+        [proactivity-080] ``expired`` (the server retired it unanswered) is sent too, so an old deck
+        in the chat stops offering Start."""
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
                 return {}
             with closing(conn):
                 rows = conn.execute(
-                    "SELECT card_id, status FROM deck_tasks WHERE status IN ('started', 'hidden') "
+                    "SELECT card_id, status FROM deck_tasks WHERE status IN ('started', 'hidden', 'expired') "
                     "ORDER BY COALESCE(answered_at, created_at) DESC LIMIT ?",
                     (max(1, min(1000, int(limit))),),
                 ).fetchall()
@@ -3114,12 +3364,18 @@ class ProactiveStore:
                             hidden += 1
                             consec += 1
                             last_hidden = now_iso
-                            if consec == 1:
-                                sup_until = policy.iso_utc(now_dt + timedelta(days=taste_mod.HIDE_FIRST_DAYS))
-                            elif consec == 2:
-                                sup_until = policy.iso_utc(now_dt + timedelta(days=taste_mod.HIDE_SECOND_DAYS))
-                            else:
-                                sup_until = taste_mod.PERMANENT_UNTIL
+                            sup_until = taste_mod.hide_until(consec, now_dt, current=sup_until)
+                            # [proactivity-080] Keep what this hide changes, so Undo (10 minutes) can take
+                            # back just this hide.
+                            self._save_hide_undo_conn(
+                                conn,
+                                cid,
+                                now_iso=now_iso,
+                                now_dt=now_dt,
+                                card=existing,
+                                taste_row=(dict(trow) if trow is not None else None),
+                                set_until=sup_until,
+                            )
                         conn.execute(
                             """
                             INSERT INTO taste(
@@ -3168,6 +3424,215 @@ class ProactiveStore:
                 details={"card_id": cid, "offer_id": offer_id},
             )
         return updated, claimed
+
+    @staticmethod
+    def _save_hide_undo_conn(
+        conn: sqlite3.Connection,
+        card_id: str,
+        *,
+        now_iso: str,
+        card: Optional[Mapping[str, Any]],
+        taste_row: Optional[Mapping[str, Any]],
+        set_until: Optional[str] = None,
+        now_dt: Optional[datetime] = None,
+    ) -> None:
+        """[proactivity-080] Snapshot, inside the hide's own transaction, everything a Hide changes:
+        the card's status before it, the topic row before it and the rest this hide set. Snapshots too
+        old to undo are dropped here, so they never pile up."""
+        offer_snap = None
+        loop_snap = None
+        offer_id = (card or {}).get("offer_id")
+        if offer_id:
+            orow = conn.execute(
+                "SELECT id, status, answered_at, snoozed_until, cooldown_until, loop_id FROM offers WHERE id=?", (offer_id,)
+            ).fetchone()
+            if orow is not None:
+                offer_snap = dict(orow)
+                if orow["loop_id"]:
+                    lrow = conn.execute(
+                        "SELECT id, status, resolved_at, resolved_by, snoozed_until, updated_at FROM loops WHERE id=?",
+                        (orow["loop_id"],),
+                    ).fetchone()
+                    loop_snap = dict(lrow) if lrow is not None else None
+        snap = {
+            "at": now_iso,
+            "card_status": str((card or {}).get("status") or "pending"),
+            "card_answered_at": (card or {}).get("answered_at"),
+            "taste": dict(taste_row) if taste_row is not None else None,
+            "set_until": set_until,
+            "offer": offer_snap,
+            "loop": loop_snap,
+        }
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (f"hide_undo:{card_id}", json.dumps(snap)),
+        )
+        stale_before = (now_dt or policy.utc_now()) - timedelta(minutes=UNHIDE_WINDOW_MINUTES)
+        for old in conn.execute("SELECT key, value FROM meta WHERE key LIKE 'hide_undo:%'").fetchall():
+            try:
+                old_at = policy.parse_iso(str((json.loads(old["value"]) or {}).get("at") or ""))
+            except (ValueError, AttributeError):
+                old_at = None
+            if old_at is None or old_at < stale_before:
+                conn.execute("DELETE FROM meta WHERE key=?", (old["key"],))
+
+    @staticmethod
+    def _deck_card_gone_stale_conn(conn: sqlite3.Connection, card: Mapping[str, Any], now_dt: datetime) -> bool:
+        """[proactivity-080] Would ``expire_stale_deck_tasks`` have retired this card had it stayed
+        pending? Its time passed, it is older than the card limit, or a newer morning check-in has
+        replaced its deck (and it is at least 18 hours old)."""
+        expires = policy.parse_iso(card.get("expires_at"))
+        if expires is not None and expires <= now_dt:
+            return True
+        created = policy.parse_iso(card.get("created_at"))
+        if created is None:
+            return False
+        taste_mod = _taste_module()
+        max_hours = float(getattr(taste_mod, "CARD_EXPIRE_HOURS", 72.0)) if taste_mod is not None else 72.0
+        if now_dt - created >= timedelta(hours=max_hours):
+            return True
+        own = str(card.get("checkin_id") or "")
+        if own and now_dt - created >= timedelta(hours=18):
+            latest = conn.execute(
+                "SELECT id FROM checkins WHERE slot='morning' ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            if latest is not None and str(latest["id"]) != own:
+                return True
+        return False
+
+    @staticmethod
+    def _take_back_hide_conn(
+        conn: sqlite3.Connection,
+        cur: Mapping[str, Any],
+        prior: Optional[Mapping[str, Any]],
+        snap: Mapping[str, Any],
+        *,
+        now_iso: str,
+    ) -> None:
+        """[proactivity-080] Take back only what one Hide added to its topic: one hide off the counts,
+        and the rest it set. A later hide, Start or "never" stays as it is."""
+        hide_at = str(snap.get("at") or "")
+        hidden = max(0, int(cur.get("hidden") or 0) - 1)
+        consec = max(0, int(cur.get("consecutive_hides") or 0) - 1)
+        last_hidden = cur.get("last_hidden_at")
+        if str(last_hidden or "") == hide_at:
+            last_hidden = (prior or {}).get("last_hidden_at")
+        sup = cur.get("suppressed_until")
+        if str(sup or "").startswith("9999-"):
+            pass  # someone said "never" since: keep it
+        elif snap.get("set_until") is not None and sup == snap.get("set_until"):
+            sup = (prior or {}).get("suppressed_until")  # nothing changed it since this hide
+        elif consec >= 1 and sup and last_hidden:
+            # A later hide set the rest: count it again as if this hide never happened.
+            taste_mod = _taste_module()
+            later = policy.parse_iso(str(last_hidden))
+            if taste_mod is not None and later is not None:
+                sup = taste_mod.hide_until(consec, later)
+        if prior is None and hidden == 0 and not int(cur.get("started") or 0) and not int(cur.get("ignored") or 0):
+            conn.execute("DELETE FROM taste WHERE topic_key=?", (cur["topic_key"],))
+            return
+        conn.execute(
+            "UPDATE taste SET hidden=?, consecutive_hides=?, last_hidden_at=?, suppressed_until=?, updated_at=? "
+            "WHERE topic_key=?",
+            (hidden, consec, last_hidden, sup, now_iso, cur["topic_key"]),
+        )
+
+    def unhide_deck_task(
+        self,
+        card_id: str,
+        *,
+        actor: str = "chat_card",
+        now: Optional[datetime] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """[proactivity-080] Undo a Hide made in the last 10 minutes: the card goes back to the status it
+        had (expired instead of pending when it has gone stale meanwhile, as the next check-in would
+        have done), and only what that Hide added to its topic is taken back. A later hide, Start or
+        change on the page is kept: the offer and open item are put back only while they still show
+        this Hide's dismissal.
+
+        Returns ``(None, False)`` for an unknown card, ``(row, False)`` when there is nothing to undo
+        (not hidden, or hidden too long ago) and ``(row, True)`` when it was undone."""
+        cid = (card_id or "").strip()[:32]
+        if not cid:
+            return None, False
+        now_dt = now or policy.utc_now()
+        now_iso = policy.iso_utc(now_dt)
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return None, False
+            with closing(conn):
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone()
+                    if row is None:
+                        conn.rollback()
+                        return None, False
+                    card = dict(row)
+                    meta_row = conn.execute("SELECT value FROM meta WHERE key=?", (f"hide_undo:{cid}",)).fetchone()
+                    try:
+                        snap = json.loads(meta_row["value"]) if meta_row is not None else None
+                    except ValueError:
+                        snap = None
+                    at = policy.parse_iso(str((snap or {}).get("at") or ""))
+                    if (
+                        card.get("status") != "hidden"
+                        or not isinstance(snap, dict)
+                        or at is None
+                        or now_dt - at > timedelta(minutes=UNHIDE_WINDOW_MINUTES)
+                    ):
+                        conn.rollback()
+                        return card, False
+                    back_to = str(snap.get("card_status") or "pending")
+                    answered = snap.get("card_answered_at")
+                    if back_to not in ("pending", "expired"):
+                        back_to = "pending"
+                    if back_to == "pending" and self._deck_card_gone_stale_conn(conn, card, now_dt):
+                        back_to, answered = "expired", now_iso
+                    if back_to == "pending":
+                        answered = None
+                    conn.execute(
+                        "UPDATE deck_tasks SET status=?, answered_at=? WHERE card_id=?", (back_to, answered, cid)
+                    )
+                    tkey = str(card.get("topic_key") or "")
+                    prior = snap.get("taste") if isinstance(snap.get("taste"), dict) else None
+                    tkey = str((prior or {}).get("topic_key") or tkey)[:120]
+                    cur_row = conn.execute("SELECT * FROM taste WHERE topic_key=?", (tkey,)).fetchone() if tkey else None
+                    if cur_row is not None:
+                        self._take_back_hide_conn(conn, dict(cur_row), prior, snap, now_iso=now_iso)
+                    offer = snap.get("offer")
+                    if isinstance(offer, dict) and offer.get("id"):
+                        # Only while it still shows this Hide's dismissal.
+                        conn.execute(
+                            "UPDATE offers SET status=?, answered_at=?, snoozed_until=?, cooldown_until=? "
+                            "WHERE id=? AND status='dismissed'",
+                            (offer.get("status"), offer.get("answered_at"), offer.get("snoozed_until"),
+                             offer.get("cooldown_until"), offer["id"]),
+                        )
+                    loop = snap.get("loop")
+                    if isinstance(loop, dict) and loop.get("id"):
+                        # Only while it is still the one this Hide dropped, not one closed on the page since.
+                        conn.execute(
+                            "UPDATE loops SET status=?, resolved_at=?, resolved_by=?, snoozed_until=?, updated_at=? "
+                            "WHERE id=? AND status='dropped' AND resolved_by='not_wanted'",
+                            (loop.get("status"), loop.get("resolved_at"), loop.get("resolved_by") or "",
+                             loop.get("snoozed_until"), loop.get("updated_at") or now_iso, loop["id"]),
+                        )
+                    conn.execute("DELETE FROM meta WHERE key=?", (f"hide_undo:{cid}",))
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                updated = dict(conn.execute("SELECT * FROM deck_tasks WHERE card_id=?", (cid,)).fetchone())
+        self.log_audit(
+            event_type="deck_task_unhidden",
+            category=str(updated.get("category") or ""),
+            trigger=actor,
+            summary="Undid hiding task card: " + str(updated.get("title") or cid),
+            outcome=str(updated.get("status") or "pending"),
+            details={"card_id": cid},
+        )
+        return updated, True
 
     def claim_deck_task_start(
         self,

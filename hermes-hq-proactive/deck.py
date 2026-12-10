@@ -1,6 +1,6 @@
 """Interactive in-chat Chief-of-Staff task deck (hermes-hq-proactive 0.6.0).
 
-Validates 1-4 concrete, pre-researched tasks for ``proactive_task_deck``, assigns deterministic
+Validates 1-3 concrete, pre-researched tasks for ``proactive_task_deck``, assigns deterministic
 ``card_id``s, carries optional ``topic`` and ``source`` labels, and builds the ``pre_llm_call``
 execution plan when the user taps Start on a card.
 
@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 TOOL_NAME = "proactive_task_deck"
 DEFAULT_INTRO = "Tasks I could help with:"
-MAX_TASKS = 4
+MAX_TASKS = 3   # [proactivity-080] the prompt always said 3; the server now holds it there too
 ICONS = ("lightbulb", "draft", "compare", "research", "calendar", "followup")
 
 START_MARK_LEAD = "[Hermes HQ proactive "
@@ -134,18 +134,62 @@ def validate_tasks(
 
 ALL_CLEAR_LEAD = "Nothing needs you"
 
+# [proactivity-080] Plain words for each kind of connected source, so an all-clear names what it
+# could really have read ("your calendar and Slack"), never "your mail and calendar" by default.
+_SOURCE_WORDS = (
+    (re.compile(r"spark|gws", re.I), ("your mail", "your calendar")),
+    (re.compile(r"calendar|gcal|\bcal\b|\bical\b|fantastical", re.I), ("your calendar",)),
+    (re.compile(r"mail|gmail|outlook|inbox|imap|fastmail", re.I), ("your mail",)),
+    (re.compile(r"slack", re.I), ("Slack",)),
+    (re.compile(r"notion", re.I), ("Notion",)),
+    (re.compile(r"\bgh\b|github", re.I), ("GitHub",)),
+    (re.compile(r"drive|docs", re.I), ("your documents",)),
+)
 
-def checked_words(*, has_sources: bool, bots_read: int) -> str:
-    """What an all-clear line may truthfully say was checked."""
+
+def source_words(sources: Sequence[str]) -> List[str]:
+    """Plain names for connected read sources (``MCP:gmail``, ``CLI:spark (...)``), in a fixed order."""
+    found: List[str] = []
+    other = False
+    for raw in sources or ():
+        label = str(raw or "")
+        name = label.split(":", 1)[1] if ":" in label else label
+        name = name.split("(", 1)[0].strip()
+        matched = False
+        for pattern, words in _SOURCE_WORDS:
+            if pattern.search(name):
+                matched = True
+                for word in words:
+                    if word not in found:
+                        found.append(word)
+                break
+        if not matched and name:
+            other = True
+    if other and not found:
+        found.append("your connected apps")
+    return found
+
+
+def _join(parts: Sequence[str]) -> str:
+    if len(parts) == 1:
+        return parts[0]
+    return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def checked_words(*, has_sources: bool = False, bots_read: int = 0, sources: Optional[Sequence[str]] = None) -> str:
+    """What an all-clear line may truthfully say was checked.
+
+    [proactivity-080] With *sources* it names those kinds of app ("your calendar and Slack");
+    *has_sources* alone (older callers) still says "your mail and calendar"."""
     parts: List[str] = []
-    if has_sources:
+    if sources is not None:
+        parts.extend(source_words(sources))
+    elif has_sources:
         parts.append("your mail and calendar")
     parts.append("your chats and tasks")
     if bots_read > 0:
         parts.append(f"{bots_read} other bot{'s' if bots_read != 1 else ''}")
-    if len(parts) == 1:
-        return parts[0]
-    return ", ".join(parts[:-1]) + " and " + parts[-1]
+    return _join(parts)
 
 
 def is_all_clear(reply_text: str) -> bool:
@@ -204,9 +248,13 @@ def checkin_instructions(
     bots_read: int = 0,
     has_sources: bool = True,
     enrichment: str = "",
+    sources: Optional[Sequence[str]] = None,
 ) -> str:
     """Compact ephemeral `pre_llm_call` instructions for a fenced Chief-of-Staff check-in."""
-    is_morning = slot == "morning"
+    # [proactivity-080] "Check In Now" (manual) takes the morning path: live reads first, and it
+    # always ends with an answer, the all-clear line when nothing qualifies.
+    is_manual = slot == "manual"
+    is_morning = slot == "morning" or is_manual
     is_midday = slot == "midday"
 
     lines: List[str] = [
@@ -274,11 +322,17 @@ def checkin_instructions(
         "For 'Current open tasks', never repeat a bare task title unless a deadline, meeting, or elapsed time makes it matter today."
     )
 
-    checked = checked_words(has_sources=has_sources and scout_tools, bots_read=bots_read)
-    if is_morning and all_clear:
+    if sources is not None:
+        checked = checked_words(sources=sources if scout_tools else (), bots_read=bots_read)
+    else:
+        checked = checked_words(has_sources=has_sources and scout_tools, bots_read=bots_read)
+    if is_morning and (all_clear or is_manual):
+        when = "right now" if is_manual else "today"
         lines.append(
             "IF NOTHING NEEDS THE USER: reply with exactly one line and nothing else: "
-            f"'{ALL_CLEAR_LEAD} today. I checked {checked}.' (name only what you really read) and call no deck tool."
+            f"'{ALL_CLEAR_LEAD} {when}. I checked {checked}.' Name only what you really opened in this turn: "
+            "drop any app above you made no call to, and never name one that is not listed. Call no deck tool."
+            + (" This check-in was asked for, so never reply [SILENT]." if is_manual else "")
         )
     elif is_morning:
         lines.append(
@@ -292,7 +346,7 @@ def checkin_instructions(
     if deck_cards:
         lines.append(
             "FORMAT (warm, plain, short): "
-            + ("a brief greeting, then " if is_morning else "")
+            + ("a brief greeting, then " if is_morning and not is_manual else "")
             + "AT MOST 3 items, most important first (one line why now, 2-5 lines finished work, then source). No headings or filler.\n"
             f"CARDS: call `{TOOL_NAME}` ONCE with arguments `{{\"tasks\": [{{title, pitch, action_prompt, source, topic, icon, category}}]}}`, "
             "ONLY when a next step needs the user's go-ahead (send, book, write a full doc) — NOT for pure situational alerts. "
@@ -300,7 +354,7 @@ def checkin_instructions(
             "in `action_prompt` and cite a real `source`. If no item needs a go-ahead, call no deck tool. Do not repeat card text."
         )
     else:
-        greeting = "Start with a brief greeting. " if is_morning else ""
+        greeting = "Start with a brief greeting. " if is_morning and not is_manual else ""
         lines.append(
             f"FORMAT: {greeting}AT MOST 3 items, most important first (one line why now, 2-5 lines finished work, then source). "
             "Offer a next step only where it needs the user's go-ahead."

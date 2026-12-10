@@ -47,7 +47,7 @@ class Verdict:
 
 @dataclass(frozen=True)
 class FenceConfig:
-    kind: str = "checkin"  # "checkin" | "radar" | "evening" | "nudge" | "brief"
+    kind: str = "checkin"  # "checkin" | "radar" | "evening" | "nudge" ([proactivity-080] the 0.5 "brief" run is gone)
     cli_read: bool = False
     max_calls: int = MAX_CALLS_DEFAULT
     max_meta_calls: int = MAX_META_CALLS_DEFAULT
@@ -293,7 +293,7 @@ def _run_label(cfg: FenceConfig) -> str:
         return "this Proactivity live-radar check"
     if cfg.kind == "nudge":
         return "this Proactivity look-up"
-    return "the Proactivity brief run"
+    return "this Proactivity run"
 
 
 def check(

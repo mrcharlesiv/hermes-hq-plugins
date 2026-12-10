@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 try:
-    from . import origin, turns
+    from . import origin, policy, turns
 except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     import importlib.util
     import sys
@@ -36,6 +36,7 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
         return mod
 
     origin = _load("hermes_hq_proactive_origin", "origin.py")
+    policy = _load("hermes_hq_proactive_policy", "policy.py")
     turns = _load("hermes_hq_proactive_turns", "turns.py")
 
 MAX_AMBIGUOUS_RETRIES = 2
@@ -81,7 +82,29 @@ HELD = {
     "ambiguous": "Hermes did not confirm delivery yet, so the same message will be reconciled on the next check.",
     "failed": "The bot could not answer that message, so it will be tried again at the next check.",
     "unavailable": "This Hermes cannot post to the bot's chat.",
+    # [proactivity-080] Never show the raw code; and a pause holds nudges like quiet hours do.
+    "shared_chat": "The bot's chat was handed to a group, so this waits on the Proactivity page.",
+    "paused": "Proactivity is paused, so this waits until it resumes.",
 }
+
+# [proactivity-080] "Check In Now" is one tap and is never tried again by itself, so its failure
+# words promise no retry and never show a raw code.
+MANUAL_HELD = {
+    "busy": "The bot is busy in its chat, so the check-in didn't start. Try again in a moment.",
+    "not_running": "The bot isn't running right now, so the check-in didn't start.",
+    "no_chat": "This bot has no chat of its own yet, so there's nowhere to post a check-in.",
+    "shared_chat": "This bot's chat was handed to a group, so the check-in wasn't posted there.",
+    "refused": "Hermes didn't take the check-in, so nothing was posted.",
+    "ambiguous": "Hermes didn't confirm the check-in started. If nothing shows in the chat in a minute, try again.",
+    "failed": "The bot couldn't start the check-in, so nothing was posted.",
+    "unavailable": "This Hermes can't post to the bot's chat.",
+}
+MANUAL_FAILED = "The check-in didn't start, so nothing was posted."
+
+
+def manual_failure(why: str) -> str:
+    """Plain words for a "Check In Now" that did not start (no retry promise, no raw code)."""
+    return MANUAL_HELD.get(str(why or ""), MANUAL_FAILED)
 
 _PLAIN_WHYS = (
     "seen in a recent chat.",
@@ -92,9 +115,9 @@ _PLAIN_WHYS = (
 
 
 def is_hand_off(user_message: str) -> bool:
-    """True for either a 0.6 nudge envelope or a legacy 0.4/0.5 hand-off."""
+    """True for a nudge envelope (or a turn that starts with the nudge header)."""
     marker = turns.parse_marker(user_message)
-    if marker is not None and marker.kind in ("nudge", "legacy_handoff"):
+    if marker is not None and marker.kind == "nudge":
         return True
     return (user_message or "").lstrip().startswith(HEAD)
 
@@ -328,10 +351,20 @@ def say_waiting(
     if quiet and not manual:
         out["held"] = "quiet_hours"
         return out
-    budget = int(settings.get("daily_message_budget", 1))
-    if budget <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= budget:
-        out["held"] = "limit"
+    paused = policy.parse_iso(str(settings.get("paused_until") or ""))
+    if paused is not None and paused > (now_utc or policy.utc_now()):
+        out["held"] = "paused"
         return out
+    # [proactivity-080] The extra-nudge allowance counts from local midnight (it was a rolling 24 hours).
+    if hasattr(store, "nudge_budget"):
+        if store.nudge_budget(now=now_utc, settings=settings)["used_up"]:
+            out["held"] = "limit"
+            return out
+    else:
+        budget = int(settings.get("daily_message_budget", 1))
+        if budget <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= budget:
+            out["held"] = "limit"
+            return out
 
     kept = _attempt(store, [str(o["id"]) for o in batch])
     if kept is not None:
@@ -380,7 +413,7 @@ def say_waiting(
             store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries, "hand_off_id": hid, "ambig": ambig}))
         elif why == "failed":
             store.set_meta(META_ATTEMPT, json.dumps({"ids": ids, "text": text, "n": tries + 1, "hand_off_id": hid, "ambig": 0}))
-        elif why in ("busy", "not_running", "no_chat", "unavailable", "shared_chat"):
+        elif why in ("busy", "not_running", "no_chat", "unavailable", "shared_chat", "paused"):
             # Nothing was sent to the gateway, so clear the write-ahead entry cleanly.
             store.set_meta(META_ATTEMPT, "")
         out["held"] = why

@@ -479,8 +479,9 @@ def build(
     if watch_list:
         all_tasks = tasks_link.open_tasks(profile, path=tasks_db_path, include_all_bots=True, limit=120, now_utc=now_utc)
         day_ago_ts = (now_utc - timedelta(hours=24)).timestamp()
-        # The morning looks back a full day; later looks only at what is new since the last one.
-        report_since_ts = min(since_ts, day_ago_ts) if slot == "morning" else since_ts
+        # The morning (and "Check In Now", which takes the morning path) looks back a full day;
+        # later looks only at what is new since the last one.
+        report_since_ts = min(since_ts, day_ago_ts) if slot in ("morning", "manual") else since_ts
         for bname in watch_list:
             bhome = _profile_home(bname, home)
             b_lines: List[str] = []
@@ -590,6 +591,7 @@ def render_checkin_context(
         bots_read=len(pkt.bots_read),
         has_sources=bool(pkt.sources),
         enrichment=enrichment,
+        sources=pkt.sources,   # [proactivity-080] all-clear names only these kinds of app
     )
     return _assemble_bounded(instr, "\n\n--- Pre-fetched local context ---\n", pkt, body_cap=MAX_PACKET_CHARS)
 

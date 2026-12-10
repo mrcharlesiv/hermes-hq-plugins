@@ -1,8 +1,9 @@
 """Scheduled Chief-of-Staff check-ins delivered directly to Bot Chat in ONE turn (0.6.0).
 
-Replaces 0.3–0.5's agent-mode cron job (`brief_job.py`), which ran tools in an isolated cron
-session and relayed only text into Bot Chat (losing `proactive_task_deck` cards and triggering
-an unfenced second LLM turn).
+Replaces 0.3–0.5's agent-mode "brief" cron job, which ran tools in an isolated cron session and
+relayed only text into Bot Chat (losing `proactive_task_deck` cards and triggering an unfenced
+second LLM turn). [proactivity-080] Such a job is converted (or removed) once by `reconcile`, and
+then the brief code is gone; `is_legacy_brief_prompt` keeps a straggler silent and tool-less.
 
 Now each enabled check-in slot (`morning`, optional `midday`) is a `no_agent=True` script cron
 job (`deliver="bot-chat"`, `catch_up=True`, `grace_minutes=180`):
@@ -13,16 +14,24 @@ job (`deliver="bot-chat"`, `catch_up=True`, `grace_minutes=180`):
 3. `pre_llm_call` recognizes the check-in marker, opens the persistent read-only fence, builds
    the pre-fetched Chief-of-Staff packet, and injects ephemeral instructions via `{"context": ...}`.
 4. Everything runs in ONE fenced Bot Chat turn, so `proactive_task_deck` cards render natively.
+
+[proactivity-080] Each script is also a gate. The plugin writes ``skip <epoch>`` to a small file
+in its data folder while a run should not happen (Proactivity is paused, the morning check-in
+already ran today, or the night-before heads-up has nothing early tomorrow to look at), and the
+script then prints nothing: Hermes posts nothing and starts no model. A missing, unreadable or
+expired gate always lets the run go ahead, and the in-chat checks still apply.
 """
 from __future__ import annotations
 
 import logging
 import os
 import re
+import shlex
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Tuple
 
 try:
     import fcntl
@@ -30,7 +39,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 try:
-    from . import policy, turns
+    from . import clock, policy, turns
 except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     import importlib.util
     import sys
@@ -46,17 +55,25 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
         return mod
 
     policy = _load("hermes_hq_proactive_policy", "policy.py")
+    clock = _load("hermes_hq_proactive_clock", "clock.py")
     turns = _load("hermes_hq_proactive_turns", "turns.py")
 
 logger = logging.getLogger("hermes-hq-proactive")
 
-SCRIPT_NAME = "hermes-hq-proactive-checkin.sh"
+SCRIPT_NAME = "hermes-hq-proactive-checkin.sh"            # morning (name kept so older jobs migrate in place)
+MIDDAY_SCRIPT_NAME = "hermes-hq-proactive-midday.sh"       # [proactivity-080] its own gate
+EVENING_SCRIPT_NAME = "hermes-hq-proactive-evening.sh"     # [proactivity-080] night-before gate
 SCRIPT_HEADER_1 = "#!/usr/bin/env bash"
 SCRIPT_HEADER_2 = "# hermes-hq-proactive: prints the check-in trigger line. Do not edit."
-SCRIPT_BODY = f"{SCRIPT_HEADER_1}\n{SCRIPT_HEADER_2}\necho 'Check-in'\n"
+SCRIPT_BODY = f"{SCRIPT_HEADER_1}\n{SCRIPT_HEADER_2}\necho 'Check-in'\n"   # the body with no gate
+SLOT_SCRIPTS: Dict[str, str] = {"morning": SCRIPT_NAME, "midday": MIDDAY_SCRIPT_NAME, "evening": EVENING_SCRIPT_NAME}
+GATE_FILES: Dict[str, str] = {"morning": "gate-morning", "midday": "gate-midday", "evening": "gate-evening"}
+_SCRIPT_LINE: Dict[str, str] = {"morning": "Check-in", "midday": "Check-in", "evening": "Night-before heads-up"}
+EVENING_GATE_FRESH = timedelta(hours=2)      # a "nothing early tomorrow" answer older than this is not trusted
+EVENING_GATE_SLACK = timedelta(minutes=45)   # a late-firing run still counts as tonight's
 
 JOB_MARK = "[hermes-hq-proactive:checkin]"
-LEGACY_JOB_MARK = "[hermes-hq-proactive:brief]"
+LEGACY_JOB_MARK = "[hermes-hq-proactive:brief]"   # 0.3–0.5's agent-mode brief job
 RADAR_MARK = turns.RADAR_MARK
 EVENING_MARK = turns.EVENING_MARK
 SLOTS: Dict[str, str] = {
@@ -75,9 +92,13 @@ META_JOB_STATE = "brief_job_state"
 META_MIDDAY_STATE = "midday_job_state"
 META_EVENING_STATE = "evening_job_state"
 META_RADAR_STATE = "radar_job_state"
+META_MORNING_SINCE = "morning_schedule_since"   # [proactivity-080]
+META_MORNING_DONE = "morning_done_until"        # [proactivity-080] once-a-day guard
+META_MISSED = "missed_checkin"                  # [proactivity-080]
+META_LEGACY_DONE = "legacy_brief_migrated"      # [proactivity-080] set once no 0.3–0.5 brief job is left
 SILENT = "[SILENT]"
 
-_RUN_ID = re.compile(r"^cron_(.+)_\d{8}_\d{6}$")
+_LEGACY_PROMPT_RE = re.compile(r"(?:^|\n)\s*" + re.escape(JOB_MARK) + r"\s*(?:$|\n)")
 
 
 def _cron_jobs():
@@ -120,15 +141,45 @@ def _cron_home(home: Optional[Path]) -> Iterator[None]:
             reset_hermes_home_override(token)
 
 
-def install_script(home: Optional[Path]) -> Optional[Path]:
-    """Atomically install `<home>/scripts/hermes-hq-proactive-checkin.sh` (0755) if missing/changed."""
+def script_body(slot: str = "morning", gate: Optional[Path] = None) -> str:
+    """The trigger script for *slot*. With a *gate* file it prints nothing while the plugin says to skip."""
+    line = _SCRIPT_LINE.get(slot, "Check-in")
+    if gate is None:
+        return f"{SCRIPT_HEADER_1}\n{SCRIPT_HEADER_2}\necho '{line}'\n"
+    return (
+        f"{SCRIPT_HEADER_1}\n{SCRIPT_HEADER_2}\n"
+        "# Prints nothing while the plugin's gate file says skip (paused, already ran today, or nothing to\n"
+        "# look at), so Hermes posts nothing and starts no model. Anything else lets the run go ahead.\n"
+        f"gate={shlex.quote(Path(gate).as_posix())}\n"
+        'if [ -r "$gate" ]; then\n'
+        '  read -r word until < "$gate" || true\n'
+        '  case "$until" in\n'
+        "    ''|*[!0-9]*) ;;\n"
+        '    *) if [ "$word" = "skip" ] && [ "$(date +%s)" -lt "$until" ]; then exit 0; fi ;;\n'
+        "  esac\n"
+        "fi\n"
+        f"echo '{line}'\n"
+    )
+
+
+def gate_path(store: Any, slot: str) -> Optional[Path]:
+    """Where *slot*'s gate file lives (the plugin's data folder), or None for a store without one."""
+    data_dir = getattr(store, "data_dir", None)
+    if data_dir is None or slot not in GATE_FILES:
+        return None
+    return Path(data_dir) / GATE_FILES[slot]
+
+
+def install_script(home: Optional[Path], *, slot: str = "morning", gate: Optional[Path] = None) -> Optional[Path]:
+    """Atomically install *slot*'s script under `<home>/scripts/` (0755) if missing/changed."""
     if home is None:
         return None
     scripts_dir = Path(home) / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
-    target = scripts_dir / SCRIPT_NAME
+    target = scripts_dir / SLOT_SCRIPTS.get(slot, SCRIPT_NAME)
+    body = script_body(slot, gate)
     try:
-        if target.is_file() and target.read_text(encoding="utf-8") == SCRIPT_BODY:
+        if target.is_file() and target.read_text(encoding="utf-8") == body:
             os.chmod(target, 0o755)
             return target
     except OSError:
@@ -136,7 +187,7 @@ def install_script(home: Optional[Path]) -> Optional[Path]:
     fd, tmp_name = tempfile.mkstemp(prefix=".hq-proactive-", dir=str(scripts_dir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(SCRIPT_BODY)
+            fh.write(body)
         os.chmod(tmp_name, 0o755)
         os.replace(tmp_name, target)
     except Exception:
@@ -148,11 +199,11 @@ def install_script(home: Optional[Path]) -> Optional[Path]:
     return target
 
 
-def remove_script(home: Optional[Path]) -> bool:
-    """Remove our trigger script only if it still carries our exact two-line header."""
+def remove_script(home: Optional[Path], *, slot: str = "morning") -> bool:
+    """Remove *slot*'s trigger script only if it still carries our exact two-line header."""
     if home is None:
         return False
-    target = Path(home) / "scripts" / SCRIPT_NAME
+    target = Path(home) / "scripts" / SLOT_SCRIPTS.get(slot, SCRIPT_NAME)
     if not target.is_file():
         return False
     try:
@@ -196,12 +247,8 @@ def radar_schedule(settings: Mapping[str, Any]) -> str:
     if not waking:
         waking = list(range(9, 21))
 
-    morning_on = bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True)))
-    checkin_time = str(settings.get("checkin_time") or "").strip()
-    if checkin_time:
-        m_h, _ = policy.parse_hhmm(checkin_time, (8, 0))
-    else:
-        m_h = max(0, min(23, int(settings.get("brief_hour", 8))))
+    morning_on = bool(settings.get("morning_checkin", True))
+    m_h, _ = policy.parse_hhmm(str(settings.get("checkin_time") or "08:00"), (8, 0))
 
     midday_on = bool(settings.get("midday_checkin", False))
     mid_h, _ = policy.parse_hhmm(str(settings.get("midday_time") or "13:00"), (13, 0))
@@ -243,8 +290,11 @@ def radar_schedule(settings: Mapping[str, Any]) -> str:
 
 
 def evening_schedule(settings: Mapping[str, Any]) -> str:
-    """Daily night-before lookahead schedule (runs every evening, including Sunday before Monday)."""
-    return schedule_for(str(settings.get("evening_time") or "20:30"), "daily")
+    """Night-before heads-up schedule: every evening, or [proactivity-080] with "Active days" set to
+    weekdays only on the evenings before one (Sunday to Thursday)."""
+    hh, mm = policy.parse_hhmm(str(settings.get("evening_time") or "20:30"), (20, 30))
+    dow = "0-4" if str(settings.get("checkin_days") or "daily").strip().lower() == "weekdays" else "*"
+    return f"{mm} {hh} * * {dow}"
 
 
 def _slot_wanted(settings: Mapping[str, Any], slot: str) -> bool:
@@ -252,8 +302,12 @@ def _slot_wanted(settings: Mapping[str, Any], slot: str) -> bool:
         return False
     if str(settings.get("autonomy_mode") or "prep").lower() == "observe":
         return False
+    # [proactivity-080] "Only on the Proactivity page" means nothing is posted in chat, so no
+    # check-in or heads-up job runs (like "Keep Track Only"); the hourly scan keeps the page current.
+    if str(settings.get("finds_go_to") or "chat").strip().lower() == "page":
+        return False
     if slot == "morning":
-        return bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True)))
+        return bool(settings.get("morning_checkin", True))
     if slot == "midday":
         return bool(settings.get("midday_checkin", False))
     if slot == "evening":
@@ -273,13 +327,9 @@ def _slot_schedule(settings: Mapping[str, Any], slot: str) -> str:
     if slot == "evening":
         return evening_schedule(settings)
     if slot == "midday":
-        return schedule_for(str(settings.get("midday_time") or "13:00"), "weekdays")
-    checkin_time = str(settings.get("checkin_time") or "").strip()
-    if not checkin_time:
-        hour = max(0, min(23, int(settings.get("brief_hour", 8))))
-        checkin_time = f"{hour:02d}:00"
-    days = str(settings.get("checkin_days") or "daily")
-    return schedule_for(checkin_time, days)
+        # [proactivity-080] One "Active days" rule for every check-in (midday was weekdays only).
+        return schedule_for(str(settings.get("midday_time") or "13:00"), str(settings.get("checkin_days") or "daily"))
+    return schedule_for(str(settings.get("checkin_time") or "08:00"), str(settings.get("checkin_days") or "daily"))
 
 
 def _slot_mark(slot: str) -> str:
@@ -304,13 +354,33 @@ def _find_slot_job(cron_jobs: Any, store: Any, slot: str) -> Optional[Dict[str, 
         if want_mark in prompt:
             store.set_meta(meta_key, str(job["id"]))
             return job
-        if slot not in ("radar", "evening") and job.get("script") == SCRIPT_NAME and job.get("name") == want_name:
+        if slot not in ("radar", "evening") and job.get("script") in (SCRIPT_NAME, MIDDAY_SCRIPT_NAME) and job.get("name") == want_name:
             store.set_meta(meta_key, str(job["id"]))
             return job
-        if slot == "morning" and (LEGACY_JOB_MARK in prompt or prompt.strip() == JOB_MARK):
+        if slot == "morning" and not store.get_meta(META_LEGACY_DONE) and is_legacy_brief_prompt(prompt):
+            # A 0.3–0.5 brief job becomes the morning check-in in place (see _retire_legacy_jobs).
             store.set_meta(meta_key, str(job["id"]))
             return job
     return None
+
+
+def is_legacy_brief_prompt(text: str) -> bool:
+    """[proactivity-080] The prompt of a 0.3–0.5 agent-mode brief job (its own mark, or the bare
+    check-in mark it used before slots had names)."""
+    body = str(text or "")
+    return LEGACY_JOB_MARK in body or bool(_LEGACY_PROMPT_RE.search(body))
+
+
+def _retire_legacy_jobs(cron_jobs: Any, store: Any) -> None:
+    """[proactivity-080] One-time: remove any 0.3–0.5 brief job the morning slot did not take over
+    (a second copy, or one left while the morning check-in is off), then remember it is done."""
+    keep = str(store.get_meta(META_JOB_ID["morning"]) or "")
+    for job in list(cron_jobs.list_jobs(include_disabled=True)):
+        if str(job.get("id")) == keep or not is_legacy_brief_prompt(str(job.get("prompt") or "")):
+            continue
+        cron_jobs.remove_job(job["id"])
+        logger.info("hermes-hq-proactive: removed an old brief job (%s)", job.get("id"))
+    store.set_meta(META_LEGACY_DONE, "1")
 
 
 @contextmanager
@@ -349,30 +419,40 @@ def _register_with_scheduler(cron_jobs: Any, job: Dict[str, Any]) -> bool:
         return False
 
 
-def _create_no_agent_job(cron_jobs: Any, *, name: str, expr: str, mark: str) -> Tuple[Dict[str, Any], bool]:
-    fields: Dict[str, Any] = dict(
-        prompt=mark,
-        schedule=expr,
-        name=name,
-        deliver="bot-chat",
-        no_agent=True,
-        script=SCRIPT_NAME,
-        catch_up=True,
-        grace_minutes=180,
-    )
+# [proactivity-080] What each slot's job must look like, one table instead of two create/update
+# pairs. Every slot keeps its own cron job. Check-ins are script jobs that post in Bot Chat (no
+# model starts the turn); the heads-ups are quiet agent jobs (the night-before one with a gate script).
+_CHECKIN_JOB = dict(deliver="bot-chat", no_agent=True, catch_up=True, grace_minutes=180)
+_LOOK_JOB = dict(deliver="local", no_agent=False, catch_up=False)
+
+
+def _job_fields(settings: Mapping[str, Any], slot: str, *, home: Optional[Path]) -> Dict[str, Any]:
+    fields: Dict[str, Any] = dict(prompt=_slot_mark(slot), schedule=_slot_schedule(settings, slot), name=SLOTS[slot])
+    if slot in ("radar", "evening"):
+        fields.update(_LOOK_JOB, script=EVENING_SCRIPT_NAME if (slot == "evening" and home is not None) else None)
+    else:
+        fields.update(_CHECKIN_JOB, script=SLOT_SCRIPTS[slot])
+    return fields
+
+
+def _create_job(cron_jobs: Any, fields: Mapping[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Create one job from *fields*: ``(job, registered_with_the_scheduler)``."""
+    create_fields = {k: v for k, v in fields.items() if v is not None}
     if getattr(cron_jobs, "__name__", "") != "cron.jobs":
         # Test stand-in schedule: fall back cleanly if the fake only accepts the basic kwargs.
         try:
-            return cron_jobs.create_job(**fields), True
+            return cron_jobs.create_job(**create_fields), True
         except TypeError:
-            return cron_jobs.create_job(prompt=mark, schedule=expr, name=name, deliver="bot-chat"), True
+            return cron_jobs.create_job(
+                prompt=fields["prompt"], schedule=fields["schedule"], name=fields["name"], deliver=fields["deliver"]
+            ), True
     try:
         from cron.scheduler import create_job_with_scheduler_registration as create
     except Exception:
-        job = cron_jobs.create_job(**fields)
+        job = cron_jobs.create_job(**create_fields)
         return job, _register_with_scheduler(cron_jobs, job)
     try:
-        return create(**fields), True
+        return create(**create_fields), True
     except Exception as exc:
         saved = getattr(exc, "job", None) or (exc.args[0] if exc.args and isinstance(exc.args[0], dict) else None)
         if isinstance(saved, dict) and saved.get("id"):
@@ -381,24 +461,24 @@ def _create_no_agent_job(cron_jobs: Any, *, name: str, expr: str, mark: str) -> 
         raise
 
 
-def _update_or_recreate(cron_jobs: Any, job: Dict[str, Any], *, name: str, expr: str, mark: str) -> Tuple[Dict[str, Any], bool]:
-    updates: Dict[str, Any] = {}
-    if (job.get("schedule") or {}).get("expr") != expr:
-        updates["schedule"] = expr
-    if job.get("name") != name:
-        updates["name"] = name
-    if job.get("prompt") != mark:
-        updates["prompt"] = mark
-    if job.get("deliver") != "bot-chat":
-        updates["deliver"] = "bot-chat"
-    if not job.get("no_agent", False):
-        updates["no_agent"] = True
-    if job.get("script") != SCRIPT_NAME:
-        updates["script"] = SCRIPT_NAME
-    if not job.get("catch_up", False):
-        updates["catch_up"] = True
-    if int(job.get("grace_minutes") or 0) != 180:
-        updates["grace_minutes"] = 180
+def _job_has(job: Mapping[str, Any], key: str) -> Any:
+    """A job's current value for one of the *fields* keys, read the way Hermes stores it."""
+    if key == "schedule":
+        return (job.get("schedule") or {}).get("expr")
+    if key == "grace_minutes":
+        return int(job.get("grace_minutes") or 0)
+    if key == "script":
+        return job.get("script") or None
+    if key in ("no_agent", "catch_up"):
+        return bool(job.get(key, False))
+    return job.get(key)
+
+
+def _ensure_job(cron_jobs: Any, job: Optional[Dict[str, Any]], fields: Mapping[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Create a slot's job from *fields*, or bring the existing *job* in line with them (re-enabling it)."""
+    if job is None:
+        return _create_job(cron_jobs, fields)
+    updates = {key: want for key, want in fields.items() if _job_has(job, key) != want}
     if not job.get("enabled", True):
         updates.update(enabled=True, state="scheduled")
     if not updates:
@@ -409,80 +489,22 @@ def _update_or_recreate(cron_jobs: Any, job: Dict[str, Any], *, name: str, expr:
         result = updated if isinstance(updated, dict) else job
         return result, _register_with_scheduler(cron_jobs, result)
     except Exception:
-        # Invariants may reject flipping an older agent-mode job to no_agent in place: remove & recreate once.
-        logger.debug("hermes-hq-proactive: migrating check-in job %s via recreate", job.get("id"), exc_info=True)
+        # Invariants may reject flipping an older job's mode in place: remove & recreate once.
+        logger.debug("hermes-hq-proactive: migrating job %s via recreate", job.get("id"), exc_info=True)
         try:
             cron_jobs.remove_job(job["id"])
         except Exception:
             pass
-        return _create_no_agent_job(cron_jobs, name=name, expr=expr, mark=mark)
+        return _create_job(cron_jobs, fields)
 
 
-def _create_radar_job(cron_jobs: Any, *, name: str, expr: str, prompt: str) -> Tuple[Dict[str, Any], bool]:
-    """Create the silent background daytime live-radar cron job (`deliver='local'`, `no_agent=False`)."""
-    fields: Dict[str, Any] = dict(
-        prompt=prompt,
-        schedule=expr,
-        name=name,
-        deliver="local",
-        no_agent=False,
-        catch_up=False,
-    )
-    if getattr(cron_jobs, "__name__", "") != "cron.jobs":
-        try:
-            return cron_jobs.create_job(**fields), True
-        except TypeError:
-            return cron_jobs.create_job(prompt=prompt, schedule=expr, name=name, deliver="local"), True
-    try:
-        from cron.scheduler import create_job_with_scheduler_registration as create
-    except Exception:
-        job = cron_jobs.create_job(**fields)
-        return job, _register_with_scheduler(cron_jobs, job)
-    try:
-        return create(**fields), True
-    except Exception as exc:
-        saved = getattr(exc, "job", None) or (exc.args[0] if exc.args and isinstance(exc.args[0], dict) else None)
-        if isinstance(saved, dict) and saved.get("id"):
-            return saved, False
-        raise
-
-
-def _update_or_recreate_radar(
-    cron_jobs: Any, job: Dict[str, Any], *, name: str, expr: str, prompt: str
-) -> Tuple[Dict[str, Any], bool]:
-    updates: Dict[str, Any] = {}
-    if (job.get("schedule") or {}).get("expr") != expr:
-        updates["schedule"] = expr
-    if job.get("name") != name:
-        updates["name"] = name
-    if job.get("prompt") != prompt:
-        updates["prompt"] = prompt
-    if job.get("deliver") != "local":
-        updates["deliver"] = "local"
-    if job.get("no_agent", False):
-        updates["no_agent"] = False
-    if job.get("script"):
-        updates["script"] = None
-    if job.get("catch_up", False):
-        updates["catch_up"] = False
-    if not job.get("enabled", True):
-        updates.update(enabled=True, state="scheduled")
-    if not updates:
-        return job, _register_with_scheduler(cron_jobs, job)
-    try:
-        updated = cron_jobs.update_job(job["id"], updates)
-        result = updated if isinstance(updated, dict) else job
-        return result, _register_with_scheduler(cron_jobs, result)
-    except Exception:
-        logger.debug("hermes-hq-proactive: migrating radar job %s via recreate", job.get("id"), exc_info=True)
-        try:
-            cron_jobs.remove_job(job["id"])
-        except Exception:
-            pass
-        return _create_radar_job(cron_jobs, name=name, expr=expr, prompt=prompt)
-
-
-def reconcile(store: Any, *, cron_jobs: Any = None, home: Optional[Path] = None) -> Dict[str, str]:
+def reconcile(
+    store: Any,
+    *,
+    cron_jobs: Any = None,
+    home: Optional[Path] = None,
+    early_tomorrow: Optional[Callable[[datetime], bool]] = None,
+) -> Dict[str, str]:
     """Reconcile `morning`/`midday` check-in jobs, silent `evening` night-before look, and optional `radar` job."""
     try:
         cron_jobs = cron_jobs or _cron_jobs()
@@ -500,10 +522,15 @@ def reconcile(store: Any, *, cron_jobs: Any = None, home: Optional[Path] = None)
     try:
         with _reconcile_lock(store):
             with _cron_home(effective_home):
-                return _reconcile_inner(store, cron_jobs, home=effective_home)
+                states = _reconcile_inner(store, cron_jobs, home=effective_home)
     except Exception:
         logger.debug("hermes-hq-proactive: check-in jobs not reconciled", exc_info=True)
         return {"morning": "unavailable", "midday": "unavailable", "evening": "unavailable", "radar": "unavailable"}
+    try:
+        refresh_gates(store, early_tomorrow=early_tomorrow)
+    except Exception:
+        logger.debug("hermes-hq-proactive: gates not refreshed", exc_info=True)
+    return states
 
 
 def _reconcile_inner(store: Any, cron_jobs: Any, *, home: Optional[Path]) -> Dict[str, str]:
@@ -512,10 +539,11 @@ def _reconcile_inner(store: Any, cron_jobs: Any, *, home: Optional[Path]) -> Dic
     want_midday = _slot_wanted(settings, "midday")
     want_evening = _slot_wanted(settings, "evening")
     want_radar = _slot_wanted(settings, "radar")
-    if want_morning or want_midday:
-        install_script(home)
-    else:
-        remove_script(home)
+    for script_slot, want_script in (("morning", want_morning), ("midday", want_midday), ("evening", want_evening)):
+        if want_script:
+            install_script(home, slot=script_slot, gate=gate_path(store, script_slot))
+        else:
+            remove_script(home, slot=script_slot)
 
     states: Dict[str, str] = {}
     for slot, want in (("morning", want_morning), ("midday", want_midday), ("evening", want_evening), ("radar", want_radar)):
@@ -528,28 +556,22 @@ def _reconcile_inner(store: Any, cron_jobs: Any, *, home: Optional[Path]) -> Dic
                 store.set_meta(meta_key, "")
             states[slot] = "off"
         else:
-            expr = _slot_schedule(settings, slot)
-            name = SLOTS[slot]
-            mark = _slot_mark(slot)
-            if slot in ("radar", "evening"):
-                if job is None:
-                    job, reg_ok = _create_radar_job(cron_jobs, name=name, expr=expr, prompt=mark)
-                    store.set_meta(meta_key, str(job["id"]))
-                    logger.info("hermes-hq-proactive: %s look job created (%s)", slot, expr)
-                else:
-                    migrated, reg_ok = _update_or_recreate_radar(cron_jobs, job, name=name, expr=expr, prompt=mark)
-                    if migrated.get("id") and str(migrated["id"]) != str(job.get("id")):
-                        store.set_meta(meta_key, str(migrated["id"]))
-            else:
-                if job is None:
-                    job, reg_ok = _create_no_agent_job(cron_jobs, name=name, expr=expr, mark=mark)
-                    store.set_meta(meta_key, str(job["id"]))
-                    logger.info("hermes-hq-proactive: %s check-in job created (%s)", slot, expr)
-                else:
-                    migrated, reg_ok = _update_or_recreate(cron_jobs, job, name=name, expr=expr, mark=mark)
-                    if migrated.get("id") and str(migrated["id"]) != str(job.get("id")):
-                        store.set_meta(meta_key, str(migrated["id"]))
+            fields = _job_fields(settings, slot, home=home)
+            if slot == "morning" and (
+                job is None or _job_has(job, "schedule") != fields["schedule"] or not job.get("enabled", True)
+            ):
+                # [proactivity-080] Since when this morning time is in force (a missed check-in is only
+                # one the schedule really asked for).
+                store.set_meta(META_MORNING_SINCE, policy.iso_utc())
+            ensured, reg_ok = _ensure_job(cron_jobs, job, fields)
+            if ensured.get("id") and (job is None or str(ensured["id"]) != str(job.get("id"))):
+                store.set_meta(meta_key, str(ensured["id"]))
+            if job is None:
+                logger.info("hermes-hq-proactive: %s job created (%s)", slot, fields["schedule"])
             states[slot] = "on" if reg_ok else "degraded"
+
+    if not store.get_meta(META_LEGACY_DONE):
+        _retire_legacy_jobs(cron_jobs, store)
 
     if store.get_meta(META_JOB_STATE) != states["morning"]:
         store.set_meta(META_JOB_STATE, states["morning"])
@@ -559,21 +581,137 @@ def _reconcile_inner(store: Any, cron_jobs: Any, *, home: Optional[Path]) -> Dic
         store.set_meta(META_EVENING_STATE, states["evening"])
     if store.get_meta(META_RADAR_STATE) != states["radar"]:
         store.set_meta(META_RADAR_STATE, states["radar"])
+    if not want_morning:
+        if store.get_meta(META_MORNING_SINCE):
+            store.set_meta(META_MORNING_SINCE, "")
+        if store.get_meta(META_MISSED):
+            store.set_meta(META_MISSED, "")
     return states
 
 
-def run_job_id(session_id: str = "", execution: Any = None) -> str:
-    """The scheduled job a turn belongs to, or ''."""
-    job_id = str(getattr(execution, "job_id", "") or "").strip()
-    if job_id:
-        return job_id
-    match = _RUN_ID.match(str(session_id or ""))
-    return match.group(1) if match else ""
+# ── Gates (0.8.0) ─────────────────────────────────────────────────────────────
+
+def write_gate(store: Any, slot: str, skip_until: Optional[datetime]) -> Optional[str]:
+    """Write *slot*'s gate: ``skip <epoch>`` until *skip_until*, else ``wake 0``. Returns the line."""
+    path = gate_path(store, slot)
+    if path is None:
+        return None
+    now = policy.utc_now()
+    if skip_until is not None and skip_until > now:
+        line = f"skip {int(skip_until.timestamp())}"
+    else:
+        line = "wake 0"
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8").strip() == line:
+            return line
+    except OSError:
+        pass
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".gate-", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        os.replace(tmp_name, path)
+    except OSError:
+        logger.debug("hermes-hq-proactive: gate %s not written", slot, exc_info=True)
+        return None
+    return line
 
 
-def is_brief_run(store: Any, *, session_id: str = "", execution: Any = None) -> bool:
-    """True only if a legacy agent-mode brief job is still running before migration."""
-    job_id = run_job_id(session_id, execution)
-    if not job_id:
-        return False
-    return job_id in {store.get_meta(META_JOB_ID["morning"]) or "", store.get_meta(META_JOB_ID["midday"]) or ""}
+def _pause_end(settings: Mapping[str, Any], now: datetime) -> Optional[datetime]:
+    until = policy.parse_iso(str(settings.get("paused_until") or ""))
+    return until if (until is not None and until > now) else None
+
+
+def next_evening_run(settings: Mapping[str, Any], now_local: datetime) -> Optional[datetime]:
+    """The night-before heads-up this gate decides about (local, aware): tonight's, unless it is
+    more than a little past, then the next evening the schedule runs."""
+    hh, mm = policy.parse_hhmm(str(settings.get("evening_time") or "20:30"), (20, 30))
+    weekdays = str(settings.get("checkin_days") or "daily").strip().lower() == "weekdays"
+    tz = now_local.tzinfo
+    for offset in range(8):
+        day = (now_local + timedelta(days=offset)).date()
+        # Evenings before an active day: Sunday (6) to Thursday (3) when weekdays only.
+        if weekdays and day.weekday() in (4, 5):
+            continue
+        at = datetime.combine(day, dt_time(hh, mm), tzinfo=tz)
+        if at + EVENING_GATE_SLACK > now_local:
+            return at
+    return None
+
+
+def evening_skip_until(
+    settings: Mapping[str, Any],
+    *,
+    now_utc: datetime,
+    early_tomorrow: Optional[Callable[[datetime], bool]] = None,
+) -> Optional[datetime]:
+    """[proactivity-080] Until when the night-before heads-up may be skipped with no model turn, or None.
+
+    It is skipped when quiet hours cover its time, or when there is no pre-fetch (the read-only CLI is
+    off) and nothing local is early tomorrow. That second answer is only trusted for two hours, so a
+    gate the hourly scan has not refreshed lets the run go ahead."""
+    now_local = clock.to_local(now_utc)
+    run = next_evening_run(settings, now_local)
+    if run is None:
+        return None
+    run_end = (run + EVENING_GATE_SLACK).astimezone(timezone.utc)
+    if policy.is_quiet_hours(run, str(settings.get("quiet_start") or "22:00"), str(settings.get("quiet_end") or "08:00")):
+        return run_end
+    if settings.get("cli_read_enabled", False) or early_tomorrow is None:
+        return None
+    try:
+        if early_tomorrow(run):
+            return None
+    except Exception:
+        return None
+    return min(run_end, now_utc + EVENING_GATE_FRESH)
+
+
+def refresh_gates(
+    store: Any,
+    *,
+    settings: Optional[Mapping[str, Any]] = None,
+    now_utc: Optional[datetime] = None,
+    early_tomorrow: Optional[Callable[[datetime], bool]] = None,
+) -> Dict[str, Optional[str]]:
+    """Rewrite every gate from the settings and what is known now. Cheap; safe to call often."""
+    cfg = settings if settings is not None else store.get_settings()
+    now = now_utc or policy.utc_now()
+    pause = _pause_end(cfg, now)
+    done = policy.parse_iso(str(store.get_meta(META_MORNING_DONE) or ""))
+    morning = max([t for t in (pause, done) if t is not None and t > now], default=None)
+    evening = evening_skip_until(cfg, now_utc=now, early_tomorrow=early_tomorrow)
+    if pause is not None:
+        evening = max(pause, evening) if evening is not None else pause
+    return {
+        "morning": write_gate(store, "morning", morning),
+        "midday": write_gate(store, "midday", pause),
+        "evening": write_gate(store, "evening", evening),
+    }
+
+
+def mark_morning_done(store: Any, *, now_utc: Optional[datetime] = None) -> None:
+    """[proactivity-080] The morning check-in ran: no second one today, even if its time moves later."""
+    now = now_utc or policy.utc_now()
+    until = clock.next_midnight(clock.to_local(now)).astimezone(timezone.utc)
+    store.set_meta(META_MORNING_DONE, policy.iso_utc(until))
+    if store.get_meta(META_MISSED):
+        store.set_meta(META_MISSED, "")
+    try:
+        refresh_gates(store, now_utc=now)
+    except Exception:
+        logger.debug("hermes-hq-proactive: morning gate not refreshed", exc_info=True)
+
+
+def morning_ran_today(store: Any, *, local_date: str, exclude_id: str = "") -> bool:
+    """True when a morning check-in already ran (or is running) on *local_date*. Ones that never
+    finished (timed out or failed) do not count, so the one retry still works."""
+    for row in store.list_checkins(limit=60):
+        if row.get("slot") != "morning" or row.get("local_date") != local_date:
+            continue
+        if exclude_id and row.get("id") == exclude_id:
+            continue
+        if str(row.get("outcome") or "") not in ("timed_out", "failed"):
+            return True
+    return False

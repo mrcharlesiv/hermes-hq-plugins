@@ -18,7 +18,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
@@ -644,6 +644,7 @@ def _extract_from_chats_with_llm(
     hidden_topics: Sequence[str] = (),
     redact_fn: Optional[Callable[[str], str]] = None,
     source_kind: str = "chats",
+    now_local: Optional[datetime] = None,
 ) -> tuple[Dict[str, Any], int, Optional[float]]:
     listed = "\n".join(f"- {lp['id']}: ({lp['kind']}) {lp['title']}" for lp in open_loops[:60]) or "(none)"
     section_hdr = {
@@ -681,7 +682,15 @@ def _extract_from_chats_with_llm(
         ),
     )
 
+    # [proactivity-080] Tell the model the person's clock, so "tomorrow 5 pm" lands on the right day
+    # and hour; times come back with that offset (a time without one is read as this clock too).
+    local_now = now_local or clock.to_local(policy.utc_now())
+    now_line = (
+        f"Now: {local_now.isoformat(timespec='minutes')} ({clock.zone_name()}). Give every `due_at` and "
+        f"`event_at` as ISO 8601 with that offset ({local_now.strftime('%z')[:3]}:{local_now.strftime('%z')[3:]}). "
+    )
     instructions = (
+        f"{now_line}"
         f"{source_intro}"
         "Return four lists: `open_loops`, `resolved_loop_ids`, `offers`, and `watches`. "
         "`open_loops`: every genuine unresolved item NOT on ALREADY OPEN (leave out completed work or casual chat). "
@@ -830,6 +839,7 @@ def _scan_recent_chats(
                     hidden_topics=hidden_topics,
                     redact_fn=redact_fn,
                     source_kind="chats",
+                    now_local=now_local,
                 )
             except Exception as exc:
                 err_msg = policy.mask_secrets(f"{type(exc).__name__}: {exc}")[:240]
@@ -1029,6 +1039,7 @@ def _scan_teammate_bots(
                     hidden_topics=hidden_topics,
                     redact_fn=redact_fn,
                     source_kind="teammate_bots",
+                    now_local=now_local,
                 )
             except Exception as exc:
                 err_msg = policy.mask_secrets(f"{type(exc).__name__}: {exc}")[:240]
@@ -1159,6 +1170,7 @@ def _scan_inbox_and_calendar(
             hidden_topics=hidden_topics,
             redact_fn=redact_fn,
             source_kind="inbox_and_calendar",
+            now_local=now_local,
         )
     except Exception as exc:
         err_msg = policy.mask_secrets(f"{type(exc).__name__}: {exc}")[:240]
@@ -1307,6 +1319,8 @@ _HELD_WORDS = {
     "ambiguous": "waiting to confirm delivery of {n}",
     "failed": "the bot could not answer, so {n} will be tried again",
     "unavailable": "could not reach the bot's chat, so {n} will wait",
+    "shared_chat": "the bot's chat was handed to a group, so {n} stay on the page",   # [proactivity-080]
+    "paused": "kept {n} until Proactivity is resumed",
 }
 
 
@@ -1324,7 +1338,14 @@ def _maybe_retry_timed_out_morning(
         return False
     if str(settings.get("autonomy_mode") or "prep").lower() == "observe":
         return False
-    if not bool(settings.get("morning_checkin", settings.get("daily_brief_enabled", True))):
+    if not bool(settings.get("morning_checkin", True)):
+        return False
+    # [proactivity-080] The retry posts a "Check-in" line in chat, so it waits on a pause and on
+    # "Only on the Proactivity page" like every other post.
+    if str(settings.get("finds_go_to") or "chat") == "page":
+        return False
+    paused = policy.parse_iso(str(settings.get("paused_until") or ""))
+    if paused is not None and paused > now_utc:
         return False
     today = now_local.strftime("%Y-%m-%d")
     if store.get_meta("morning_retry_date") == today:
@@ -1360,6 +1381,72 @@ def _maybe_retry_timed_out_morning(
     return False
 
 
+MISSED_AFTER_MINUTES = 185   # Hermes still delivers a late check-in for 180 minutes (grace_minutes)
+
+
+def _note_missed_morning(
+    store: ProactiveStore,
+    *,
+    settings: Mapping[str, Any],
+    now_utc: datetime,
+    now_local: datetime,
+) -> Optional[Dict[str, str]]:
+    """[proactivity-080] Record (once) a scheduled morning check-in that never ran, for example while
+    the host was asleep past Hermes's 3-hour catch-up. The status shows it as ``missed_checkin``
+    until the next morning check-in runs. Returns the record when one was written now."""
+    if not settings.get("enabled") or str(settings.get("autonomy_mode") or "prep").lower() == "observe":
+        return None
+    if str(settings.get("finds_go_to") or "chat") == "page":
+        return None
+    if not bool(settings.get("morning_checkin", True)):
+        return None
+    today = now_local.date()
+    if not clock.is_active_day(today, str(settings.get("checkin_days") or "daily")):
+        return None
+    hh, mm = policy.parse_hhmm(str(settings.get("checkin_time") or "08:00"), (8, 0))
+    planned_local = datetime.combine(today, dt_time(hh, mm), tzinfo=now_local.tzinfo)
+    planned = planned_local.astimezone(timezone.utc)
+    if now_utc < planned + timedelta(minutes=MISSED_AFTER_MINUTES):
+        return None
+    paused = policy.parse_iso(str(settings.get("paused_until") or ""))
+    if paused is not None and paused > planned:
+        return None
+    date_s = today.isoformat()
+    try:
+        prior = json.loads(store.get_meta("missed_checkin") or "null")
+    except ValueError:
+        prior = None
+    if isinstance(prior, dict) and prior.get("date") == date_s:
+        return None
+    if any(c.get("slot") == "morning" and c.get("local_date") == date_s for c in store.list_checkins(limit=60)):
+        return None
+    since_raw = store.get_meta("morning_schedule_since")
+    since = policy.parse_iso(since_raw or "")
+    if since is None:
+        # An install from before 0.8 does not know since when its time is set: start counting now.
+        store.set_meta("morning_schedule_since", policy.iso_utc(now_utc))
+        return None
+    if since > planned:
+        return None
+    job_state = str(store.get_meta("brief_job_state") or "")
+    reason = "schedule_refused" if job_state in ("degraded", "unavailable") else "host_offline"
+    record = {"slot": "morning", "date": date_s, "reason": reason}
+    store.set_meta("missed_checkin", json.dumps(record))
+    at_words = planned_local.strftime("%I:%M %p").lstrip("0")
+    store.log_audit(
+        event_type="checkin_missed",
+        trigger="proactivity",
+        summary=(
+            f"Missed the {at_words} morning check-in: Hermes refused its timer."
+            if reason == "schedule_refused"
+            else f"Missed the {at_words} morning check-in: Hermes was not running then."
+        ),
+        outcome="missed",
+        details=record,
+    )
+    return record
+
+
 def run_signal_sweep(
     store: ProactiveStore,
     *,
@@ -1376,8 +1463,12 @@ def run_signal_sweep(
     profile: str = "default",
     inbox: Any = None,
     door: Any = None,
+    send: bool = True,
 ) -> Dict[str, Any]:
-    """Run one check. No model is called when Proactivity is off, or when nothing needs one."""
+    """Run one check. No model is called when Proactivity is off, or when nothing needs one.
+
+    [proactivity-080] ``send=False`` ("Update Open Items", and the first scan when it is turned on)
+    reads and updates the open items but posts nothing: waiting nudges stay for the hourly check."""
     settings = store.get_settings()
     if not settings.get("enabled", False):
         return {"ran": False, "reason": "Proactivity (Beta) is turned off.", "created_offers": 0}
@@ -1561,22 +1652,30 @@ def run_signal_sweep(
 
         # 4b. Deliver urgent nudges waiting for the bot's chat (bounded by daily_message_budget).
         if inbox_mod.describe(store, inbox, door)["goes_to"] == "chat":
-            said = chat_mod.say_waiting(
-                store, door, quiet=quiet, manual=manual, now_utc=now_utc, day_words=_local_day, trigger=trigger
+            said = (
+                chat_mod.say_waiting(
+                    store, door, quiet=quiet, manual=manual, now_utc=now_utc, day_words=_local_day, trigger=trigger
+                )
+                if send
+                else {"said": 0, "waiting": 0, "held": "", "titles": []}
             )
         else:
             inbox_mod.move_waiting(store, inbox, door)
             said = {"said": 0, "waiting": 0, "held": "", "titles": []}
 
         # 4c. Recover today's morning check-in once if it crashed with zero tool calls.
-        morning_retried = _maybe_retry_timed_out_morning(
+        morning_retried = send and _maybe_retry_timed_out_morning(
             store, settings=settings, door=door, now_utc=now_utc, now_local=now_local, quiet=quiet
         )
+        try:
+            _note_missed_morning(store, settings=settings, now_utc=now_utc, now_local=now_local)
+        except Exception as exc:
+            logger.debug("proactive check: missed check-in note skipped: %s", exc)
 
         # 5. Refresh summary brief.
         brief = None
         brief_changed = False
-        if settings.get("morning_checkin", settings.get("daily_brief_enabled", True)) or force_brief:
+        if settings.get("morning_checkin", True) or force_brief:
             brief, brief_changed = refresh_brief(store, now_local=now_local)
             if brief_changed:
                 emit("brief_ready", {"brief_date": brief["brief_date"], "highlights": len(brief["highlights"])})
@@ -1624,7 +1723,7 @@ def run_signal_sweep(
         if said["held"] and said["waiting"]:
             parts.append(_HELD_WORDS.get(said["held"], _HELD_WORDS["refused"]).format(n=said["waiting"]))
         if kept_quietly:
-            parts.append(f"kept {kept_quietly} more for the brief")
+            parts.append(f"kept {kept_quietly} more for the next check-in")   # [proactivity-080] plain words
         if not parts:
             parts.append("nothing new")
         summary_text = "Checked: " + ", ".join(parts) + "."

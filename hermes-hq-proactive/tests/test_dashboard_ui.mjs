@@ -173,7 +173,7 @@ function makeReact() {
 
 /** The page, mounted against a pretend Hermes that holds `data` and answers like the real one. */
 async function mount(data, opts = {}) {
-  const { tab = "", wide = false, hostDialogs = true, clipboard = null, storedTab = null, prepare = null } = opts;
+  const { tab = "", wide = false, hostDialogs = true, clipboard = null, storedTab = null, prepare = null, hq = false } = opts;
   const mini = makeReact();
   const { createElement } = mini.React;
   const registered = new Map();
@@ -200,9 +200,22 @@ async function mount(data, opts = {}) {
     const settings = data.status.settings;
     if (method === "GET" && route === "/overview") return copy(data);
     if (method === "PATCH" && route === "/settings") {
+      const wasOn = !!data.status.enabled;
       Object.assign(settings, body);
       if (body.enabled !== undefined) data.status.enabled = !!body.enabled;
-      return { ok: true, settings: copy(settings), status: copy(data.status) };
+      // "tomorrow" is the next midnight on the Hermes clock; "" clears the pause.
+      if (body.paused_until !== undefined) {
+        settings.paused_until = body.paused_until === "tomorrow" ? "2026-03-05T00:00:00-06:00" : body.paused_until;
+        data.status.paused_until = settings.paused_until || null;
+      }
+      const out = { ok: true, settings: copy(settings), status: copy(data.status) };
+      // Turned on: Hermes starts one chat scan at once.
+      if (!wasOn && data.status.enabled && data.firstScan) {
+        data.check = { running: true, result: null, error: null };
+        out.first_scan_started = true;
+        out.status = copy(data.status);
+      }
+      return out;
     }
     if (method === "GET" && route === "/sweep") return { ok: true, check: copy(data.check) };
     if (method === "POST" && route === "/sweep") {
@@ -240,10 +253,10 @@ async function mount(data, opts = {}) {
       data.pending_offers = data.pending_offers.filter((row) => row.id !== decodeURIComponent(m[1]));
       return { ok: true };
     }
-    m = /^\/tasks\/([^/]+)\/(start|hide)$/.exec(route);
+    m = /^\/tasks\/([^/]+)\/(start|hide|unhide)$/.exec(route);
     if (m && method === "POST") {
       const card = data.deck_tasks.find((row) => row.card_id === decodeURIComponent(m[1]));
-      card.status = m[2] === "start" ? "started" : "hidden";
+      card.status = m[2] === "start" ? "started" : m[2] === "unhide" ? "pending" : "hidden";
       return { ok: true };
     }
     m = /^\/taste\/([^/]+)$/.exec(route);
@@ -295,6 +308,8 @@ async function mount(data, opts = {}) {
     addEventListener() {},
     removeEventListener() {},
     __HERMES_PLUGINS__: { register(name, Component) { registered.set(name, Component); } },
+    // Hermes HQ sets this before the page's script runs.
+    __HQ_HOST__: hq ? { theme() {}, bundleRan() {} } : undefined,
     __HERMES_PLUGIN_SDK__: {
       React: mini.React,
       hooks: Object.assign({}, mini.hooks, {
@@ -313,7 +328,9 @@ async function mount(data, opts = {}) {
         if (at !== -1) {
           const fail = failures[at];
           if (!fail.always) failures.splice(at, 1);
-          throw new Error(fail.message);
+          const error = new Error(fail.message);
+          if (fail.status) error.status = fail.status;
+          throw error;
         }
         return answer(method, route, body);
       },
@@ -370,7 +387,7 @@ async function mount(data, opts = {}) {
       return ui.settle();
     },
     /** Make the next matching request fail. */
-    fail(method, route, message = "Hermes said no.", always = false) { failures.push({ method, route, message, always }); },
+    fail(method, route, message = "Hermes said no.", always = false, status = 0) { failures.push({ method, route, message, always, status }); },
     /** Keep matching requests waiting until the returned function is called. */
     hold(method, route) {
       let release;
@@ -694,14 +711,14 @@ test("the status line says the most pressing thing, in a fixed order", async () 
 
   // 2. A check-in that could not be scheduled beats everything else that is going on.
   let got = await status(everything);
-  assert.equal(got.line, "Check-in couldn't be scheduled Details");
+  assert.equal(got.line, "Hermes refused the morning timer Details");
   assert.match(got.dot, /is-orange/);
   assert.match(got.tile, /is-orange/);
   assert.ok(got.details);
 
   // 3. Then a check-in being written right now.
   got = await status((data) => { everything(data); data.status.brief_job = "on"; });
-  assert.equal(got.line, "Checking in now in this bot's chat…");
+  assert.equal(got.line, "Checking in now…");
   assert.match(got.dot, /is-pulse/);
 
   // 4. Then scanning recent chats.
@@ -722,23 +739,48 @@ test("the status line says the most pressing thing, in a fixed order", async () 
   assert.match(got.tile, /is-tint/);
   assert.equal(got.details, undefined);
 
-  // 7. On, with none.
-  got = await status((data) => {
+  // 7. On, with no check-in but a heads-up: a choice, said as the app says it.
+  const noCheckins = (data) => {
     data.status.settings.morning_checkin = false;
     data.status.settings.daily_brief_enabled = false;
+    data.status.settings.midday_checkin = false;
     data.status.next_checkin = null;
+  };
+  got = await status((data) => { noCheckins(data); data.status.settings.evening_lookahead = true; });
+  assert.equal(got.line, "On · Heads-ups only");
+  assert.match(got.dot, /is-green/);
+  got = await status((data) => {
+    noCheckins(data);
+    data.status.settings.evening_lookahead = false;
+    data.status.settings.live_radar_hours = 3;
+    data.status.settings.scout_tools_enabled = true;
   });
+  assert.equal(got.line, "On · Heads-ups only");
+
+  // 8. On, with none at all.
+  const nothing = (data) => {
+    noCheckins(data);
+    data.status.settings.evening_lookahead = false;
+    data.status.settings.live_radar_hours = 0;
+  };
+  got = await status(nothing);
   assert.equal(got.line, "On · No check-in scheduled");
   assert.match(got.dot, /is-orange/);
 
   // A morning check-in that is switched off cannot be "not scheduled".
-  got = await status((data) => {
-    data.status.brief_job = "degraded";
-    data.status.settings.morning_checkin = false;
-    data.status.settings.daily_brief_enabled = false;
-    data.status.next_checkin = null;
-  });
+  got = await status((data) => { nothing(data); data.status.brief_job = "degraded"; });
   assert.equal(got.line, "On · No check-in scheduled");
+
+  // [proactivity-080] The app's order: schedule trouble comes before a pause, and a pause before
+  // quiet hours. "Only on the Proactivity page" is a choice, not a missing check-in.
+  const pausedTill = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
+  got = await status((data) => { data.status.brief_job = "degraded"; data.status.settings.paused_until = pausedTill; });
+  assert.equal(got.line, "Hermes refused the morning timer Details");
+  got = await status((data) => { data.status.quiet_hours_active = true; data.status.settings.paused_until = pausedTill; });
+  assert.match(got.line, /^Paused /);
+  got = await status((data) => { data.status.settings.finds_go_to = "page"; data.status.next_checkin = null; });
+  assert.equal(got.line, "On · Only on the Proactivity page");
+  assert.match(got.dot, /is-green/);
 });
 
 test("a Hermes that does not report the next check-in yet: the page works it out", async () => {
@@ -756,8 +798,8 @@ test("Details explains a check-in that could not be scheduled, and tries again",
   const ui = await mount(data);
   await press(ui, button(ui.tree, "Details"), "Details");
   const sheet = dialog(ui.tree);
-  assert.match(text(sheet), /Check-in couldn't be scheduled/);
-  assert.match(text(sheet), /Hermes couldn't put it on its timer/);
+  assert.match(text(sheet), /Hermes refused the morning timer/);
+  assert.match(text(sheet), /Hermes refused to put it on its timer/);
   noJargon(sheet, "the schedule trouble sheet");
   await press(ui, button(sheet, "Try Again"), "Try Again");
   assert.deepEqual(ui.sent("PATCH", "/settings").map((call) => call.body), [{ morning_checkin: true }]);
@@ -780,7 +822,7 @@ test("Today on a phone: what needs you first, in a fixed order", async () => {
   assert.match(text(pulse), /Chats scanned just now Read 4 new messages in 1 chat/);
   assert.ok(button(pulse, "Check In Now"));
   assert.equal(button(pulse, "Look Now"), undefined, "no second competing button beside Check In Now");
-  assert.equal(button(pulse, "Scan Chats"), undefined, "chat scan lives in Schedule and Open Items");
+  assert.equal(button(pulse, "Update Open Items"), undefined, "chat scan lives in Schedule and Open Items");
   assert.match(text(pulse), /Checks connected apps and posts in this bot's chat\./);
   assert.ok(labelled(pulse, "What the next check-in will see"));
   assert.equal(byClass(pulse, "hq-pro-flag").length, 0, "no warning chip when nothing is wrong");
@@ -801,8 +843,12 @@ test("Today on a phone: what needs you first, in a fixed order", async () => {
   assert.ok(labelled(cards[0], "More for Gone quiet with Acme: the shelving quote"));
   // Said in the chat: was it worth saying?
   assert.deepEqual(all(cards[1], (n) => n.type === "button").map(text), ["Helpful", "Not helpful"]);
-  // The note about where finds go is said once, under the section.
-  assert.equal(page.split("The bot looks into what it finds and messages you in its chat.").length - 1, 1);
+  // Where finds go is said only when it is not where you picked.
+  assert.doesNotMatch(page, /The bot looks into what it finds and messages you in its chat\./);
+  const moved = overviewOn();
+  Object.assign(moved.status.inbox, { where: "page", note: "There is no chat to post in yet, so finds stay on this page." });
+  const movedUi = await mount(moved);
+  assert.equal(text(byRole(movedUi.tree, "tabpanel")[0]).split("There is no chat to post in yet").length - 1, 1);
 
   // The limit chip appears only when the limit is reached.
   const data = overviewOn();
@@ -822,16 +868,17 @@ test("Today on a wide page: the list, and a schedule card that stays beside it",
   assert.match(text(main), /Tasks it offered 1/);
   const side = text(aside);
   assert.match(side, /Next check-in Morning, in this bot's chat Tomorrow, 8[:.]00/);
-  assert.match(side, /Daytime looks Off/);
+  assert.match(side, /Daytime Heads-Ups Off/);
+  assert.match(side, /Night-Before Heads-Up Only if something early tomorrow needs it\. 8[:.]30/);
   assert.match(side, /Quiet hours 10[:.]00\s?(PM)? – 8[:.]00/);
-  assert.match(side, /Messages today 1 of 3/);
+  assert.match(side, /Nudges Today Beyond scheduled check-ins\. 1 of 3/);
   assert.ok(button(aside, "Check In Now"));
   assert.equal(button(aside, "Look Now"), undefined);
   assert.match(side, /Checks connected apps and posts in this bot's chat\./);
   assert.match(side, /What the next check-in will see/);
-  assert.match(side, /Chat scan Recent chats Scanned just now · Read 4 new messages in 1 chat/);
-  assert.ok(button(aside, "Scan Chats"));
-  assert.match(side, /Quietly updates open items from your 1:1 chats without messaging you\./);
+  assert.match(side, /Chat scan Chats Scanned Just now · Read 4 new messages in 1 chat/);
+  assert.ok(button(aside, "Update Open Items"));
+  assert.match(side, /Update Open Items reads your 1:1 chats again\. Nothing is sent\./);
   assert.match(side, /Recent check-ins All activity Morning check-in just now Posted · 1 task · 3 things read/);
   noJargon(ui.tree, "today, wide");
 });
@@ -951,7 +998,7 @@ test("a task it offered: Hide, or mark it already started; only that card waits"
   release();
   await ui.settle();
   assert.deepEqual(ui.sent("POST", "/tasks/").map((call) => call.route), ["/tasks/pt-1111111111/hide"]);
-  assert.match(text(snack(ui.tree)), /Hidden\. You can allow the topic again in History\./);
+  assert.equal(text(snack(ui.tree)), "Hidden · Fewer like this Undo");
   assert.equal(byClass(ui.tree, "hq-pro-task").length, 0);
 
   const other = await mount(overviewOn());
@@ -960,7 +1007,7 @@ test("a task it offered: Hide, or mark it already started; only that card waits"
   assert.deepEqual(other.sent("POST", "/tasks/").map((call) => call.route), ["/tasks/pt-1111111111/start"]);
 });
 
-test("Check In Now starts one; Scan Chats in Schedule scans chats and says what it saw", async () => {
+test("Check In Now starts one; Update Open Items in Schedule scans chats and says what it saw", async () => {
   const ui = await mount(overviewOn());
   await press(ui, button(ui.tree, "Check In Now"), "Check In Now");
   assert.equal(ui.sent("POST", "/checkin").length, 1);
@@ -968,8 +1015,8 @@ test("Check In Now starts one; Scan Chats in Schedule scans chats and says what 
 
   await press(ui, labelled(ui.tree, "Schedule details"), "the first card");
   const sheet = dialog(ui.tree);
-  assert.match(text(sheet), /Chat scan Recent chats Scanned just now/);
-  await press(ui, button(sheet, "Scan Chats"), "Scan Chats");
+  assert.match(text(sheet), /Chat scan Chats Scanned Just now/);
+  await press(ui, button(sheet, "Update Open Items"), "Update Open Items");
   assert.equal(ui.sent("POST", "/sweep").length, 1);
   assert.match(text(byClass(ui.tree, "hq-pro-status")[0]), /Scanning recent chats…/);
   assert.match(text(byClass(ui.tree, "hq-pro-pulse")[0]), /This can take a minute/);
@@ -979,11 +1026,12 @@ test("Check In Now starts one; Scan Chats in Schedule scans chats and says what 
   assert.match(text(byClass(ui.tree, "hq-pro-status")[0]), /^On · /);
 });
 
-test("Open Items offers a quiet Scan chats now link right under the list", async () => {
+test("Open Items offers a quiet Update Open Items link right under the list", async () => {
   const ui = await mount(overviewOn(), { tab: "loops" });
-  const scan = button(ui.tree, "Scan chats now");
+  const scan = button(ui.tree, "Update Open Items");
   assert.ok(scan);
-  await press(ui, scan, "Scan chats now");
+  assert.match(text(ui.tree), /Update Open Items · Nothing is sent\./);
+  await press(ui, scan, "Update Open Items");
   assert.equal(ui.sent("POST", "/sweep").length, 1);
   assert.ok(button(ui.tree, "Scanning recent chats…").props.disabled);
   await ui.tick(900);
@@ -1028,7 +1076,7 @@ test("the schedule opens in a sheet from the first card", async () => {
   await press(ui, labelled(ui.tree, "Schedule details"), "the first card");
   const sheet = dialog(ui.tree);
   assert.match(text(sheet), /Schedule Next check-in/);
-  assert.match(text(sheet), /Messages today 1 of 3/);
+  assert.match(text(sheet), /Nudges Today Beyond scheduled check-ins\. 1 of 3/);
   noJargon(sheet, "the schedule sheet");
   await press(ui, button(sheet, "Change in Settings"), "Change in Settings");
   assert.equal(dialog(ui.tree), undefined);
@@ -1286,7 +1334,7 @@ test("History shows what it learned about topics and about kinds, together", asy
   // The reason is one tap away.
   assert.equal(byClass(cards[0], "hq-pro-learn-reason").length, 0);
   await press(ui, byClass(cards[0], "hq-pro-learn-main")[0], "the card");
-  assert.equal(text(byClass(byClass(ui.tree, "hq-pro-learn")[0], "hq-pro-learn-reason")[0]), "Skipped from now on, after you hid it three times.");
+  assert.equal(text(byClass(byClass(ui.tree, "hq-pro-learn")[0], "hq-pro-learn-reason")[0]), "Skipped from now on, because you asked never to see it.");
   // The kinds it has nothing on yet are one folded line.
   const rest = all(ui.tree, (n) => n.type === "button" && /other kind/.test(text(n)))[0];
   assert.equal(text(rest), "1 other kind · suggested as usual");
@@ -1318,7 +1366,7 @@ test("History: activity by day, in today's words, with no counts of what it cost
   assert.match(text(byClass(group, "hq-pro-tl-row")[1]), /3 quiet looks 10[:.]00\s?(AM)? – 12[:.]00/);
   assert.equal(lines[2], "Compare the two venue quotes");
   // Lines written by older versions are put into today's words.
-  assert.equal(lines[3], "Daytime looks every 3 hours.");
+  assert.equal(lines[3], "Daytime heads-ups every 3 hours.");
   assert.equal(lines[4], "Started a check-in in this bot's chat.");
   assert.equal(lines[6], "Alerted you in this bot's chat: The freeze is tomorrow");
   assert.equal(lines[7], "Forgot what it had learned about follow-ups.");
@@ -1335,7 +1383,7 @@ test("History: activity by day, in today's words, with no counts of what it cost
   await press(ui, byRole(filter, "radio")[3], "Stopped");
   assert.deepEqual(byClass(ui.tree, "hq-pro-tl-text").map(text), ["Kept it from sending a message during the morning check-in. It only reads."]);
   await press(ui, byRole(labelled(ui.tree, "Which activity"), "radio")[4], "Settings");
-  assert.deepEqual(byClass(ui.tree, "hq-pro-tl-text").map(text), ["Daytime looks every 3 hours.", "Forgot what it had learned about follow-ups."]);
+  assert.deepEqual(byClass(ui.tree, "hq-pro-tl-text").map(text), ["Daytime heads-ups every 3 hours.", "Forgot what it had learned about follow-ups."]);
   noJargon(ui.tree, "history, filtered");
 });
 
@@ -1368,7 +1416,7 @@ test("Settings: the main bot reads your other bots, and says which", async () =>
   const ui = await mount(data, { tab: "settings" });
   const group = all(ui.tree, (n) => has(n, "hq-pro-group") && /^What it may read/.test(text(n)))[0];
   assert.match(text(group), /Your other bots What they reported that you have not answered, and their tasks waiting on you, so you hear it once, here\. Reading 5: herald, ivy, juno, otto and 1 more\./);
-  assert.match(text(ui.tree), /Command-line tools off · all teammates/);
+  assert.match(text(ui.tree), /Through connected apps only · all teammates/);
   const row = labelled(group, "Your other bots");
   assert.equal(row.props["aria-checked"], true);
   await press(ui, row, "the other bots switch");
@@ -1394,7 +1442,7 @@ test("History: recent check-ins, and the next one's view", async () => {
   const ui = await mount(overviewOn(), { tab: "history" });
   const group = all(ui.tree, (n) => has(n, "hq-pro-group") && /^Recent check-ins/.test(text(n)))[0];
   assert.match(text(group), /Morning check-in Today, 8[:.]00\s?(AM)? Posted · 1 task · 3 things read/);
-  assert.match(text(group), /Daytime look Yesterday, 2[:.]00\s?(PM)? Nothing to say · 2 things read/);
+  assert.match(text(group), /Daytime Heads-Up Yesterday, 2[:.]00\s?(PM)? Nothing to say · 2 things read/);
   await press(ui, all(ui.tree, (n) => n.type === "button" && text(n) === "What the next check-in will see")[0], "the row");
   assert.match(text(dialog(ui.tree)), /Open: Waiting on the shelving quote/);
 });
@@ -1497,8 +1545,8 @@ test("Settings: a save that fails puts the control back and says so", async () =
 
   // The same for a pick.
   ui.fail("PATCH", "/settings");
-  await press(ui, byRole(labelled(ui.tree, "Daytime looks"), "radio")[1], "2h");
-  assert.deepEqual(byRole(labelled(ui.tree, "Daytime looks"), "radio").map((chip) => chip.props["aria-checked"]), [true, false, false, false]);
+  await press(ui, byRole(labelled(ui.tree, "Daytime Heads-Ups"), "radio")[1], "2h");
+  assert.deepEqual(byRole(labelled(ui.tree, "Daytime Heads-Ups"), "radio").map((chip) => chip.props["aria-checked"]), [true, false, false, false]);
 });
 
 test("Settings: times, days, looks, presets and where it tells you", async () => {
@@ -1513,23 +1561,25 @@ test("Settings: times, days, looks, presets and where it tells you", async () =>
   assert.deepEqual(options.slice(14, 18), ["07:00", "07:30", "07:45", "08:00"]);
   assert.equal(time.props.value, "07:45");
   await type(ui, time, "09:30");
-  await press(ui, byRole(labelled(ui.tree, "Morning check-in days"), "radio")[1], "Weekdays");
-  await press(ui, byRole(labelled(ui.tree, "Daytime looks"), "radio")[2], "3h");
+  await press(ui, byRole(labelled(ui.tree, "Active Days"), "radio")[1], "Weekdays");
+  await press(ui, byRole(labelled(ui.tree, "Daytime Heads-Ups"), "radio")[2], "3h");
   assert.deepEqual(settingsSent(ui), [{ checkin_time: "09:30" }, { checkin_days: "weekdays" }, { live_radar_hours: 3 }]);
-  assert.deepEqual(byRole(labelled(ui.tree, "Daytime looks"), "radio").map(text), ["Off", "2h", "3h", "4h"]);
+  assert.deepEqual(byRole(labelled(ui.tree, "Daytime Heads-Ups"), "radio").map(text), ["Off", "2h", "3h", "4h"]);
+  // One rule of days for every check-in and heads-up, in its own row.
+  assert.match(text(all(ui.tree, (n) => has(n, "hq-pro-row") && /^Active Days/.test(text(n)))[0]), /For every check-in and heads-up\./);
 
-  // Morning on, midday off, a look every 3 hours is "Standard". A preset is one request.
+  // Morning on, midday off, the night before, heads-ups every 3 hours is "Standard". A preset is one request.
   const presets = byRole(labelled(ui.tree, "How much it checks in"), "radio");
   assert.deepEqual(presets.map((card) => text(byClass(card, "hq-pro-preset-title")[0])), ["Light", "Standard", "Attentive"]);
   assert.deepEqual(presets.map((card) => card.props["aria-checked"]), [false, true, false]);
   await press(ui, presets[2], "Attentive");
-  assert.deepEqual(settingsSent(ui)[3], { morning_checkin: true, midday_checkin: true, live_radar_hours: 2 });
+  assert.deepEqual(settingsSent(ui)[3], { morning_checkin: true, midday_checkin: true, live_radar_hours: 2, evening_lookahead: true });
   assert.deepEqual(byRole(labelled(ui.tree, "How much it checks in"), "radio").map((card) => card.props["aria-checked"]), [false, false, true]);
 
   // Where it tells you: three rows, and "Look into it first" belongs to the chat one.
   const places = () => labelled(ui.tree, "Where it tells you");
   assert.deepEqual(byRole(places(), "radio").map((row) => text(byClass(row, "hq-pro-row-title")[0])),
-    ["In this bot's chat", "As cards in Tasks › Ideas", "Only on this page"]);
+    ["In this bot's chat", "Tasks › Ideas", "Only on the Proactivity page"]);
   assert.ok(labelled(places(), "Look into it first"));
   await press(ui, labelled(places(), "Look into it first"), "Look into it first");
   await press(ui, byRole(places(), "radio")[1], "Tasks › Ideas");
@@ -1550,10 +1600,12 @@ test("Settings: the day in one line, with a warning when a check-in falls in qui
   const track = byClass(ribbon, "hq-pro-ribbon-track")[0];
   assert.equal(track.props.role, "img");
   assert.match(track.props["aria-label"], /^Check-ins at 8[:.]00\s?(AM)?, quiet from 10[:.]00\s?(PM)? to 8[:.]00/);
-  // Quiet hours wrap midnight: two shaded parts. One dot for the morning check-in.
+  // Quiet hours wrap midnight: two shaded parts. One dot for the morning check-in, one mark for the
+  // night-before heads-up (on unless turned off).
   assert.equal(byClass(track, "hq-pro-ribbon-quiet").length, 2);
   assert.equal(byClass(track, "hq-pro-ribbon-dot").length, 1);
-  assert.equal(byClass(track, "hq-pro-ribbon-tick").length, 0);
+  assert.equal(byClass(track, "hq-pro-ribbon-tick").length, 1);
+  assert.match(track.props["aria-label"], /a night-before heads-up at 8[:.]30/);
   assert.equal(byClass(ribbon, "hq-pro-warn").length, 0);
 
   const data = overviewOn();
@@ -1561,21 +1613,32 @@ test("Settings: the day in one line, with a warning when a check-in falls in qui
   const early = await mount(data, { tab: "settings" });
   const warned = byClass(early.tree, "hq-pro-ribbon")[0];
   assert.ok(has(byClass(byClass(warned, "hq-pro-ribbon-track")[0], "hq-pro-ribbon-dot")[0], "is-warn"));
-  assert.equal(text(byClass(warned, "hq-pro-warn")[0]), "The morning check-in is set inside quiet hours. Move one or the other.");
-  assert.ok(byClass(byClass(warned, "hq-pro-ribbon-track")[0], "hq-pro-ribbon-tick").length >= 3, "the daytime looks are marked");
+  assert.match(text(byClass(warned, "hq-pro-warn")[0]), /^The morning check-in still posts at \d{1,2}[:.]\d{2}\s?(AM)?, inside quiet hours\.$/);
+  assert.ok(byClass(byClass(warned, "hq-pro-ribbon-track")[0], "hq-pro-ribbon-tick").length >= 3, "the heads-ups are marked");
+
+  // The night-before heads-up is checked against quiet hours too, in the same one sentence.
+  const late = overviewOn();
+  Object.assign(late.status.settings, { quiet_start: "20:00", evening_time: "21:00" });
+  const lateUi = await mount(late, { tab: "settings" });
+  const lateRibbon = byClass(lateUi.tree, "hq-pro-ribbon")[0];
+  assert.ok(has(byClass(byClass(lateRibbon, "hq-pro-ribbon-track")[0], "hq-pro-ribbon-tick")[0], "is-warn"));
+  assert.match(text(byClass(lateRibbon, "hq-pro-warn")[0]), /^The night-before heads-up is skipped while quiet hours are on\.$/);
 });
 
 test("Settings: a number is nudged, and saved once the hand has stopped", async () => {
   const ui = await mount(overviewOn(), { tab: "settings" });
-  const group = () => labelled(ui.tree, "Messages a day");
+  const group = () => labelled(ui.tree, "Extra Nudges a Day");
   const value = () => byRole(group(), "spinbutton")[0];
+  // One name for the one limit, and it says check-ins do not count.
+  assert.match(text(ui.tree), /Extra Nudges a Day Beyond scheduled check-ins/);
+  assert.doesNotMatch(words(ui.tree), /Messages a day|The most it sends you/);
   assert.equal(group().props.role, "group");
   assert.equal(value().props["aria-valuenow"], 3);
   assert.equal(value().props["aria-valuemin"], 0);
   assert.equal(value().props["aria-valuemax"], 10);
   assert.equal(value().props["aria-live"], "polite");
-  await press(ui, labelled(ui.tree, "More: Messages a day"), "+");
-  await press(ui, labelled(ui.tree, "More: Messages a day"), "+");
+  await press(ui, labelled(ui.tree, "More: Extra Nudges a Day"), "+");
+  await press(ui, labelled(ui.tree, "More: Extra Nudges a Day"), "+");
   assert.equal(text(value()), "5", "shown at once");
   assert.equal(settingsSent(ui).length, 0, "not sent while it is still being nudged");
   await ui.tick(449);
@@ -1584,16 +1647,16 @@ test("Settings: a number is nudged, and saved once the hand has stopped", async 
   assert.deepEqual(settingsSent(ui), [{ daily_message_budget: 5 }]);
 
   // Nudged away and back again: nothing to save.
-  await press(ui, labelled(ui.tree, "Fewer: Messages a day"), "−");
-  await press(ui, labelled(ui.tree, "More: Messages a day"), "+");
+  await press(ui, labelled(ui.tree, "Fewer: Extra Nudges a Day"), "−");
+  await press(ui, labelled(ui.tree, "More: Extra Nudges a Day"), "+");
   await ui.tick(450);
   assert.equal(settingsSent(ui).length, 1);
 
   // It stops at its ends, and nought reads as a word.
-  for (let i = 0; i < 5; i += 1) await press(ui, labelled(ui.tree, "Fewer: Messages a day"), "−");
+  for (let i = 0; i < 5; i += 1) await press(ui, labelled(ui.tree, "Fewer: Extra Nudges a Day"), "−");
   assert.equal(text(value()), "None");
   assert.equal(value().props["aria-valuetext"], "None");
-  assert.equal(labelled(ui.tree, "Fewer: Messages a day").props.disabled, true);
+  assert.equal(labelled(ui.tree, "Fewer: Extra Nudges a Day").props.disabled, true);
   await ui.tick(450);
   assert.deepEqual(settingsSent(ui)[1], { daily_message_budget: 0 });
 
@@ -1605,14 +1668,14 @@ test("Settings: a number is nudged, and saved once the hand has stopped", async 
 
   // A failed save puts the number back.
   ui.fail("PATCH", "/settings");
-  await press(ui, labelled(ui.tree, "More: Messages a day"), "+");
+  await press(ui, labelled(ui.tree, "More: Extra Nudges a Day"), "+");
   await ui.tick(450);
   assert.equal(text(value()), "1");
 });
 
 test("Settings: a number still on its way is sent when the page goes away", async () => {
   const ui = await mount(overviewOn(), { tab: "settings" });
-  await press(ui, labelled(ui.tree, "More: Messages a day"), "+");
+  await press(ui, labelled(ui.tree, "More: Extra Nudges a Day"), "+");
   assert.equal(settingsSent(ui).length, 0);
   ui.unmount();
   await ui.settle();
@@ -1675,11 +1738,11 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     ["How it speaks up", "What it keeps track of", "Background looks", "Daily limits", "Tools and teammates"]);
   // Each says what it is set to, and a dot marks the one that is not as it came.
   assert.deepEqual(folds().map((fold) => text(byClass(fold, "hq-pro-row-sub")[0])), [
-    "Keep track and speak up",
+    "In the order things come",
     "Keeping track · 6 of 6 kinds suggested",
     "Every hour · nudges after 3 quiet days",
     "4 suggestions · 2 time-sensitive",
-    "Command-line tools off · no teammates",
+    "Through connected apps only · no teammates",
   ]);
   assert.deepEqual(folds().map((fold) => byClass(fold, "hq-pro-changed").length), [0, 0, 0, 1, 0]);
   assert.equal(folds().every((fold) => fold.props["aria-expanded"] === false), true);
@@ -1693,9 +1756,9 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
   };
 
   let body = await openFold(0);
-  assert.deepEqual(byRole(labelled(body, "How it speaks up"), "radio").map((row) => text(byClass(row, "hq-pro-row-title")[0])),
-    ["Keep track only", "Keep track and speak up", "Speak up, overdue ones first"]);
-  await press(ui, byRole(labelled(body, "How it speaks up"), "radio")[0], "Keep track only");
+  assert.match(text(body), /Put Overdue Items First What is overdue jumps the line\./);
+  await press(ui, labelled(body, "Put Overdue Items First"), "Put Overdue Items First");
+  assert.equal(text(byClass(folds()[0], "hq-pro-row-sub")[0]), "Overdue items first");
   await press(ui, labelled(advanced(), "Go one step further in chats"), "the switch");
 
   body = await openFold(1);
@@ -1719,18 +1782,18 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     ["Suggestions a day", "Time-sensitive ones a day", "Open items mentioned per message"]);
 
   body = await openFold(4);
-  await press(ui, labelled(body, "Read with command-line tools"), "the switch");
+  await press(ui, labelled(body, "Read Mail and Calendar Directly"), "the switch");
   const tools = labelled(advanced(), "Command-line tools it may read with");
   assert.deepEqual(all(tools, (n) => n.type === "button").map((n) => [text(n), n.props["aria-pressed"]]),
     [["GitHub", true], ["Google Workspace", true], ["Spark Mail", true]]);
   await press(ui, all(tools, (n) => n.type === "button")[2], "Spark Mail");
   await type(ui, labelled(advanced(), "A teammate bot's name"), "Otto, wren");
   await press(ui, button(advanced(), "Add"), "Add");
-  assert.match(text(advanced()), /Command-line tools on · 2 teammates/);
+  assert.match(text(advanced()), /Reads mail and calendar directly · 2 teammates/);
   await press(ui, labelled(advanced(), "Remove otto"), "the ✕ on a name");
 
   assert.deepEqual(settingsSent(ui), [
-    { autonomy_mode: "observe" },
+    { autonomy_mode: "full" },
     { in_turn_enabled: false },
     { disabled_categories: ["stale_check"] },
     { disabled_categories: ["stale_check", "pattern_automation"] },
@@ -1741,7 +1804,8 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.7.0-beta.3");
+  assert.equal(version, "0.8.0-beta.1");
+  assert.equal(manifest.label, "Proactivity", "the page is called Proactivity; the app's settings page keeps (Beta)");
 });
 
 test("Settings & Watches 0.7.0: night-before look, auto horizon watches, and budget activity in plain words", async () => {
@@ -1783,15 +1847,15 @@ test("Settings & Watches 0.7.0: night-before look, auto horizon watches, and bud
     outcome: "budget_reached",
   });
 
-  // Settings: Night-before look switch & time picker save cleanly with zero jargon.
+  // Settings: Night-Before Heads-Up switch & time picker save cleanly with zero jargon.
   const uiSet = await mount(data, { tab: "settings" });
-  const evSwitch = labelled(uiSet.tree, "Night-before look");
-  assert.ok(evSwitch, "Night-before look switch exists");
+  const evSwitch = labelled(uiSet.tree, "Night-Before Heads-Up");
+  assert.ok(evSwitch, "Night-Before Heads-Up switch exists");
   assert.equal(evSwitch.props["aria-checked"], true);
-  const evTime = labelled(uiSet.tree, "Night-before look time");
-  assert.ok(evTime, "Night-before look time picker exists");
+  const evTime = labelled(uiSet.tree, "Night-Before Heads-Up time");
+  assert.ok(evTime, "Night-Before Heads-Up time picker exists");
   await type(uiSet, evTime, "21:00");
-  await press(uiSet, evSwitch, "Night-before look switch");
+  await press(uiSet, evSwitch, "Night-Before Heads-Up switch");
   assert.deepEqual(settingsSent(uiSet), [{ evening_time: "21:00" }, { evening_lookahead: false }]);
   noJargon(uiSet.tree, "settings 0.7.0");
 
@@ -1803,12 +1867,298 @@ test("Settings & Watches 0.7.0: night-before look, auto horizon watches, and bud
   assert.match(pageLoops, /UPS package arriving tomorrow/);
   noJargon(uiLoops.tree, "loops 0.7.0");
 
-  // History: Night-before look slot and budget-limit activity render cleanly.
+  // History: Night-Before Heads-Up slot and budget-limit activity render cleanly.
   const uiHist = await mount(data, { tab: "history" });
   const pageHist = text(uiHist.tree);
-  assert.match(pageHist, /Night-before look/);
-  assert.match(pageHist, /Reached the read limit during a daytime look\./);
+  assert.match(pageHist, /Night-Before Heads-Up/);
+  assert.match(pageHist, /Reached the read limit during a daytime heads-up\./);
   noJargon(uiHist.tree, "history 0.7.0");
+});
+
+// ---- 0.8.0: one name per thing, pause, Undo on Hide, and the page inside Hermes HQ ----------------
+
+/** What a 0.8 Hermes adds to its status. Older keys stay, so the page reads either. */
+function overview080() {
+  const data = overviewOn();
+  const st = data.status;
+  st.version = "0.8.0-beta.1";
+  st.budgets = Object.assign({}, st.budgets, {
+    messages_used_24h: 1, messages_limit_24h: 1, messages_used_today: 1, messages_limit_today: 1,
+    messages_reset_at: "2026-03-05T00:00:00-06:00",
+  });
+  st.paused_until = null;
+  st.settings.paused_until = "";
+  st.nudges_paused_until = null;
+  st.missed_checkin = null;
+  st.schedule_trouble = null;
+  st.evening_job = "on";
+  st.radar_job = "off";
+  st.inbox = Object.assign({}, st.inbox, { where: "chat" });
+  return data;
+}
+
+test("0.8: today's nudges come from the new keys, and the old ones still work", async () => {
+  const data = overview080();
+  data.status.budgets.messages_used_24h = 0;
+  const ui = await mount(data, { wide: true });
+  const aside = all(ui.tree, (n) => n.type === "aside")[0];
+  assert.match(text(aside), /Nudges Today Today's extra nudges are used\. Check-ins still come\. 1 of 1/);
+
+  // An older Hermes with only the rolling 24 hours.
+  const old = overviewOn();
+  const oldUi = await mount(old, { wide: true });
+  assert.match(text(all(oldUi.tree, (n) => n.type === "aside")[0]), /Nudges Today Beyond scheduled check-ins\. 1 of 3/);
+  // Finds that do not go to the chat count suggestions instead.
+  const ideas = overview080();
+  Object.assign(ideas.status.inbox, { to_chat: false, where: "ideas" });
+  ideas.status.settings.finds_go_to = "ideas";
+  const ideasUi = await mount(ideas, { wide: true });
+  assert.match(text(all(ideasUi.tree, (n) => n.type === "aside")[0]), /Suggestions Today 0 of 6/);
+});
+
+test("0.8: when today's extra nudges are used, daytime heads-ups read Paused until tomorrow", async () => {
+  const data = overview080();
+  data.status.settings.live_radar_hours = 3;
+  data.status.nudges_paused_until = "2026-03-05T00:00:00-06:00";
+  const ui = await mount(data, { wide: true });
+  assert.match(text(all(ui.tree, (n) => n.type === "aside")[0]), /Daytime Heads-Ups Today's extra nudges are used\. Paused until tomorrow/);
+  const settings = await mount(data, { tab: "settings" });
+  const row = all(settings.tree, (n) => has(n, "hq-pro-row") && /^Daytime Heads-Ups/.test(text(n)))[0];
+  assert.match(text(row), /Paused until tomorrow\. Today's extra nudges are used\./);
+
+  // Once midnight has passed on the Hermes clock, they read as usual again.
+  data.status.nudges_paused_until = "2026-03-04T00:00:00-06:00";
+  const later = await mount(data, { wide: true });
+  assert.match(text(all(later.tree, (n) => n.type === "aside")[0]), /Daytime Heads-Ups Quiet unless something is urgent\. Every 3 hours/);
+});
+
+test("0.8: Pause Until Tomorrow, shown at the top with Resume", async () => {
+  const ui = await mount(overview080(), { tab: "settings" });
+  const speak = () => all(ui.tree, (n) => has(n, "hq-pro-row") && /^Speak Up/.test(text(n)))[0];
+  assert.match(text(speak()), /Posts check-ins and heads-ups where you pick below\./);
+  await press(ui, button(speak(), "Pause Until Tomorrow"), "Pause Until Tomorrow");
+  assert.deepEqual(settingsSent(ui), [{ paused_until: "tomorrow" }]);
+  const line = byClass(ui.tree, "hq-pro-status")[0];
+  assert.equal(text(line), "Paused until tomorrow Resume");
+  assert.match(text(speak()), /Paused until tomorrow\. It keeps track meanwhile\./);
+  await press(ui, button(line, "Resume"), "Resume");
+  assert.deepEqual(settingsSent(ui)[1], { paused_until: "" });
+  assert.match(text(byClass(ui.tree, "hq-pro-status")[0]), /^On · Next check-in tomorrow/);
+  assert.ok(button(speak(), "Pause Until Tomorrow"));
+
+  // A pause Hermes reports (set from the app, say) shows the same way; one that has run out does not.
+  const paused = overview080();
+  paused.status.paused_until = paused.status.settings.paused_until = "2026-03-05T00:00:00-06:00";
+  assert.equal(text(byClass((await mount(paused)).tree, "hq-pro-status")[0]), "Paused until tomorrow Resume");
+  const older = overviewOn();
+  older.status.paused_until = "2026-03-05T00:00:00-06:00";
+  assert.equal(text(byClass((await mount(older)).tree, "hq-pro-status")[0]), "Paused until tomorrow Resume");
+  paused.status.paused_until = paused.status.settings.paused_until = "2026-03-04T12:00:00-06:00";
+  assert.match(text(byClass((await mount(paused)).tree, "hq-pro-status")[0]), /^On · Next check-in/);
+});
+
+test("0.8: Speak Up is one switch; off keeps track quietly, on puts back how it spoke", async () => {
+  const data = overview080();
+  data.status.settings.autonomy_mode = "full";
+  const ui = await mount(data, { tab: "settings" });
+  const speak = () => labelled(ui.tree, "Speak Up");
+  assert.equal(speak().props["aria-checked"], true);
+  await press(ui, speak(), "Speak Up");
+  assert.deepEqual(settingsSent(ui), [{ autonomy_mode: "observe" }]);
+  const row = all(ui.tree, (n) => has(n, "hq-pro-row") && /^Speak Up/.test(text(n)))[0];
+  assert.match(text(row), /Keeping track quietly\. Nothing is posted until you turn Speak Up back on\./);
+  assert.equal(button(row, "Pause Until Tomorrow"), undefined, "nothing to pause while it is quiet");
+  assert.equal(text(byClass(ui.tree, "hq-pro-status")[0]), "On · Keeping track quietly");
+  await press(ui, speak(), "Speak Up");
+  assert.deepEqual(settingsSent(ui)[1], { autonomy_mode: "full" }, "overdue items first, as before");
+
+  // Put Overdue Items First waits for Speak Up.
+  const quiet = overview080();
+  quiet.status.settings.autonomy_mode = "observe";
+  const quietUi = await mount(quiet, { tab: "settings" });
+  await press(quietUi, all(quietUi.tree, (n) => n.type === "button" && /^How it speaks up/.test(text(n)))[0], "the fold");
+  assert.equal(labelled(quietUi.tree, "Put Overdue Items First").props.disabled, true);
+  assert.match(text(quietUi.tree), /Put Overdue Items First Turn Speak Up on first\./);
+  await press(quietUi, labelled(quietUi.tree, "Speak Up"), "Speak Up");
+  assert.deepEqual(settingsSent(quietUi), [{ autonomy_mode: "prep" }]);
+});
+
+test("0.8: Hide says Hidden · Fewer like this, and Undo takes it back", async () => {
+  const ui = await mount(overview080());
+  await press(ui, button(byClass(ui.tree, "hq-pro-task")[0], "Hide"), "Hide");
+  assert.equal(text(snack(ui.tree)), "Hidden · Fewer like this Undo");
+  assert.equal(byClass(ui.tree, "hq-pro-task").length, 0);
+  await press(ui, button(snack(ui.tree), "Undo"), "Undo");
+  assert.deepEqual(ui.sent("POST", "/tasks/").map((call) => call.route), ["/tasks/pt-1111111111/hide", "/tasks/pt-1111111111/unhide"]);
+  assert.equal(byClass(ui.tree, "hq-pro-task").length, 1, "the card is back");
+  assert.match(text(snack(ui.tree)), /Back on the list/);
+
+  // The Undo bar goes after five seconds.
+  await press(ui, button(byClass(ui.tree, "hq-pro-task")[0], "Hide"), "Hide");
+  await ui.tick(5000);
+  assert.equal(snack(ui.tree), undefined);
+});
+
+test("0.8: a Hermes without Undo for Hide answers 404 once; after that no Undo is offered", async () => {
+  const data = overview080();
+  data.deck_tasks.push({ card_id: "pt-2222222222", title: "Compare the two venue quotes", pitch: "Both are in.",
+    source: "Mail · Mon", icon: "compare", status: "pending", created_at: "2026-03-04T14:00:16Z" });
+  const ui = await mount(data);
+  ui.fail("POST", "/tasks/pt-1111111111/unhide", "Not Found", false, 404);
+  await press(ui, button(byClass(ui.tree, "hq-pro-task")[0], "Hide"), "Hide");
+  await press(ui, button(snack(ui.tree), "Undo"), "Undo");
+  assert.match(text(snack(ui.tree)), /This Hermes can't undo a hide\. Allow the topic again in History\./);
+  await press(ui, button(byClass(ui.tree, "hq-pro-task")[0], "Hide"), "Hide");
+  assert.equal(text(snack(ui.tree)), "Hidden · Fewer like this");
+  assert.equal(button(snack(ui.tree), "Undo"), undefined);
+});
+
+test("0.8: a card Hermes expired is settled: no Hide, not counted", async () => {
+  const data = overview080();
+  data.deck_tasks[0].status = "expired";
+  const ui = await mount(data);
+  assert.equal(byClass(ui.tree, "hq-pro-task").length, 0);
+  assert.equal(text(byRole(ui.tree, "tab")[0]), "Today 2");
+});
+
+test("0.8: a check-in that did not run says so on Today", async () => {
+  const data = overview080();
+  data.status.missed_checkin = { slot: "morning", date: "2026-03-04", reason: "host_offline" };
+  const ui = await mount(data);
+  const page = text(byRole(ui.tree, "tabpanel")[0]);
+  assert.match(page, /This morning's check-in didn't run Hermes was offline at the time\. Check In Now posts one whenever you like\./);
+  assert.ok(page.indexOf("didn't run") < page.indexOf("Waiting for you"), "it comes first");
+  data.status.missed_checkin = { slot: "morning", date: "2026-03-03", reason: "schedule_refused" };
+  assert.match(text((await mount(data, { wide: true })).tree), /Yesterday's morning check-in didn't run Hermes refused its timer\./);
+  data.status.missed_checkin = { slot: "evening", date: "2026-03-04", reason: "host_offline" };
+  assert.match(text((await mount(data)).tree), /Today's night-before heads-up didn't run Hermes was offline at the time\./);
+  data.status.missed_checkin = null;
+  assert.doesNotMatch(text((await mount(data)).tree), /didn't run/);
+});
+
+test("0.8: schedule trouble names the timer; a Hermes with no timers gets no Try Again", async () => {
+  const refused = overview080();
+  refused.status.schedule_trouble = { job: "evening", kind: "refused", message: "Hermes said the job list is full." };
+  const ui = await mount(refused);
+  assert.equal(text(byClass(ui.tree, "hq-pro-status")[0]), "Hermes refused the night-before timer Details");
+  await press(ui, button(ui.tree, "Details"), "Details");
+  const sheet = dialog(ui.tree);
+  assert.match(text(sheet), /Hermes said the job list is full\./);
+  await press(ui, button(sheet, "Try Again"), "Try Again");
+  assert.deepEqual(settingsSent(ui), [{ evening_lookahead: true }]);
+
+  const none = overview080();
+  none.status.schedule_trouble = { job: "morning", kind: "unsupported", message: "" };
+  const noneUi = await mount(none);
+  assert.equal(text(byClass(noneUi.tree, "hq-pro-status")[0]), "This Hermes can't run scheduled jobs Details");
+  await press(noneUi, button(noneUi.tree, "Details"), "Details");
+  assert.equal(button(dialog(noneUi.tree), "Try Again"), undefined);
+
+  // An older Hermes: the night-before job's own state counts too.
+  const old = overviewOn();
+  old.status.evening_job = "degraded";
+  assert.equal(text(byClass((await mount(old)).tree, "hq-pro-status")[0]), "Hermes refused the night-before timer Details");
+});
+
+test("0.8: Where it tells you shows Hermes's note when finds really go somewhere else", async () => {
+  const data = overview080();
+  Object.assign(data.status.inbox, { where: "page", to_chat: false, note: "There is no chat to post in yet, so finds stay on this page." });
+  const ui = await mount(data, { tab: "settings" });
+  const group = all(ui.tree, (n) => has(n, "hq-pro-group") && /^Where it tells you/.test(text(n)))[0];
+  assert.match(text(group), /There is no chat to post in yet, so finds stay on this page\./);
+  const same = await mount(overview080(), { tab: "settings" });
+  const plain = all(same.tree, (n) => has(n, "hq-pro-group") && /^Where it tells you/.test(text(n)))[0];
+  assert.doesNotMatch(text(plain), /The bot looks into what it finds/);
+});
+
+test("0.8: turning on says when the first check-in comes, offers one now, and shows the first scan", async () => {
+  const data = overviewOff();
+  data.firstScan = true;
+  const ui = await mount(data, {
+    prepare(hermes) {
+      // What a 0.8 Hermes reports once it is on.
+      const before = hermes.data.status;
+      Object.defineProperty(before, "next_checkin", {
+        configurable: true, enumerable: true,
+        get() { return before.enabled ? { at: "2026-03-05T08:00:00-06:00", slot: "morning", weekdays_only: false } : null; },
+      });
+    },
+  });
+  await press(ui, button(ui.tree, "Turn On Proactivity"), "Turn On");
+  assert.match(text(snack(ui.tree)), /^First check-in tomorrow at 8[:.]00\s?(AM)?\. Check In Now$/);
+  assert.match(text(byClass(ui.tree, "hq-pro-status")[0]), /Scanning recent chats…/);
+  await press(ui, button(snack(ui.tree), "Check In Now"), "Check In Now in the bar");
+  assert.equal(ui.sent("POST", "/checkin").length, 1);
+  assert.match(text(snack(ui.tree)), /Check-in started/);
+});
+
+test("0.8: the turn-on screen says what it is and what it reads", async () => {
+  const ui = await mount(overviewOff());
+  const page = text(ui.tree);
+  assert.match(page, /Proactivity lets your bot keep an eye on what you’ve left open \(replies you owe, deadlines, trips\) and tell you in its chat\. It only reads; it never sends, books or changes anything for you\./);
+  assert.match(page, /It reads this bot’s 1:1 chats, its connected apps \(calendar, mail, Slack, Notion\) and, on your main bot, your chats with your other bots and their unanswered reports — read-only\./);
+  assert.match(page, /What it reads goes only to the model your bot already uses\./);
+});
+
+test("inside Hermes HQ: records only, no Settings tab, no switch, one line to the app's settings", async () => {
+  const ui = await mount(overview080(), { hq: true, storedTab: "settings" });
+  assert.deepEqual(byRole(ui.tree, "tab").map(text), ["Today 3", "Open Items 3", "History"]);
+  assert.equal(byRole(ui.tree, "tabpanel")[0].props.id, "hq-pro-panel-today", "a remembered Settings tab falls back to Today");
+  assert.equal(labelled(ui.tree, "Proactivity"), undefined, "no on/off switch");
+  assert.equal(labelled(ui.tree, "Speak Up"), undefined);
+  const lines = byClass(ui.tree, "hq-pro-foot").map(text);
+  assert.equal(lines.filter((line) => line === "Change settings in Settings › Proactivity (Beta).").length, 1);
+  // The keyboard wraps over the three tabs.
+  byRole(ui.tree, "tab")[0].props.onKeyDown(Object.assign(event(), { key: "ArrowLeft" }));
+  await ui.settle();
+  assert.equal(byRole(ui.tree, "tab")[2].props["aria-selected"], true);
+  assert.match(text(ui.tree), /Change settings in Settings › Proactivity \(Beta\)\./);
+  // An address asking for Settings opens Today instead.
+  const fromHash = await mount(overview080(), { hq: true, tab: "settings" });
+  assert.equal(byRole(fromHash.tree, "tabpanel")[0].props.id, "hq-pro-panel-today");
+  // The schedule sheet does not send you to a tab that is not there.
+  await press(ui, byRole(ui.tree, "tab")[0], "Today");
+  await press(ui, labelled(ui.tree, "Schedule details"), "the first card");
+  assert.equal(button(dialog(ui.tree), "Change in Settings"), undefined);
+  assert.match(text(dialog(ui.tree)), /Change settings in Settings › Proactivity \(Beta\)\./);
+  // Records still work: Check In Now, Hide and Undo, Open Items.
+  await press(ui, button(dialog(ui.tree), "Done"), "Done");
+  await press(ui, button(ui.tree, "Check In Now"), "Check In Now");
+  assert.equal(ui.sent("POST", "/checkin").length, 1);
+  noJargon(ui.tree, "inside HQ");
+
+  // A paused bot still offers Resume, since the pause is about what you see here.
+  const paused = overview080();
+  paused.status.paused_until = paused.status.settings.paused_until = "2026-03-05T00:00:00-06:00";
+  const pausedUi = await mount(paused, { hq: true });
+  assert.equal(text(byClass(pausedUi.tree, "hq-pro-status")[0]), "Paused until tomorrow Resume");
+});
+
+test("inside Hermes HQ and off: no turn-on screen, just where to turn it on", async () => {
+  const ui = await mount(overviewOff(), { hq: true });
+  const page = text(ui.tree);
+  assert.match(page, /Proactivity Beta Off · Nothing is read, noted or sent/);
+  assert.doesNotMatch(page, /Keep track without the noise|Turn On Proactivity|Before you start/);
+  assert.match(page, /Proactivity is off for this bot\. Change settings in Settings › Proactivity \(Beta\)\./);
+  assert.equal(labelled(ui.tree, "Proactivity"), undefined);
+  assert.equal(page.split("Change settings in Settings").length - 1, 1);
+
+  // Off with things from before: the three record tabs stay, each with the one line.
+  const data = overview080();
+  data.status.enabled = false;
+  data.status.settings.enabled = false;
+  const past = await mount(data, { hq: true });
+  assert.deepEqual(byRole(past.tree, "tab").map(text), ["Today", "Open Items 3", "History"]);
+  assert.equal(text(past.tree).split("Change settings in Settings").length - 1, 1);
+  await press(past, byRole(past.tree, "tab")[2], "History");
+  assert.equal(text(past.tree).split("Change settings in Settings").length - 1, 1);
+  assert.match(text(past.tree), /What it has learned/);
+
+  // In a plain browser, the same bot keeps its switch, its Settings tab and its turn-on screen.
+  const browser = await mount(overviewOff());
+  assert.ok(labelled(browser.tree, "Proactivity"));
+  assert.ok(button(browser.tree, "Turn On Proactivity"));
+  assert.doesNotMatch(text(browser.tree), /Change settings in Settings ›/);
 });
 
 // ---- Every surface, in plain words --------------------------------------------------------------
@@ -1833,7 +2183,7 @@ test("no word only its author understood, on any tab, sheet or width", async () 
   quiet.status.settings.autonomy_mode = "observe";
   quiet.status.next_checkin = null;
   const observe = await mount(quiet);
-  assert.equal(text(byClass(observe.tree, "hq-pro-status")[0]), "On · Keeping track only");
+  assert.equal(text(byClass(observe.tree, "hq-pro-status")[0]), "On · Keeping track quietly");
   noJargon(observe.tree, "keeping track only");
   noJargon((await mount(overviewOff(), { wide: true })).tree, "off, wide");
   assert.doesNotMatch(manifest.description, /Chief[- ]of[- ]Staff/i);

@@ -3,7 +3,8 @@
 Replaces uncalibrated numeric LLM confidence gating with concrete topic memory driven
 directly by user Start / Hide actions on task deck cards:
 - Start: boosts topic ("do more like this" for 30 days) and clears consecutive hides.
-- Hide: suppresses topic (7 days -> 30 days -> until cleared on the page).
+- Hide: suppresses topic (7 days -> 30 days -> 30 days again). [proactivity-080] It is never
+  permanent unless the person says "never" (``proactive_not_this(..., forever=True)``).
 - Ignored (still pending at next check-in or >72h): marks card expired and applies a
   gentle 3-day cooldown without counting as a hide.
 """
@@ -45,6 +46,7 @@ GENERIC_WORDS = frozenset({
 PERMANENT_UNTIL = "9999-12-31T23:59:59Z"
 HIDE_FIRST_DAYS = 7
 HIDE_SECOND_DAYS = 30
+HIDE_MAX_DAYS = 30      # [proactivity-080] the ladder stops here; only an explicit "never" is permanent
 IGNORED_COOLDOWN_DAYS = 3
 START_MEMORY_DAYS = 30
 SUPPRESSION_JACCARD = 0.5
@@ -54,8 +56,10 @@ _WORD_RE = re.compile(r"[a-z0-9]{2,}")
 
 # Explicit conversational feedback right after a proactive check-in or alert so taste memory
 # learns even when no interactive card was tapped. Kept intentionally conservative.
+# [proactivity-080] A bare "no need" is not a dislike ("No need, already done" means the item is
+# settled), so it is only allowed as a lead-in to a real "stop telling me" phrase.
 _NEG_FEEDBACK_RE = re.compile(
-    r"^\s*(?:no\s+need(?:\s+to|\s+for|\b)|not\s+helpful\b|stop\s+(?:alerting|reminding|telling|bringing|flagging)\b|"
+    r"^\s*(?:no\s+need[,.!\s]+)?(?:not\s+helpful\b|stop\s+(?:alerting|reminding|telling|bringing|flagging)\b|"
     r"don['’]?t\s+(?:alert|remind|bother|bring\s+this\s+up|flag|worry\s+about)\b|"
     r"skip\s+(?:this|these|that)\s+(?:next\s+time|going\s+forward)|never\s+mind\s+about\s+that|"
     r"please\s+(?:stop|don['’]?t)\s+(?:alert|remind|bring))",
@@ -188,12 +192,7 @@ def record(
         hidden += 1
         consec += 1
         last_hidden = now_iso
-        if consec == 1:
-            sup_until = policy.iso_utc(now_dt + timedelta(days=HIDE_FIRST_DAYS))
-        elif consec == 2:
-            sup_until = policy.iso_utc(now_dt + timedelta(days=HIDE_SECOND_DAYS))
-        else:
-            sup_until = PERMANENT_UNTIL
+        sup_until = hide_until(consec, now_dt, current=sup_until)
     elif ev == "ignored":
         ignored += 1
         # Gentle cooldown without bumping consecutive_hides; never shortens an existing stronger suppression.
@@ -218,6 +217,49 @@ def record(
         suppressed_until=sup_until,
         updated_at=now_iso,
     )
+
+
+def hide_until(consecutive_hides: int, now: datetime, *, current: Optional[str] = None) -> str:
+    """When a hidden topic may come back: 7 days, then 30, then 30 again. [proactivity-080]
+
+    An explicit "never" already on the row (``PERMANENT_UNTIL``) is kept as it is."""
+    if str(current or "").startswith("9999-"):
+        return str(current)
+    days = HIDE_FIRST_DAYS if int(consecutive_hides) <= 1 else min(HIDE_SECOND_DAYS, HIDE_MAX_DAYS)
+    return policy.iso_utc(now + timedelta(days=days))
+
+
+def not_this(
+    store: Any,
+    topic: str,
+    *,
+    forever: bool = False,
+    category: str = "",
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """[proactivity-080] The person said "not this" about *topic* in chat: hide it like a card's Hide
+    (7 days, then 30), or for good when they said "never". Returns the saved taste row."""
+    now_dt = now or policy.utc_now()
+    label = topic_label(topic)
+    key = topic_key("", topic=topic, category=category)
+    row = record(store, key, label, "hidden", category=category, now=now_dt)
+    if forever:
+        row = store.upsert_taste(
+            topic_key=str(row["topic_key"]),
+            label=str(row.get("label") or label),
+            category=str(row.get("category") or category or ""),
+            shown=int(row.get("shown") or 0),
+            started=int(row.get("started") or 0),
+            hidden=int(row.get("hidden") or 0),
+            ignored=int(row.get("ignored") or 0),
+            consecutive_hides=int(row.get("consecutive_hides") or 0),
+            last_shown_at=row.get("last_shown_at"),
+            last_started_at=row.get("last_started_at"),
+            last_hidden_at=row.get("last_hidden_at"),
+            suppressed_until=PERMANENT_UNTIL,
+            updated_at=policy.iso_utc(now_dt),
+        )
+    return row
 
 
 def suppressed(
@@ -253,7 +295,7 @@ def suppressed(
         if matched:
             lbl = str(row.get("label") or rkey)
             if str(row.get("suppressed_until") or "").startswith("9999-"):
-                return f"topic '{lbl}' was hidden repeatedly and stays suppressed until cleared"
+                return f"topic '{lbl}' was hidden for good and stays suppressed until cleared"
             if int(row.get("hidden") or 0) > 0:
                 return f"topic '{lbl}' was hidden recently (cooling down until {str(row['suppressed_until'])[:10]})"
             return f"topic '{lbl}' went unanswered recently (cooling down until {str(row['suppressed_until'])[:10]})"

@@ -45,7 +45,7 @@ sweep = pkg.sweep
 origin = pkg.origin
 inbox = pkg.inbox
 chat = pkg.chat
-brief_job = pkg.brief_job
+checkin = pkg.checkin
 session_scan = pkg.session_scan
 ProactiveStore = pkg.ProactiveStore
 
@@ -161,7 +161,7 @@ class _Run:
 
 
 class _FakeCron:
-    """A schedule with the calls brief_job makes."""
+    """A schedule with the calls checkin.reconcile makes."""
 
     def __init__(self):
         self.jobs: Dict[str, Dict[str, Any]] = {}
@@ -301,7 +301,10 @@ def test_off_by_default_does_nothing_at_all(tmp_path):
     ctx = _FakeCtx(tmp_path / "p1")
     pkg.register(ctx)
 
-    assert set(ctx.tools) == {"proactive_task_deck", "proactive_loop_resolve", "proactive_cli_read", "proactive_radar_alert"}
+    assert set(ctx.tools) == {
+        "proactive_task_deck", "proactive_loop_resolve", "proactive_cli_read", "proactive_radar_alert",
+        "proactive_not_this",   # 0.8: "not this" said in chat
+    }
     for spec in ctx.tools.values():
         assert spec["check_fn"]() is False
         res = json.loads(spec["handler"]({"title": "Test", "summary": "Test"}))
@@ -436,29 +439,33 @@ def test_hooks_leave_jobs_helpers_and_groups_alone(tmp_path):
 
 # ── 3. The read-only fence ─────────────────────────────────────────────────────
 
-def test_fence_applies_to_the_brief_run_and_only_there(tmp_path):
+def test_a_leftover_brief_job_is_silent_and_has_no_tools(tmp_path):
     ctx = _FakeCtx(tmp_path / "p")
     pkg.register(ctx)
     store = ProactiveStore(data_dir=tmp_path / "p", sync_hermes_config=False)
     store.update_settings({"enabled": True})
-    store.set_meta(brief_job.META_JOB_ID, "briefjob")
+    store.set_meta(checkin.META_JOB_ID["morning"], "briefjob")
+    pre = ctx.hooks["pre_llm_call"][0]
     pre_tool = ctx.hooks["pre_tool_call"][0]
 
-    # Hermes passes the arguments as ``args``. An ordinary turn is never touched.
+    # Hermes passes the arguments as ``args``. An ordinary turn is never touched, and (0.8) neither is
+    # a scheduled run that only shares the old job's id: the per-tool-call brief fence is gone.
     assert pre_tool(tool_name="write_file", args={"path": "a.txt"}, session_id="own") is None
     assert pre_tool(tool_name="send_message", args={}, session_id="cron_otherjob_20260304_080000") is None
+    assert pre_tool(tool_name="send_message", args={}, session_id="cron_briefjob_20260304_080000") is None
 
-    for session_id, execution in (("cron_briefjob_20260304_080000", None), ("anything", _Run("briefjob"))):
-        ctx.cron_execution = execution
-        for blocked in ("write_file", "patch", "terminal", "execute_code", "send_message", "gmail_send_email",
-                        "stripe_pay_invoice", "calendar_delete_event", "github_merge_pr"):
-            res = pre_tool(tool_name=blocked, args={}, session_id=session_id)
-            assert isinstance(res, dict) and res["action"] == "block", blocked
-        assert pre_tool(tool_name="memory", args={"action": "write"}, session_id=session_id)["action"] == "block"
-        assert pre_tool(tool_name="memory", args={"action": "search"}, session_id=session_id)["action"] == "block"
-        for allowed in ("read_file", "search_files", "session_search", "proactive_loop_resolve"):
-            assert pre_tool(tool_name=allowed, args={}, session_id=session_id) is None
-    assert any(row["event_type"] == "fence_blocked_tool" for row in store.list_audit(limit=40))
+    # A 0.3–0.5 brief run the one-time migration could not convert yet answers [SILENT] with no tools.
+    sid = "cron_briefjob_20260304_080000"
+    out = pre(user_message=f"{checkin.LEGACY_JOB_MARK} Write the morning brief.", session_id=sid,
+              turn_id="t_old", platform="cron")
+    assert out is not None and "[SILENT]" in out["context"]
+    for tool in ("write_file", "terminal", "send_message", "read_file", "proactive_loop_resolve"):
+        res = pre_tool(tool_name=tool, args={}, session_id=sid, turn_id="t_old")
+        assert isinstance(res, dict) and res["action"] == "block", tool
+
+    # The same words typed in a chat are an ordinary turn.
+    pre(user_message=f"{checkin.LEGACY_JOB_MARK} hello", session_id="own", turn_id="t_me")
+    assert pre_tool(tool_name="write_file", args={"path": "a.txt"}, session_id="own", turn_id="t_me") is None
 
 
 def test_safety_filter_reads_what_the_words_mean(tmp_path):
@@ -511,40 +518,39 @@ def test_mode_and_daily_limits(tmp_path):
     assert offer("Second pressing reminder", now_local=day)["offer"]["tier"] == 1
 
 
-def test_dismissals_cool_a_kind_down_and_reset_restores_it(tmp_path):
+def test_dismissals_are_counted_but_never_pause_a_kind_and_reset_starts_over(tmp_path):
+    """[proactivity-080] Kinds are no longer learned: topic taste is the one learning system. The page
+    still sees how each kind was answered, counted from the answers, with no bar and no pause."""
     st = _on(tmp_path, daily_offer_budget=20)
     day = datetime(2026, 3, 4, 11, 0)
 
     first = st.create_offer(category="follow_up", title="Ping vendor one", summary="Draft ready.",
                             confidence=0.8, now_local=day)["offer"]
     st.respond_to_offer(first["id"], "snooze", snooze_hours=12)
-    assert st.get_calibration("follow_up")["threshold"] == policy.DEFAULT_THRESHOLD
+    assert st.get_calibration("follow_up")["snoozed"] == 1
 
     for idx in range(3):
         res = st.create_offer(category="follow_up", title=f"Follow up unique topic alpha{idx} beta{idx}",
                               summary="Draft ready.", confidence=0.95, now_local=day)
         assert res["ok"] is True
-        st.respond_to_offer(res["offer"]["id"], "dismiss")
+        dismissed = st.respond_to_offer(res["offer"]["id"], "dismiss")["offer"]
+        # A dismissed suggestion rests a flat 48 hours (no per-kind multiplier).
+        rest = policy.parse_iso(dismissed["cooldown_until"]) - policy.parse_iso(dismissed["answered_at"])
+        assert rest == timedelta(hours=48)
     cal = st.get_calibration("follow_up")
-    assert cal["consecutive_dismissals"] == 3 and cal["auto_paused_until"] is not None
-    assert cal["threshold"] > policy.DEFAULT_THRESHOLD
+    assert cal["dismissed"] == 3 and cal["auto_paused_until"] is None
+    assert cal["threshold"] == policy.DEFAULT_THRESHOLD
+    assert "auto_paused_until" not in str(st.list_audit(limit=5))
 
-    # 0.6.0: dismissals still update calibration stats, while offer gating no longer auto-pauses
-    # whole categories blindly (topic-level taste memory governs suppression).
-    not_blocked = st.create_offer(category="follow_up", title="Fourth follow up topic gamma",
-                                  summary="Allowed because taste is per-topic in 0.6.", confidence=0.99, now_local=day)
-    assert not_blocked["ok"] is True
-
-    # Legacy calibration gate remains available when explicitly opted in.
-    legacy_gate = policy.evaluate_offer_gate(
-        settings=st.get_settings(), category="follow_up", requested_tier=1, confidence=0.99,
-        offers_last_24h=0, interrupts_last_24h=0, calibration=cal, now_local=day, use_legacy_calibration=True,
-    )
-    assert legacy_gate.allowed is False and "paused" in legacy_gate.reason.lower()
+    allowed = st.create_offer(category="follow_up", title="Fourth follow up topic gamma",
+                              summary="Allowed: a kind is never paused.", confidence=0.99, now_local=day)
+    assert allowed["ok"] is True
+    gate = policy.evaluate_offer_gate(settings=st.get_settings(), category="follow_up", requested_tier=1, now_local=day)
+    assert gate.allowed is True
 
     st.reset_calibration("follow_up")
     after = st.get_calibration("follow_up")
-    assert after["threshold"] == policy.DEFAULT_THRESHOLD and after["auto_paused_until"] is None
+    assert (after["dismissed"], after["snoozed"], after["auto_paused_until"]) == (0, 0, None)
 
 
 def test_a_suggestion_nobody_saw_does_not_count_against_its_kind(tmp_path):
@@ -560,18 +566,6 @@ def test_a_suggestion_nobody_saw_does_not_count_against_its_kind(tmp_path):
     assert cal["ignored"] == 6
     assert cal["threshold"] == policy.DEFAULT_THRESHOLD
     assert cal["auto_paused_until"] is None and cal["consecutive_dismissals"] == 0
-
-
-def test_a_raised_bar_comes_back_down_with_time():
-    raised = policy.DEFAULT_THRESHOLD + 0.2
-    row = {"category": "follow_up", "threshold": raised, "cooldown_multiplier": 2.0,
-           "updated_at": policy.iso_utc(NOW_UTC - timedelta(days=5))}
-    now = policy.effective_calibration(row, now=NOW_UTC)
-    assert policy.DEFAULT_THRESHOLD < now["threshold"] < raised
-    assert 1.0 <= now["cooldown_multiplier"] < 2.0
-    later = policy.effective_calibration(row, now=NOW_UTC + timedelta(days=60))
-    assert later["threshold"] == pytest.approx(policy.DEFAULT_THRESHOLD)
-    assert later["cooldown_multiplier"] == pytest.approx(1.0)
 
 
 # ── 5. Dates are read on the person's clock ────────────────────────────────────
@@ -1327,7 +1321,7 @@ def test_how_the_person_took_it_is_learned_from_the_chat(tmp_path):
     # In the person's next message the bot is told what it nudged about, with proactive_loop_resolve.
     note = radar.build_pre_llm_context(
         settings=store.get_settings(), user_message="Thanks, that was useful.", open_loops=[],
-        pending_offers=store.list_offers(status="pending"), calibration_rows=[], said_offers=list(said.values()),
+        pending_offers=store.list_offers(status="pending"), said_offers=list(said.values()),
     )
     assert "proactive_loop_resolve" in note and lease["id"] in note and "Already suggested" not in note
 
@@ -1377,64 +1371,86 @@ def test_where_a_find_goes_is_the_persons_pick_with_a_fallback(tmp_path):
 
 # ── 9. The morning message ─────────────────────────────────────────────────────
 
-def test_the_brief_job_follows_the_settings(tmp_path):
+def test_the_morning_job_follows_the_settings(tmp_path):
     st = _make_store(tmp_path)
     cron = _FakeCron()
-    assert brief_job.reconcile(st, cron_jobs=cron) == "off" and cron.jobs == {}
+    assert checkin.reconcile(st, cron_jobs=cron)["morning"] == "off" and cron.jobs == {}
 
-    st.update_settings({"enabled": True, "brief_hour": 7, "evening_lookahead": False})
-    assert brief_job.reconcile(st, cron_jobs=cron) == "on"
+    st.update_settings({"enabled": True, "checkin_time": "07:00", "evening_lookahead": False})
+    assert checkin.reconcile(st, cron_jobs=cron)["morning"] == "on"
     (job,) = cron.jobs.values()
-    assert job["schedule"]["expr"] == "0 7 * * *" and job["deliver"] == "bot-chat" and job["name"] == brief_job.JOB_NAME
-    assert brief_job.JOB_MARK in job["prompt"] and st.get_meta(brief_job.META_JOB_ID) == job["id"]
+    assert job["schedule"]["expr"] == "0 7 * * *" and job["deliver"] == "bot-chat" and job["name"] == checkin.SLOTS["morning"]
+    assert checkin.JOB_MARK in job["prompt"] and st.get_meta(checkin.META_JOB_ID["morning"]) == job["id"]
 
-    assert brief_job.reconcile(st, cron_jobs=cron) == "on" and len(cron.jobs) == 1     # never a second one
-    st.update_settings({"brief_hour": 9})
-    brief_job.reconcile(st, cron_jobs=cron)
+    assert checkin.reconcile(st, cron_jobs=cron)["morning"] == "on" and len(cron.jobs) == 1     # never a second one
+    # [proactivity-080] 0.5's brief_hour / daily_brief_enabled are still accepted, as the 0.6 names.
+    assert st.update_settings({"brief_hour": 9})["checkin_time"] == "09:00"
+    checkin.reconcile(st, cron_jobs=cron)
     assert job["schedule"]["expr"] == "0 9 * * *"
 
     # A job of the person's own with the same name is not ours and is left alone.
-    mine = cron.create_job(prompt="My own morning note", schedule="0 6 * * *", name=brief_job.JOB_NAME, deliver="local")
-    st.set_meta(brief_job.META_JOB_ID, "")
-    brief_job.reconcile(st, cron_jobs=cron)             # finds ours again by its mark
-    assert st.get_meta(brief_job.META_JOB_ID) == job["id"] and len(cron.jobs) == 2
+    mine = cron.create_job(prompt="My own morning note", schedule="0 6 * * *", name=checkin.SLOTS["morning"], deliver="local")
+    st.set_meta(checkin.META_JOB_ID["morning"], "")
+    checkin.reconcile(st, cron_jobs=cron)             # finds ours again by its mark
+    assert st.get_meta(checkin.META_JOB_ID["morning"]) == job["id"] and len(cron.jobs) == 2
 
-    st.update_settings({"daily_brief_enabled": False})
-    assert brief_job.reconcile(st, cron_jobs=cron) == "off"
-    assert list(cron.jobs) == [mine["id"]] and not st.get_meta(brief_job.META_JOB_ID)
+    assert st.update_settings({"daily_brief_enabled": False})["morning_checkin"] is False
+    assert checkin.reconcile(st, cron_jobs=cron)["morning"] == "off"
+    assert list(cron.jobs) == [mine["id"]] and not st.get_meta(checkin.META_JOB_ID["morning"])
 
 
-def test_only_the_brief_run_is_handed_the_brief(tmp_path):
+def test_an_old_brief_job_is_converted_once_and_extra_copies_go(tmp_path):
+    """[proactivity-080] The one-time migration behind removing the 0.3–0.5 brief code."""
+    st = _make_store(tmp_path)
+    cron = _FakeCron()
+    old = cron.create_job(prompt=f"{checkin.LEGACY_JOB_MARK} Write the brief.", schedule="0 8 * * *",
+                          name="Proactivity brief", deliver="local")
+    copy = cron.create_job(prompt=checkin.JOB_MARK, schedule="0 9 * * *", name="Proactivity brief", deliver="local")
+    mine = cron.create_job(prompt="My own morning note", schedule="0 6 * * *", name="Morning", deliver="local")
+    st.update_settings({"enabled": True, "evening_lookahead": False})
+    assert not st.get_meta(checkin.META_LEGACY_DONE)
+
+    assert checkin.reconcile(st, cron_jobs=cron)["morning"] == "on"
+    # The first old job became the morning check-in in place; the second copy is gone; the person's stays.
+    assert set(cron.jobs) == {old["id"], mine["id"]}
+    assert cron.jobs[old["id"]]["deliver"] == "bot-chat" and cron.jobs[old["id"]]["prompt"] == f"{checkin.JOB_MARK}:morning"
+    assert st.get_meta(checkin.META_LEGACY_DONE) == "1"
+    assert copy["id"] not in cron.jobs
+
+    # Done once: a job that merely looks old later is the person's own business.
+    later = cron.create_job(prompt=f"{checkin.LEGACY_JOB_MARK} kept", schedule="0 5 * * *", name="x", deliver="local")
+    checkin.reconcile(st, cron_jobs=cron)
+    assert later["id"] in cron.jobs
+
+    # With the morning check-in off, an old job is removed rather than converted.
+    st2 = ProactiveStore(data_dir=tmp_path / "data2", sync_hermes_config=False)
+    cron2 = _FakeCron()
+    gone = cron2.create_job(prompt=f"{checkin.LEGACY_JOB_MARK} Write the brief.", schedule="0 8 * * *",
+                            name="Proactivity brief", deliver="local")
+    st2.update_settings({"enabled": False})
+    checkin.reconcile(st2, cron_jobs=cron2)
+    assert gone["id"] not in cron2.jobs and st2.get_meta(checkin.META_LEGACY_DONE) == "1"
+
+
+def test_check_in_turns_get_the_packet_and_other_scheduled_runs_nothing(tmp_path):
     ctx = _FakeCtx(tmp_path / "p")
     pkg.register(ctx)
     store = ProactiveStore(data_dir=tmp_path / "p", sync_hermes_config=False)
     store.update_settings({"enabled": True})
-    store.set_meta(brief_job.META_JOB_ID, "briefjob")
     store.add_loop(kind="commitment", title="Send the signed lease back")
     pre = ctx.hooks["pre_llm_call"][0]
 
-    # Legacy agent-mode brief run (before migration) still gets brief context.
-    ctx.cron_execution = _Run("briefjob")
-    handed = pre(user_message=brief_job.JOB_MARK, session_id="cron_briefjob_20260304_080000", platform="cron")
-    assert handed is not None and handed["context"].startswith("Proactivity brief items:")
-    assert "Send the signed lease back" in handed["context"]
-
-    # 0.6.0 Bot Chat check-in turn gets full pre-fetched Chief-of-Staff packet + instructions.
-    ctx.cron_execution = None
+    # A Bot Chat check-in turn gets the full pre-fetched Chief-of-Staff packet + instructions.
     ck = pre(user_message=pkg.turns.checkin_envelope("morning"), session_id="botchat", turn_id="t_ck1")
     assert ck is not None and "[Proactivity Chief-of-Staff Check-In]" in ck["context"]
     assert "Send the signed lease back" in ck["context"]
 
-    ctx.cron_execution = _Run("another-job")
-    assert pre(user_message="Do the weekly report.", session_id="cron_another-job_20260304_080000",
-               platform="cron") is None
-
-    assert brief_job.run_job_id("cron_briefjob_20260304_080000") == "briefjob"
-    assert brief_job.run_job_id("own-chat") == ""
-    assert "Nothing to report" in brief_job.context_for_run({"highlights": []})
-    assert "Nothing here has been done or sent" in brief_job.context_for_run(
-        {"summary": "1 open", "highlights": [{"title": "Send lease", "note": "due Fri"}]}, scout_tools=False
-    )
+    # [proactivity-080] Another scheduled job, even one with the old brief job's id, gets nothing.
+    store.set_meta(checkin.META_JOB_ID["morning"], "briefjob")
+    for job_id in ("another-job", "briefjob"):
+        ctx.cron_execution = _Run(job_id)
+        assert pre(user_message="Do the weekly report.", session_id=f"cron_{job_id}_20260304_080000",
+                   platform="cron") is None
 
 
 # ── 10. Settings ───────────────────────────────────────────────────────────────
@@ -1447,9 +1463,37 @@ def test_settings_are_checked_and_kept(tmp_path):
     with pytest.raises(ValueError):
         st.update_settings({"autonomy_mode": "loud"})
     saved = st.update_settings({"daily_offer_budget": 4, "brief_hour": 7, "ideas_inbox": False})
-    assert (saved["daily_offer_budget"], saved["brief_hour"], saved["ideas_inbox"]) == (4, 7, False)
+    assert (saved["daily_offer_budget"], saved["checkin_time"], saved["ideas_inbox"]) == (4, "07:00", False)
+    assert "brief_hour" not in saved and "daily_brief_enabled" not in saved
+    # A 0.6 name given alongside wins over the 0.5 one.
+    assert st.update_settings({"brief_hour": 6, "checkin_time": "06:45"})["checkin_time"] == "06:45"
     again = ProactiveStore(data_dir=tmp_path / "data", sync_hermes_config=False)
     assert again.get_settings()["daily_offer_budget"] == 4
+
+
+def test_saved_05_alias_settings_become_the_06_names_once(tmp_path):
+    """[proactivity-080] A database from before 0.8 that still holds daily_brief_enabled / brief_hour."""
+    import sqlite3
+
+    st = _make_store(tmp_path)
+    st.update_settings({"enabled": True})
+    db = st.db_path
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM meta WHERE key='migrated_0_8'")
+        conn.execute("DELETE FROM settings WHERE key IN ('morning_checkin', 'checkin_time')")
+        for key, value in (("daily_brief_enabled", False), ("brief_hour", 6)):
+            conn.execute("INSERT INTO settings(key, value_json, updated_at, mirrored) VALUES (?, ?, ?, 0)",
+                         (key, json.dumps(value), policy.iso_utc()))
+    store_mod = sys.modules[ProactiveStore.__module__]
+    store_mod._SCHEMA_READY.discard(str(db.resolve(strict=False)))
+
+    again = ProactiveStore(data_dir=tmp_path / "data", sync_hermes_config=False)
+    cfg = again.get_settings()
+    assert cfg["morning_checkin"] is False and cfg["checkin_time"] == "06:00"
+    assert "daily_brief_enabled" not in cfg and "brief_hour" not in cfg
+    with sqlite3.connect(db) as conn:
+        keys = {row[0] for row in conn.execute("SELECT key FROM settings")}
+    assert not keys & {"daily_brief_enabled", "brief_hour"}
 
 
 def test_the_page_is_told_the_next_check_in_the_last_one_and_what_waits(tmp_path):
@@ -1463,10 +1507,11 @@ def test_the_page_is_told_the_next_check_in_the_last_one_and_what_waits(tmp_path
     st.update_settings({"enabled": True, "checkin_time": "08:00"})
     nxt = st.get_status(now_local=NOW_LOCAL)["next_checkin"]
     assert nxt == {"at": "2026-03-05T08:00:00-06:00", "slot": "morning", "weekdays_only": False}
-    # A midday one later today comes first; one already past today does not.
+    # A midday one later today comes first; one already past today does not. (0.8: midday follows
+    # the one "Active days" rule, so with every day set it is not weekdays-only.)
     st.update_settings({"midday_checkin": True, "midday_time": "15:30"})
     assert st.get_status(now_local=NOW_LOCAL)["next_checkin"] == {
-        "at": "2026-03-04T15:30:00-06:00", "slot": "midday", "weekdays_only": True}
+        "at": "2026-03-04T15:30:00-06:00", "slot": "midday", "weekdays_only": False}
     st.update_settings({"midday_time": "13:00"})
     assert st.get_status(now_local=NOW_LOCAL)["next_checkin"]["slot"] == "morning"
     # Weekdays only, asked on a Friday evening: Monday (crossing DST).
@@ -1519,7 +1564,7 @@ def test_what_the_log_says_is_in_plain_words(tmp_path):
     lines = [row["summary"] for row in st.list_audit(limit=20)]
     assert "Forgot what it had learned about follow-ups." in lines
     assert "Forgot what it had learned." in lines
-    assert any("daytime looks" in line for line in lines)
+    assert any("daytime heads-ups" in line for line in lines)   # 0.8 name for daytime looks
     for line in lines:
         assert not re.search(r"calibration|radar|Chief-of-Staff|\btokens?\b|\b[a-z]+_[a-z_]+\b", line, re.I), line
 
@@ -1672,7 +1717,8 @@ def test_manifest_settings_and_scanner_with_real_hermes():
     from hermes_cli.plugins_settings.fields import plugin_settings_fields
 
     dash = json.loads((PLUGIN_DIR / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
-    assert dash["name"] == "hermes-hq-proactive" and "Beta" in dash["label"] and dash["tab"]["path"] == "/proactive"
+    # 0.8: the web page is called "Proactivity" (the native Settings page keeps "(Beta)").
+    assert dash["name"] == "hermes-hq-proactive" and dash["label"] == "Proactivity" and dash["tab"]["path"] == "/proactive"
     for key in ("entry", "css", "api"):
         assert (PLUGIN_DIR / "dashboard" / dash[key]).is_file()
 
@@ -1681,8 +1727,10 @@ def test_manifest_settings_and_scanner_with_real_hermes():
     assert by_key["autonomy_mode"]["choices"] == ["observe", "prep", "full"]
     for key in ("morning_checkin", "checkin_time", "checkin_days", "midday_checkin", "scout_tools_enabled",
                 "cli_read_enabled", "scan_recent_chats", "scan_lookback_hours", "finds_go_to", "daily_message_budget",
-                "daily_brief_enabled"):
+                "paused_until"):
         assert key in by_key, key
+    # [proactivity-080] 0.5's aliases are no longer settings.
+    assert "daily_brief_enabled" not in by_key and "brief_hour" not in by_key
     # Every setting the plugin keeps is one Hermes's own settings screen can show.
     store_mod = sys.modules[ProactiveStore.__module__]
     assert set(by_key) >= set(store_mod._CONFIG_MIRROR_KEYS)

@@ -1,6 +1,6 @@
 """The person's clock for hermes-hq-proactive (Beta).
 
-Quiet hours, the brief hour and "by tonight" are all wall-clock ideas, so they use the timezone
+Quiet hours, the check-in times and "by tonight" are all wall-clock ideas, so they use the timezone
 Hermes is set to (``timezone:`` in config.yaml or ``HERMES_TIMEZONE``) and fall back to the
 machine's own zone when Hermes has none. Nothing here does I/O beyond that one lookup.
 """
@@ -55,3 +55,22 @@ def local_day_at(day: date, at: time, tz: Optional[tzinfo] = None) -> datetime:
 
 def days_from(local_now: datetime, days: int) -> date:
     return (local_now + timedelta(days=days)).date()
+
+
+def next_midnight(local_now: Optional[datetime] = None) -> datetime:
+    """[proactivity-080] The next local midnight on the Hermes clock (aware, local zone)."""
+    local_now = local_now or to_local()
+    tz = local_now.tzinfo or zone()
+    return datetime.combine((local_now + timedelta(days=1)).date(), time(0, 0), tzinfo=tz)
+
+
+def last_midnight(local_now: Optional[datetime] = None) -> datetime:
+    """[proactivity-080] The local midnight that started today on the Hermes clock."""
+    local_now = local_now or to_local()
+    tz = local_now.tzinfo or zone()
+    return datetime.combine(local_now.date(), time(0, 0), tzinfo=tz)
+
+
+def is_active_day(day: date, days: str = "daily") -> bool:
+    """[proactivity-080] The one "Active days" rule: every day, or Monday to Friday."""
+    return str(days or "daily").strip().lower() != "weekdays" or day.weekday() < 5
