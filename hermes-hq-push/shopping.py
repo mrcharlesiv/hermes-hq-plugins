@@ -112,8 +112,9 @@ PRODUCTS_SCHEMA = {
         "step of checkout, then call order_card and stop; never place the order yourself: once the card is shown "
         "your browser is locked in this chat until they tap Pay or Cancel), \"[Hermes HQ shopping "
         "<product id>: watch stock]\" or \"[... : watch price]\" (set up a scheduled job, with the "
-        "product-price-monitor skill or your price watch job if you have one, that checks the page and messages "
-        "them only when it is back in stock or below the price; then say in one line that the watch is set)."),
+        "product-price-monitor skill or your price watch job if you have one, that checks the page, tells them once "
+        "when it is back in stock or below the price, then removes the job; then say in one line that the watch is "
+        "set)."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -215,6 +216,7 @@ ORDER_SCHEMA = {
         "don't pay: call order_card again with the new total. On \"[Hermes HQ order <id>: cancel]\" do nothing more "
         "with that checkout and say nothing was charged. A yes in their own words is not the Pay button: point them "
         "to the card. If the total, the items or the address change, show a new card; the old one no longer counts. "
+        "One order card at a time in a chat: for several stores, show one, wait for Pay or Cancel, then the next. "
         "When the payment itself waits for the user's approval at a payment service (a Stripe Link spend request's "
         "approval_url, a PayPal approval page), put that link in `approve_url` and never paste it in your reply: the "
         "card's button becomes Approve in <service>, which opens it and answers the card as Pay."),
@@ -276,7 +278,7 @@ SHOWN_NOTE = (
     "and Notify Me. Nothing has been bought. Don't repeat their names, prices or links: end your reply with one short "
     "line at most (your pick, or a question). A tap arrives as a message starting \"[Hermes HQ shopping <id>: buy]\": "
     "take that product to the last step of checkout and call order_card, never paying first. \"watch stock\" or "
-    "\"watch price\": set up a scheduled job that tells them only when it happens.")
+    "\"watch price\": set up a scheduled job that tells them once when it happens, then removes the job.")
 
 WAITING_NOTE = (
     "The user now sees this order as a card with Cancel and Pay. Nothing has been paid, and you must not pay yet. Say "
@@ -683,6 +685,9 @@ def check_order(args) -> tuple[list[str], str, list[str], dict]:
     total = c.number(args, "total", "")
     if total is None and args.get("total") in (None, ""):
         c.problems.append("`total` is missing: exactly what the checkout page says will be charged.")
+    elif total is not None and total <= 0:   # the card is for money that moves; the app draws no card for 0
+        c.problems.append("`total` is 0: a free order needs no Pay and no card. Place it only if they asked you to, "
+                          "or tell them it's free.")
     currency = c.currency(args, "")
     ship = args.get("ship_to")
     if ship not in (None, "", {}):
@@ -756,6 +761,15 @@ LAPSED_NOTE = (
     "[Hermes HQ app note, not from the person: the order card {order} expired (nobody answered it for a day), so this "
     "Pay places nothing. Don't place the order. Go back to the checkout, and if they still want it, show a new card "
     "with order_card.]")
+# A second Pay on a card already paid (two devices, or a stale tap), and a Cancel that comes after the Pay.
+ALREADY_PAID_NOTE = (
+    "[Hermes HQ app note, not from the person: the order card {order} was already answered with Pay once, so this "
+    "Pay places nothing more. Don't place the order again; tell them what came of the first Pay (it was placed, or "
+    "why not).]")
+CANCEL_AFTER_PAY_NOTE = (
+    "[Hermes HQ app note, not from the person: the order card {order} was already answered with Pay, so this Cancel "
+    "comes after it. If the order was placed, say so and tell them how to cancel it with the store; don't say nothing "
+    "was charged.]")
 REPLACED_NOTE = (
     "[Hermes HQ app note, not from the person: the order card {order} was replaced by a newer card, so this answer "
     "doesn't count. Don't place the order; point them to the newest order card.]")
@@ -844,8 +858,8 @@ def decision(user_message) -> tuple[str, str] | None:
 
 def note_decision(data_dir: Path, user_message, session_id: str = "", now: float | None = None) -> str | None:
     """pre_llm_call: the person tapped a card. Pay or Cancel on the chat's waiting order settles it (and lifts the
-    block); an answer to an order that lapsed or was replaced settles nothing and returns a note for the bot. Any
-    other message, a typed "yes go ahead" included, changes nothing."""
+    block); an answer to an order already paid, lapsed or replaced settles nothing and returns a note for the bot.
+    Any other message, a typed "yes go ahead" included, changes nothing."""
     found = decision(user_message)
     if not found:
         return None
@@ -868,6 +882,8 @@ def note_decision(data_dir: Path, user_message, session_id: str = "", now: float
             if order.get("state") == "waiting":
                 order["state"], order["settled"] = answer, now
                 changed = True
+            elif order.get("state") == "pay":
+                note = (ALREADY_PAID_NOTE if answer == "pay" else CANCEL_AFTER_PAY_NOTE).format(order=key)
             elif answer == "pay" and order.get("state") == "lapsed":
                 note = LAPSED_NOTE.format(order=key)
             elif answer == "pay" and order.get("state") == "replaced":
