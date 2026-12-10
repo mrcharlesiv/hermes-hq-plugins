@@ -1804,7 +1804,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.8.0-beta.1");
+  assert.equal(version, "0.8.0-beta.2");
   assert.equal(manifest.label, "Proactivity", "the page is called Proactivity; the app's settings page keeps (Beta)");
 });
 

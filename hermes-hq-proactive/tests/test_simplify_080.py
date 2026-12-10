@@ -617,9 +617,9 @@ def test_watch_bots_follows_config_like_every_other_setting_and_versions_agree(t
         cfg = st.get_settings()
     assert cfg["paused_until"] == "" and cfg["checkin_time"] == "06:00" and cfg["morning_checkin"] is False
 
-    assert policy.BETA_VERSION == "0.8.0-beta.1"
+    assert policy.BETA_VERSION == "0.8.0-beta.2"
     yaml_text = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert 'version: "0.8.0-beta.1"' in yaml_text and "- proactive_not_this" in yaml_text
+    assert 'version: "0.8.0-beta.2"' in yaml_text and "- proactive_not_this" in yaml_text
 
 
 # ── Review fixes: settings reads, Undo, the morning retry, the upgrade ──────────────────────────
