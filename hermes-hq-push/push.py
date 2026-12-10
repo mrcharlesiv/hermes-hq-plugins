@@ -1378,6 +1378,57 @@ def admitted_author(db: sqlite3.Connection, session: str, text) -> tuple[str, ..
     return ()
 
 
+# A turn that showed an alert card (notify_message) may end with no words of its own: the card is the news. Hermes
+# writes such an ending as "(empty)" (its empty-reply sentinel) or the bot answers [SILENT]; either way the reply alert
+# says what the card does, "<from>: <body>", instead of "(empty)", "New reply" or nothing.
+ALERT_TOOL = "notify_message"
+
+
+def says_nothing(content) -> bool:
+    return silent_reply(content) or str(content or "").strip() in ("", "(empty)")
+
+
+def _notify_args(tool_calls) -> list[dict]:
+    """The arguments of the notify_message calls in one assistant row, direct or through Hermes's tool_call bridge."""
+    try:
+        calls = json.loads(tool_calls) if isinstance(tool_calls, str) else None
+    except ValueError:
+        return []
+    found: list[dict] = []
+    for call in calls if isinstance(calls, list) else []:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            continue
+        try:
+            arguments = function.get("arguments")
+            arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+        except ValueError:
+            continue
+        if function.get("name") == ALERT_TOOL:
+            found.append(arguments)
+        elif function.get("name") == "tool_call" and isinstance(arguments, dict):
+            found += [c.get("arguments") for c in arguments.get("calls") or []
+                      if isinstance(c, dict) and c.get("name") == ALERT_TOOL]
+    return [a for a in found if isinstance(a, dict)]
+
+
+def shown_alert(db: sqlite3.Connection, session: str, reply_id: int) -> str:
+    """The alert card this reply's turn showed (its last notify_message call that was shown), as "<from>: <body>";
+    "" for none."""
+    try:
+        start = db.execute("SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = ? AND id < ? AND role = 'user'",
+                           (session, reply_id)).fetchone()[0]
+        turn = db.execute("SELECT role, content, tool_calls FROM messages WHERE session_id = ? AND id > ? AND id < ?"
+                          " ORDER BY id", (session, start, reply_id)).fetchall()
+    except sqlite3.Error:
+        return ""
+    if not any(role == "tool" and '"alert": "shown"' in str(content or "") for role, content, _ in turn):
+        return ""
+    lines = [alert_copy.alert_card_line(args) for role, _, calls in turn
+             if role == "assistant" and ALERT_TOOL in str(calls or "") for args in _notify_args(calls)]
+    return next((line for line in reversed(lines) if line), "")
+
+
 def written_to_bot(db: sqlite3.Connection, session: str, reply_id: int, content) -> bool:
     """See the note above `_DELIVERY`. Any doubt (no prompt found, a database it can't read) alerts as before."""
     try:
@@ -1482,6 +1533,8 @@ class ReplyWatcher:
                             rooms = set()
                     to_bots = {row_id for row_id, session, content, _ in rows
                                if not silent_reply(content) and written_to_bot(db, session, row_id, content)}
+                    cards = {row_id: card for row_id, session, content, _ in rows
+                             if says_nothing(content) and (card := shown_alert(db, session, row_id))}
             except sqlite3.Error:
                 continue  # busy, or not a Hermes database yet: next pass
             for row_id, *_ in rows:
@@ -1504,11 +1557,12 @@ class ReplyWatcher:
                         log.debug(f"{NAME} live end skipped", exc_info=True)
             last: dict[str, tuple[str, str]] = {}
             for row_id, session, content, source in sorted(rows):
-                if silent_reply(content) or (session in rooms and room_pass(content)):
+                card = cards.get(row_id, "")
+                if not card and (silent_reply(content) or (session in rooms and room_pass(content))):
                     continue
                 if row_id in to_bots:
                     continue  # for another bot: nothing new for the owner (a reply to them in the same burst alerts)
-                last[session] = (without_closing_marker(str(content)), source)  # a burst of turns: its last reply
+                last[session] = (card or without_closing_marker(str(content)), source)  # a burst: its last reply
             for session, (content, source) in last.items():
                 self.submit(Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
                                  text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else ""))
