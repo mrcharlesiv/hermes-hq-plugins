@@ -20,9 +20,11 @@ bot while ``drafts.off`` exists there. Only in turns ``hermes serve`` runs: a tu
 chat to show a card in.
 
 The guard (``blocked_message``, the add-on's pre_tool_call): while a draft waits, or after Don't Send, a tool whose
-name says it sends (send, post, reply, publish, tweet) and whose arguments carry that draft's text is refused. Best
-effort: it knows the drafts this process took (kept in memory, a week at most), and it can't see a send hidden in a
-shell command. Neither a draft's text nor where it goes is logged.
+name says it sends (send, post, reply, publish, tweet) and whose arguments carry that draft's text is refused. Send on
+the card lets it out; so does a typed message that is only an approval ("send it", "go ahead", "yes, post it"), for
+the chat's newest draft card while it still waits (never after Don't Send, and never an ask card's ready reply, which
+doesn't say which choice). Best effort: it knows the drafts this process took (kept in memory, a week at most), and it
+can't see a send hidden in a shell command. Neither a draft's text nor where it goes is logged.
 """
 from __future__ import annotations
 
@@ -55,6 +57,11 @@ GUARD_MIN = 24
 
 MARK = re.compile(r"^\s*\[Hermes HQ draft (d-[0-9a-f]{8}): (send|skip)\]")
 SENDS = re.compile(r"send|post|reply|publish|tweet", re.IGNORECASE)
+# A typed message that is an approval and nothing else: "send it", "go ahead", "ok, post it please". Anything more
+# ("send it but say 3 PM") is a change, which takes a fresh card.
+APPROVAL = re.compile(r"^(?:(?:yes|yeah|yep|ok|okay|sure|great|perfect|looks good|lgtm)[,.!]*\s+)*(?:please\s+)?"
+                      r"(?:go ahead(?: and (?:send|post) it)?|(?:send|post) (?:it|that|this)(?: now)?|send|post)"
+                      r"(?:,?\s*please)?[.!]*$", re.IGNORECASE)
 # Tools that carry words without sending them anywhere outside: this tool, a note to another bot, the phone's own draft.
 NOT_SENDS = frozenset({TOOL, "message_agent", "device_draft", "delegate_task"})
 
@@ -171,9 +178,13 @@ def _prune(now: float) -> None:
 
 
 def remember(session_id: str, draft_id: str, body: str, now: float | None = None) -> None:
+    """Hold a draft for the guard. The same draft shown again (same id, same chat) keeps a Send it already has."""
     now = time.time() if now is None else now
+    session = str(session_id or "")
     with _lock:
-        _drafts[draft_id] = {"session": str(session_id or ""), "body": _normal(body), "state": "waiting", "at": now}
+        known = _drafts.get(draft_id)
+        sent = known is not None and known["session"] == session and known["state"] == "send"
+        _drafts[draft_id] = {"session": session, "body": _normal(body), "state": "send" if sent else "waiting", "at": now}
         _prune(now)
 
 
@@ -267,19 +278,32 @@ def decision(user_message) -> tuple[str, str] | None:
 
 
 def note_decision(user_message, session_id: str = "") -> None:
-    """pre_llm_call: the person answered a card. Send lets that draft's text out; Don't Send keeps it held. A Send
-    naming a draft this process doesn't know (the app and this file made different ids from odd whitespace) lets out
-    every draft waiting in that chat: the person's Send must never be the thing the guard refuses."""
+    """pre_llm_call: the person answered a card. Send lets that draft's text out (an ask card's ready reply with the
+    same words too: the bot was told to show it with draft_message); Don't Send keeps it held. A Send naming a draft
+    this process doesn't know (the app and this file made different ids from odd whitespace) lets out every draft
+    waiting in that chat: the person's Send must never be the thing the guard refuses. A typed approval and nothing
+    else lets out the chat's newest draft card while it waits."""
+    session = str(session_id or "")
     found = decision(user_message)
     if not found:
+        if isinstance(user_message, str) and APPROVAL.match(" ".join(user_message.split())):
+            with _lock:
+                cards = [d for k, d in _drafts.items() if d["session"] == session and "/" not in k]
+                newest = max(cards, key=lambda d: d["at"], default=None)
+                if newest is not None and newest["state"] == "waiting":
+                    newest["state"] = "send"
         return
     with _lock:
         draft = _drafts.get(found[0])
         if draft is not None:
             draft["state"] = found[1]
+            if found[1] == "send":   # an ask card's ready reply, shown again as this draft
+                for key, other in _drafts.items():
+                    if "/" in key and other["session"] == draft["session"] and other["body"] == draft["body"]:
+                        other["state"] = "send"
         elif found[1] == "send":
             for other in _drafts.values():
-                if other["session"] == str(session_id or "") and other["state"] == "waiting":
+                if other["session"] == session and other["state"] == "waiting":
                     other["state"] = "send"
 
 
@@ -309,8 +333,13 @@ def blocked_message(tool_name, args, session_id="") -> str | None:
     carried = _normal(" ".join(parts))
     for draft_id, body in held:
         if body in carried:
-            return (f"This is the text of draft {draft_id}, which the user hasn't approved. Nothing was sent. Wait for "
-                    "their Send on the draft card (or their own words); if they chose Don't Send, leave it unsent.")
+            if "/" in draft_id:   # an ask card's ready reply (asks.py reply_key)
+                return (f"This is a ready reply on ask card {draft_id.split('/')[0]}, which the user hasn't sent. "
+                        "Nothing was sent. Ask them to tap Send under their choice on the card, or call draft_message "
+                        "with it so a card with Send appears.")
+            return (f"This is the text of draft {draft_id}, which the user hasn't approved. Nothing was sent. Ask "
+                    "them to tap Send on the card, or call draft_message again so a fresh card appears; if they chose "
+                    "Don't Send, leave it unsent.")
     return None
 
 
