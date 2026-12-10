@@ -110,6 +110,7 @@ HARD_DENY_TOOLS = frozenset({
     "honcho_conclude",
     "link_card_stage",
     "link_card_cleanup",
+    "link_pay_token_fill",
     "desktop_preview",
     "drive_preview",
 })
