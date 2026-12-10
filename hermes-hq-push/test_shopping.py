@@ -593,3 +593,35 @@ def test_the_teaching_text_says_the_browser_is_locked():
     assert "locked" in shopping.PRODUCTS_SCHEMA["description"]
     assert "every browser action in this chat is refused" in shopping.ORDER_SCHEMA["description"]
     assert "locked" in shopping.WAITING_NOTE
+
+
+# MARK: Approve at a payment service (0.9.98)
+
+APPROVE = "https://pay.example.com/approve/req_0123"
+
+
+def test_an_approve_url_keeps_the_id_and_tells_the_bot_to_wait_for_the_approval():
+    plain, approve = ordered(), ordered(approve_url=APPROVE)
+    assert approve["order"] == "waiting" and approve["id"] == plain["id"] == ORDER_ID
+    assert approve["note"].startswith(shopping.APPROVE_NOTE)
+    assert "never answer [SILENT]" in approve["note"] and "Don't paste the approval link" in approve["note"]
+    assert plain["note"].startswith(shopping.WAITING_NOTE)
+
+
+@pytest.mark.parametrize("bad", ["http://pay.example.com/approve", "pay.example.com/approve", "javascript:alert(1)", 42])
+def test_an_approve_url_is_an_https_link(bad):
+    assert "`approve_url`" in refusal(ordered(approve_url=bad))
+
+
+def test_an_approve_order_blocks_until_its_card_is_answered():
+    data = root()
+    ordered(approve_url=APPROVE)
+    assert shopping.blocked_message(data, "link_card_stage", {}, "s1")
+    shopping.note_decision(data, f"[Hermes HQ order {ORDER_ID}: pay]\nApprove this order in Link.", "s1")
+    assert shopping.blocked_message(data, "link_card_stage", {}, "s1") is None
+
+
+def test_the_schema_offers_approve_url():
+    props = shopping.ORDER_SCHEMA["parameters"]["properties"]
+    assert "approve_url" in props and "approve_url" not in shopping.ORDER_SCHEMA["parameters"]["required"]
+    assert "approve_url" in shopping.ORDER_SCHEMA["description"]

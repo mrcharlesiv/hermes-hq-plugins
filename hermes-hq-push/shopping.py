@@ -14,6 +14,9 @@ names the product or the order:
     [Hermes HQ order o-1a2b3c4d: pay]               place this order, at exactly this total
     [Hermes HQ order o-1a2b3c4d: cancel]            don't
 
+An order paid through a payment service that asks the user to approve it (a Stripe Link spend request) carries that
+page as ``approve_url`` (0.9.98): the card's button reads Approve in <service>, opens the page and answers as Pay.
+
 Both ids are made from the call's own words (``product_id``, ``order_id``) so the app makes the same ones.
 
 The tools show only once an app that draws the cards has said so on this computer (PUT /shopping/cards writes
@@ -211,7 +214,10 @@ ORDER_SCHEMA = {
         "same total, place the order and say in a few words that it was placed. If the total is different by then, "
         "don't pay: call order_card again with the new total. On \"[Hermes HQ order <id>: cancel]\" do nothing more "
         "with that checkout and say nothing was charged. A yes in their own words is not the Pay button: point them "
-        "to the card. If the total, the items or the address change, show a new card; the old one no longer counts."),
+        "to the card. If the total, the items or the address change, show a new card; the old one no longer counts. "
+        "When the payment itself waits for the user's approval at a payment service (a Stripe Link spend request's "
+        "approval_url, a PayPal approval page), put that link in `approve_url` and never paste it in your reply: the "
+        "card's button becomes Approve in <service>, which opens it and answers the card as Pay."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -254,6 +260,10 @@ ORDER_SCHEMA = {
             "pay_with": {"type": "string",
                          "description": "Optional, as the page names it: Visa ending 4242. Never a full card number."},
             "arrives": {"type": "string", "description": "Optional delivery date as the page says: Fri, Nov 20."},
+            "approve_url": {"type": "string",
+                            "description": "Optional https link where the user approves this payment at a payment "
+                                           "service (a Stripe Link spend request's approval_url). The card opens it "
+                                           "on Approve; don't paste it in your reply."},
             "note": {"type": "string",
                      "description": "Optional, short: a code that was applied, the return window."},
         },
@@ -275,6 +285,18 @@ WAITING_NOTE = (
     "Their answer arrives as \"[Hermes HQ order <id>: pay]\" (check the checkout "
     "still shows this total, place the order, say it was placed; if the total differs, don't pay: call order_card "
     "again) or \"[Hermes HQ order <id>: cancel]\" (don't place it; say nothing was charged).")
+
+# 0.9.98: an order whose payment the user approves at a payment service (approve_url). The card's Approve opens that
+# page and answers the card as Pay at the same moment, so the approval may still be pending when Pay arrives.
+APPROVE_NOTE = (
+    "The user now sees this order as a card with Cancel and Approve, which opens your approve_url. Nothing has been "
+    "paid. Don't paste the approval link or repeat the order: say in one short line that it is ready to approve and "
+    "end your reply now: no more tool calls. Your browser is locked in this chat until they tap Approve or Cancel on "
+    "the card. \"[Hermes HQ order <id>: pay]\" means they are approving it at the payment service now: wait until it "
+    "says approved (your watcher, or check its status), then finish the order in that same turn and say in a few "
+    "words that it was placed. When a watcher reports the approval, never answer [SILENT]: finish the order. On "
+    "\"[Hermes HQ order <id>: cancel]\" cancel the pending payment request if you can, don't place the order, and "
+    "say nothing was charged.")
 
 _lock = threading.Lock()
 _asks: dict[str, dict] = {}       # product id -> {session, ask: buy|watch stock|watch price, at}
@@ -675,6 +697,7 @@ def check_order(args) -> tuple[list[str], str, list[str], dict]:
                           "and never write the number.")
     c.text(args, "arrives", "", "arrives")
     c.text(args, "note", "", "order_note")
+    approve = c.url(args, "approve_url", "") if args.get("approve_url") not in (None, "") else ""   # 0.9.98
     # When the card can add it all up (every item priced, the charges listed), it must come to the total, or the card
     # would show sums that don't agree. An item's price may be the line's amount or the price of one: either adds up.
     if total is not None and amounts and items and len(priced) == len(items):
@@ -685,7 +708,7 @@ def check_order(args) -> tuple[list[str], str, list[str], dict]:
                               "the checkout page shows, and list every charge it adds (shipping, tax, fees; a discount "
                               "as a negative amount), or leave `charges` out.")
     new_id = order_id(store, total, currency, lines) if (not c.problems and store and total is not None) else ""
-    return c.problems, new_id, c.long, {"store": store, "total": total, "currency": currency}
+    return c.problems, new_id, c.long, {"store": store, "total": total, "currency": currency, "approve": approve}
 
 
 def _long_words(long: list[str]) -> str:
@@ -970,7 +993,8 @@ def order(args, session_id: str, data_dir: Path) -> str:
     if problems:
         return _failed(problems)
     remember_order(data_dir, session_id, new_id, money["store"], money["total"], money["currency"])
-    return _reply({"order": "waiting", "id": new_id, "note": WAITING_NOTE + _long_words(long)})
+    note = APPROVE_NOTE if money.get("approve") else WAITING_NOTE
+    return _reply({"order": "waiting", "id": new_id, "note": note + _long_words(long)})
 
 
 def register_tool(ctx, data_dir: Callable[[], Path], serves: Callable[[], bool]) -> None:
