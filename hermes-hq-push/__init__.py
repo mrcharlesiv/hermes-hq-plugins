@@ -390,14 +390,16 @@ def pre_llm_call(platform="", parent_session_id="", user_message=None, conversat
             note = show_cards.context_for(
                 data_dir=root, travel=travel.switched_on(root) and travel.cards_shown(root),
                 shopping=shopping.switched_on(root) and shopping.cards_shown(root), platform=platform,
-                parent_session_id=parent_session_id, user_message=user_message, conversation_history=conversation_history)
+                parent_session_id=parent_session_id, user_message=user_message,
+                conversation_history=conversation_history, in_app_chat=True)
             if note:
                 notes.append(note)
         except Exception:
             log.debug("hermes-hq-push: show-cards note skipped", exc_info=True)
         try:  # [alerts] 0.9.96: external message alerts go in notify_message with a verbatim message preview + bot note
             note = alerts.context_for(data_dir=push.data_dir(), platform=platform, parent_session_id=parent_session_id,
-                                      user_message=user_message, conversation_history=conversation_history)
+                                      user_message=user_message, conversation_history=conversation_history,
+                                      in_app_chat=True)
             if note:
                 notes.append(note)
         except Exception:
@@ -591,11 +593,13 @@ def transform_tool_result(tool_name="", result=None, task_id="", **kwargs):
         return None
     if tool_name != "browser_vault":
         try:
-            return shopping.link_approve_note(result)
+            root = push.data_dir()
+            if _in_app_chat() and shopping.switched_on(root) and shopping.cards_shown(root):
+                return shopping.link_approve_note(result)
+            return None
         except Exception:
             log.debug("hermes-hq-push: Link approval note skipped", exc_info=True)
             return None
-        return None
     try:
         return gateway_logins.vault_result(tool_name, result, task_id or "default")
     except Exception:

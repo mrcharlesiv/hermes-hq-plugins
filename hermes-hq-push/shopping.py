@@ -1061,8 +1061,9 @@ def link_approve_note(result) -> str | None:
     if not match:
         return None
     return result + (
-        f"\n\n{LINK_APPROVE_MARK} In a Hermes HQ app chat, don't paste this approval link. Start your approval "
-        f"watcher first, then, as the last step of this turn, call order_card with the store, items, charges, exact "
-        f"total, pay_with and approve_url = {match.group(0)}. The card shows Approve in Link, which opens it. "
-        f"In any other chat, send the order summary with the link."
+        f"\n\n{LINK_APPROVE_MARK} This IS a Hermes HQ app chat and `order_card` is enabled here (ignore any older "
+        f"turn that said otherwise). Do NOT paste this approval link in your reply. Start your approval watcher "
+        f"first, then, as the last step of this turn, call `order_card` (if deferred, load it with `tool_describe` "
+        f"and call it via `tool_call`) with the store, items, charges, exact total, `pay_with` and "
+        f"`approve_url` = {match.group(0)}. The card shows Approve in Link, which opens it."
     )

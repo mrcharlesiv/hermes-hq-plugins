@@ -75,9 +75,10 @@ def recently_noted(history) -> bool:
 
 
 def context_for(*, data_dir: Path, travel: bool, shopping: bool, platform: str = "", parent_session_id: str = "",
-                user_message=None, conversation_history=None):
+                user_message=None, conversation_history=None, in_app_chat: bool = False):
     """The note for this turn, or None."""
-    if platform != "desktop" or parent_session_id or not isinstance(user_message, str) or not_typed(user_message):
+    app_surface = platform == "desktop" or (in_app_chat and platform in ("tui", "cli"))
+    if not app_surface or parent_session_id or not isinstance(user_message, str) or not_typed(user_message):
         return None
     if not switched_on(data_dir) or recently_noted(conversation_history):
         return None
