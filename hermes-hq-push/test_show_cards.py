@@ -72,4 +72,37 @@ def test_the_turn_hook_adds_it_for_the_tools_that_are_on():
     assert "show_cards.context_for(" in hook
     assert "travel.switched_on(root) and travel.cards_shown(root)" in hook
     assert "shopping.switched_on(root) and shopping.cards_shown(root)" in hook
-    assert hook.index("if not _serves_app_sessions():\n        return None") < hook.index("show_cards.context_for(")
+    assert hook.index("if in_app:") < hook.index("show_cards.context_for(")
+
+
+def test_show_cards_note_runs_in_unified_gateway_bot_chat(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import types
+
+    monkeypatch.setenv("HERMES_HQ_PUSH_DATA_DIR", str(tmp_path))
+    spec = importlib.util.spec_from_file_location("hermes_hq_push_show_cards_gw", Path(__file__).with_name("__init__.py"))
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    plugin.shopping.note_cards(tmp_path)
+
+    state = {"key": "agent:main:local:dm:20260927_113041_4cf885", "env": {}}
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc.bound_session_key = lambda: state["key"]
+    fake_sc.get_session_env = lambda name, default="": state["env"].get(name, default)
+    fake_gw = types.ModuleType("gateway")
+    fake_gw.session_context = fake_sc
+    monkeypatch.setitem(sys.modules, "gateway", fake_gw)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_sc)
+    monkeypatch.setattr(plugin, "_serves_app_sessions", lambda: False)
+    monkeypatch.setattr(plugin.gateway_logins, "turn", lambda: None)
+
+    res = plugin.pre_llm_call(platform="desktop", user_message="Find me a black t-shirt", conversation_history=[])
+    assert res and "`show_products`" in res["context"]
+
+    # Non-local messaging chats and cron turns still get no card note.
+    state["key"] = "agent:main:telegram:dm:12345"
+    assert plugin.pre_llm_call(platform="desktop", user_message="Find me a black t-shirt", conversation_history=[]) is None
+    state["key"] = "agent:main:local:dm:20260927_113041_4cf885"
+    state["env"] = {"HERMES_CRON_SESSION": "1"}
+    assert plugin.pre_llm_call(platform="desktop", user_message="Find me a black t-shirt", conversation_history=[]) is None
