@@ -667,7 +667,8 @@ def test_link_approval_link_in_a_tool_result_gets_the_order_card_note():
     out = 'approval_url: "https://app.link.com/activity/approve/lsrq_test123"\ninstruction: Present the approval_url'
     noted = shopping.link_approve_note(out)
     assert noted.startswith(out)
-    assert "order_card" in noted and "approve_url = https://app.link.com/activity/approve/lsrq_test123" in noted
+    assert "`order_card`" in noted and "`approve_url` = https://app.link.com/activity/approve/lsrq_test123" in noted
+    assert "This IS a Hermes HQ app chat" in noted and "In any other chat" not in noted
     assert shopping.link_approve_note(noted) is None                       # once
     assert shopping.link_approve_note("https://app.link.com/activity") is None
     assert shopping.link_approve_note("https://example.com/activity/approve/x") is None
@@ -725,11 +726,18 @@ def test_order_draft_and_travel_cards_work_in_unified_gateway_bot_chat(tmp_path,
     dup = addon.pre_llm_call(user_message=f"[Hermes HQ order {ORDER_ID}: pay]\nApprove in Link.", session_id="s-gw")
     assert dup and "already answered with Pay" in dup["context"]
 
+    # transform_tool_result injects the unconditional order_card note in gateway Bot Chats, never in Telegram/cron.
+    raw_link = 'APPROVAL_URL: https://app.link.com/activity/approve/lsrq_gw123'
+    gw_noted = addon.transform_tool_result(tool_name="terminal", result=raw_link)
+    assert gw_noted and "This IS a Hermes HQ app chat" in gw_noted
+
     # Telegram and cron turns are still refused.
     state["key"] = "agent:main:telegram:dm:12345"
+    assert addon.transform_tool_result(tool_name="terminal", result=raw_link) is None
     assert json.loads(ctx.tools["order_card"]["handler"](ORDER, session_id="s-tg"))["status"] == "failed"
     assert json.loads(ctx.tools["draft_message"]["handler"](
         {"app": "Slack", "to": "#finance", "body": "Hi Dana, the Q3 numbers are ready to review."}, session_id="s-tg"))["status"] == "failed"
     state["key"] = "agent:main:local:dm:20260927_113041_4cf885"
     state["env"] = {"HERMES_CRON_SESSION": "1"}
+    assert addon.transform_tool_result(tool_name="terminal", result=raw_link) is None
     assert json.loads(ctx.tools["order_card"]["handler"](ORDER, session_id="s-cron"))["status"] == "failed"

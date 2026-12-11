@@ -100,9 +100,14 @@ def test_show_cards_note_runs_in_unified_gateway_bot_chat(tmp_path, monkeypatch)
     res = plugin.pre_llm_call(platform="desktop", user_message="Find me a black t-shirt", conversation_history=[])
     assert res and "`show_products`" in res["context"]
 
+    # Unified gateway Bot Chats run with platform="tui" (SURFACES['tui']): show_cards note must still fire.
+    res_tui = plugin.pre_llm_call(platform="tui", user_message="Find me a tan t-shirt", conversation_history=[])
+    assert res_tui and "`show_products`" in res_tui["context"]
+
     # Non-local messaging chats and cron turns still get no card note.
     state["key"] = "agent:main:telegram:dm:12345"
     assert plugin.pre_llm_call(platform="desktop", user_message="Find me a black t-shirt", conversation_history=[]) is None
+    assert plugin.pre_llm_call(platform="tui", user_message="Find me a tan t-shirt", conversation_history=[]) is None
     state["key"] = "agent:main:local:dm:20260927_113041_4cf885"
     state["env"] = {"HERMES_CRON_SESSION": "1"}
     assert plugin.pre_llm_call(platform="desktop", user_message="Find me a black t-shirt", conversation_history=[]) is None
