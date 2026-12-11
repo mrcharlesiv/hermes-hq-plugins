@@ -368,56 +368,61 @@ def pre_llm_call(platform="", parent_session_id="", user_message=None, conversat
             log.debug("hermes-hq-push: job alert note skipped", exc_info=True)
         if job_notes:
             return {"context": " ".join(job_notes)}
-    # Only turns ``hermes serve`` runs: a card asked from a turn the messaging gateway runs in an app chat (another
-    # bot's message, a job's hand-off) can't reach the app and comes back undelivered. [tasks] The same restriction
-    # keeps the Tasks note out of cron runs and hand-offs: only a conversation with the user adds it.
-    if not _serves_app_sessions():
+    # [cards] Card notes (lapsed/duplicate order warnings, show_cards, notify_message) belong in any app chat, whether
+    # served by `hermes serve` or a unified gateway Bot Chat (`_in_app_chat`). `clarify` (ask_cards) and Tasks/Goals
+    # prompts stay scoped to `_serves_app_sessions()` turns.
+    in_app = _in_app_chat()
+    served = _serves_app_sessions()
+    if not in_app and not served:
         return None
-    notes = [shopping_note] if shopping_note else []
-    try:
-        note = ask_cards.context_for(data_dir=push.data_dir(), platform=platform, parent_session_id=parent_session_id,
-                                     user_message=user_message, conversation_history=conversation_history)
-        if note:
-            notes.append(note)
-    except Exception:
-        log.debug("hermes-hq-push: ask-cards note skipped", exc_info=True)
-    try:  # [show-cards] 0.9.87: flights, hotels and products go in their card tools, not in a table (show_cards.py)
-        root = push.data_dir()
-        note = show_cards.context_for(
-            data_dir=root, travel=travel.switched_on(root) and travel.cards_shown(root),
-            shopping=shopping.switched_on(root) and shopping.cards_shown(root), platform=platform,
-            parent_session_id=parent_session_id, user_message=user_message, conversation_history=conversation_history)
-        if note:
-            notes.append(note)
-    except Exception:
-        log.debug("hermes-hq-push: show-cards note skipped", exc_info=True)
-    try:  # [alerts] 0.9.96: external message alerts go in notify_message with a verbatim message preview + bot note
-        note = alerts.context_for(data_dir=push.data_dir(), platform=platform, parent_session_id=parent_session_id,
-                                  user_message=user_message, conversation_history=conversation_history)
-        if note:
-            notes.append(note)
-    except Exception:
-        log.debug("hermes-hq-push: alert-cards note skipped", exc_info=True)
-    try:
-        note = tasks.context_for(store=_tasks_store(), profile=_profile(), platform=platform,
-                                 parent_session_id=parent_session_id, user_message=user_message,
-                                 conversation_history=conversation_history, session_id=str(session_id or ""))
-        if note:
-            notes.append(note)
-    except Exception:
-        log.debug("hermes-hq-push: tasks note skipped", exc_info=True)
-    try:  # [goals] 0.9.66: the person's goals by name and why; in a goal's own chat, its brief and the lead's duties
-        note = goals.context_for(store=_tasks_store(), profile=_profile(), platform=platform,
-                                 parent_session_id=parent_session_id, user_message=user_message,
-                                 conversation_history=conversation_history, session_id=str(session_id or ""))
-        if note:
-            notes.append(note)
-    except Exception:
-        log.debug("hermes-hq-push: goals note skipped", exc_info=True)
-    try:  # [tasks] 0.9.47: an answer in a task's own chat starts it moving again (after the note read its question)
-        tasks.answer_started(_tasks_store(), str(session_id or ""), platform=platform, user_message=user_message)
-    except Exception:
-        log.debug("hermes-hq-push: tasks answer not noted", exc_info=True)
+    notes = [shopping_note] if (in_app and shopping_note) else []
+    if served:
+        try:
+            note = ask_cards.context_for(data_dir=push.data_dir(), platform=platform, parent_session_id=parent_session_id,
+                                         user_message=user_message, conversation_history=conversation_history)
+            if note:
+                notes.append(note)
+        except Exception:
+            log.debug("hermes-hq-push: ask-cards note skipped", exc_info=True)
+    if in_app:
+        try:  # [show-cards] 0.9.87: flights, hotels and products go in their card tools, not in a table (show_cards.py)
+            root = push.data_dir()
+            note = show_cards.context_for(
+                data_dir=root, travel=travel.switched_on(root) and travel.cards_shown(root),
+                shopping=shopping.switched_on(root) and shopping.cards_shown(root), platform=platform,
+                parent_session_id=parent_session_id, user_message=user_message, conversation_history=conversation_history)
+            if note:
+                notes.append(note)
+        except Exception:
+            log.debug("hermes-hq-push: show-cards note skipped", exc_info=True)
+        try:  # [alerts] 0.9.96: external message alerts go in notify_message with a verbatim message preview + bot note
+            note = alerts.context_for(data_dir=push.data_dir(), platform=platform, parent_session_id=parent_session_id,
+                                      user_message=user_message, conversation_history=conversation_history)
+            if note:
+                notes.append(note)
+        except Exception:
+            log.debug("hermes-hq-push: alert-cards note skipped", exc_info=True)
+    if served:
+        try:
+            note = tasks.context_for(store=_tasks_store(), profile=_profile(), platform=platform,
+                                     parent_session_id=parent_session_id, user_message=user_message,
+                                     conversation_history=conversation_history, session_id=str(session_id or ""))
+            if note:
+                notes.append(note)
+        except Exception:
+            log.debug("hermes-hq-push: tasks note skipped", exc_info=True)
+        try:  # [goals] 0.9.66: the person's goals by name and why; in a goal's own chat, its brief and the lead's duties
+            note = goals.context_for(store=_tasks_store(), profile=_profile(), platform=platform,
+                                     parent_session_id=parent_session_id, user_message=user_message,
+                                     conversation_history=conversation_history, session_id=str(session_id or ""))
+            if note:
+                notes.append(note)
+        except Exception:
+            log.debug("hermes-hq-push: goals note skipped", exc_info=True)
+        try:  # [tasks] 0.9.47: an answer in a task's own chat starts it moving again (after the note read its question)
+            tasks.answer_started(_tasks_store(), str(session_id or ""), platform=platform, user_message=user_message)
+        except Exception:
+            log.debug("hermes-hq-push: tasks answer not noted", exc_info=True)
     return {"context": " ".join(notes)} if notes else None
 
 
@@ -990,14 +995,15 @@ def _goals_notify(goal: dict, offer: dict, profile: str) -> None:
 
 def _draft_tool(ctx):
     try:
-        drafts.register_tool(ctx, push.data_dir, _serves_app_sessions)
+        drafts.register_tool(ctx, push.data_dir, _in_app_chat)
     except Exception:
         log.warning("hermes-hq-push: draft_message tool not registered", exc_info=True)
 
 
 def _in_app_chat() -> bool:
-    """[asks] / [alerts] This turn's chat is one the app shows: a `hermes serve` turn, or a turn the messaging gateway
-    or managed worker runs in a local app chat (e.g. a job's report handed to a Bot Chat), whose calls the chat keeps."""
+    """This turn's chat is one the app shows: a `hermes serve` turn, or a turn the messaging gateway or managed
+    worker runs in a local app chat (e.g. a unified gateway Bot Chat, or a job's report handed to a Bot Chat),
+    whose tool calls the chat keeps."""
     try:
         from gateway.session_context import bound_session_key, get_session_env
         if get_session_env("HERMES_CRON_SESSION"):
@@ -1033,14 +1039,14 @@ def _alert_tool(ctx):
 
 def _shopping_tools(ctx):
     try:
-        shopping.register_tool(ctx, push.data_dir, _serves_app_sessions)
+        shopping.register_tool(ctx, push.data_dir, _in_app_chat)
     except Exception:
         log.warning("hermes-hq-push: shopping tools not registered", exc_info=True)
 
 
 def _travel_tools(ctx):
     try:
-        travel.register_tool(ctx, push.data_dir, _serves_app_sessions)
+        travel.register_tool(ctx, push.data_dir, _in_app_chat)
     except Exception:
         log.warning("hermes-hq-push: travel tools not registered", exc_info=True)
 

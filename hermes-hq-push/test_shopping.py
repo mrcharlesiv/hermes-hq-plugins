@@ -672,3 +672,64 @@ def test_link_approval_link_in_a_tool_result_gets_the_order_card_note():
     assert shopping.link_approve_note("https://app.link.com/activity") is None
     assert shopping.link_approve_note("https://example.com/activity/approve/x") is None
     assert shopping.link_approve_note({"url": "https://app.link.com/activity/approve/lsrq_test123"}) is None
+
+
+def test_order_draft_and_travel_cards_work_in_unified_gateway_bot_chat(tmp_path, monkeypatch):
+    """Unified gateway Bot Chats run outside `hermes serve` (`_serves_app_sessions() == False`), with
+    `bound_session_key() == 'agent:<profile>:local:dm:<chat>'`. Order, draft and travel cards must work there,
+    while Telegram/cron turns remain refused."""
+    import importlib.util
+    import sys
+    import types
+
+    monkeypatch.setenv("HERMES_HQ_PUSH_DATA_DIR", str(tmp_path))
+    spec = importlib.util.spec_from_file_location("hq_push_gateway_cards_test", HERE / "__init__.py")
+    addon = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(addon)
+
+    state = {"key": "agent:main:local:dm:20260927_113041_4cf885", "env": {}}
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc.bound_session_key = lambda: state["key"]
+    fake_sc.get_session_env = lambda name, default="": state["env"].get(name, default)
+    fake_gw = types.ModuleType("gateway")
+    fake_gw.session_context = fake_sc
+    monkeypatch.setitem(sys.modules, "gateway", fake_gw)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_sc)
+    monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
+    monkeypatch.setattr(addon, "_serves_app_sessions", lambda: False)
+    monkeypatch.setattr(addon.gateway_logins, "turn", lambda: None)
+
+    ctx = Ctx()
+    addon._shopping_tools(ctx)
+    addon._draft_tool(ctx)
+    addon._travel_tools(ctx)
+    shopping.note_cards(tmp_path)
+    addon.drafts.note_cards(tmp_path)
+    addon.travel.note_cards(tmp_path)
+
+    # Local gateway Bot Chat: order_card (with approve_url), draft_message, and show_flights all succeed.
+    order_res = json.loads(ctx.tools["order_card"]["handler"]({**ORDER, "approve_url": APPROVE}, session_id="s-gw"))
+    assert order_res["order"] == "waiting" and order_res["id"] == ORDER_ID
+    draft_res = json.loads(ctx.tools["draft_message"]["handler"](
+        {"app": "Slack", "to": "#finance", "body": "Hi Dana, the Q3 numbers are ready to review."}, session_id="s-gw"))
+    assert draft_res.get("status") != "failed" and draft_res.get("draft") == "waiting"
+    flight_res = json.loads(ctx.tools["show_flights"]["handler"](
+        {"flights": [{"airline": "Example Air", "origin": "SFO", "destination": "JFK",
+                      "depart_time": "Fri Mar 6, 8:05 AM", "arrive_time": "4:40 PM", "duration": "5h 35m",
+                      "stops": 0, "price": 412.5, "currency": "USD", "url": "https://example.com/flights/ex123"}]},
+        session_id="s-gw"))
+    assert flight_res.get("flights") == "shown", flight_res
+
+    # Paying an already-paid order card in pre_llm_call still surfaces the safety warning in gateway Bot Chats.
+    assert addon.pre_llm_call(user_message=f"[Hermes HQ order {ORDER_ID}: pay]\nApprove in Link.", session_id="s-gw") is None
+    dup = addon.pre_llm_call(user_message=f"[Hermes HQ order {ORDER_ID}: pay]\nApprove in Link.", session_id="s-gw")
+    assert dup and "already answered with Pay" in dup["context"]
+
+    # Telegram and cron turns are still refused.
+    state["key"] = "agent:main:telegram:dm:12345"
+    assert json.loads(ctx.tools["order_card"]["handler"](ORDER, session_id="s-tg"))["status"] == "failed"
+    assert json.loads(ctx.tools["draft_message"]["handler"](
+        {"app": "Slack", "to": "#finance", "body": "Hi Dana, the Q3 numbers are ready to review."}, session_id="s-tg"))["status"] == "failed"
+    state["key"] = "agent:main:local:dm:20260927_113041_4cf885"
+    state["env"] = {"HERMES_CRON_SESSION": "1"}
+    assert json.loads(ctx.tools["order_card"]["handler"](ORDER, session_id="s-cron"))["status"] == "failed"
