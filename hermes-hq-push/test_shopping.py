@@ -661,6 +661,7 @@ def test_the_schema_offers_approve_url():
     props = shopping.ORDER_SCHEMA["parameters"]["properties"]
     assert "approve_url" in props and "approve_url" not in shopping.ORDER_SCHEMA["parameters"]["required"]
     assert "approve_url" in shopping.ORDER_SCHEMA["description"]
+    assert "other colors, styles, finishes, models or variants" in shopping.PRODUCTS_SCHEMA["description"]
 
 
 def test_link_approval_link_in_a_tool_result_gets_the_order_card_note():
