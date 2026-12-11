@@ -592,3 +592,39 @@ def test_the_server_refuses_odd_requests(logins, app):
         assert logins.answer(request, poll=0.05) == {"outcome": "undelivered"}
     assert logins.answer({"method": "hello"}) == "approval clarify"
     assert not app.frames_seen
+
+
+def test_a_clarify_context_goes_above_the_question_on_the_card_in_place_of_earlier_prose(logins, gateway, app, listener,
+                                                                                        monkeypatch):
+    # Hermes's clarify request contract takes no extra field, so the bot's `context` is the head of the question text.
+    sid = app.open_chat()
+    seen = []
+    logins.set_context_reader(lambda session: "earlier prose that must not be folded in",
+                              lambda session: seen.append(session) or "Found two environments; I recommend staging.")
+    with job_turn(monkeypatch):
+        logins.note_clarify(gateway.path, BOT_CHAT)
+    clarify_id, sent = ask(gateway.adapter)
+    assert sent.success
+    waiting, box = answer_later(clarify_id)
+    frame = app.frame("clarify")
+    assert frame is not None and seen == [SESSION]
+    assert frame["params"] == {"session_id": sid, "questions": [
+        {"qid": clarify_id, "question": "Found two environments; I recommend staging.\n\nWhich environment?",
+         "choices": ["staging", "production"], "multi_select": False}]}
+    app.answer(frame, {"answers": {clarify_id: "staging"}})
+    waiting.join(10)
+    assert box["value"] == "staging"
+
+
+def test_a_clarify_without_context_keeps_folding_the_bots_earlier_prose_into_the_question(logins, gateway, app,
+                                                                                         listener, monkeypatch):
+    app.open_chat()
+    logins.set_context_reader(lambda session: "Two environments exist.", lambda session: "")
+    with job_turn(monkeypatch):
+        logins.note_clarify(gateway.path, BOT_CHAT)
+    clarify_id, _ = ask(gateway.adapter)
+    waiting, box = answer_later(clarify_id)
+    frame = app.frame("clarify")
+    assert frame["params"]["questions"][0]["question"] == "Two environments exist.\n\nWhich environment?"
+    app.answer(frame, {"answers": {clarify_id: None}})
+    waiting.join(10)
