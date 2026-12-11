@@ -40,11 +40,30 @@ def note(travel: bool, shopping: bool) -> str | None:
         return None
     things = _either([thing for thing, _ in kinds])
     tools = _either([tool for _, tool in kinds])
+    if shopping and travel:
+        options_hint = (
+            " This also applies whenever they ask what other colors, styles, finishes, models, rooms, cabins or "
+            "options exist for something they're buying or booking — don't answer with a text list of names; fetch "
+            "each option's real photo (`web_extract` or page data still works even when an order card has the "
+            "browser locked) and show them as cards right away on the first reply."
+        )
+    elif shopping:
+        options_hint = (
+            " This also applies whenever they ask what other colors, styles, finishes, models or options exist for "
+            "something they're buying — don't answer with a text list of names; fetch each variant's real photo "
+            "(`web_extract` or page data still works even when an order card has the browser locked) and show them "
+            "as cards right away on the first reply."
+        )
+    else:
+        options_hint = (
+            " This also applies whenever they ask what other options, rooms, cabins, airlines or alternatives exist "
+            "— don't answer with a text list of names; show them as cards right away on the first reply."
+        )
     return (
         f"{MARK} this chat draws cards. When you have found {things} for them, show what you found by calling "
         f"{tools} instead of writing a table or a list: they see each one as a card they can tap, with its picture, "
-        "price and buttons. Every product or hotel card needs a real `image` photo URL from the page (check "
-        "`web_extract` markdown image links, `og:image`/JSON-LD, or the browser — never leave `image` out). "
+        f"price and buttons.{options_hint} Every product or hotel card needs a real `image` photo URL from the page "
+        "(check `web_extract` markdown image links, `og:image`/JSON-LD, or the browser — never leave `image` out). "
         "If the tool isn't in your tool list it is a deferred tool: load it with `tool_describe` "
         "and call it through `tool_call`. One you only mention in passing stays plain text, and don't mention this "
         "note.]"

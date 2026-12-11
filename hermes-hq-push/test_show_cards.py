@@ -23,6 +23,7 @@ def test_app_chat_gets_the_note_naming_every_card_tool(tmp_path):
     for tool in ("`show_flights`", "`show_hotels`", "`show_products`", "`tool_describe`", "`tool_call`"):
         assert tool in text
     assert "found flights, hotels or products for them" in text and "instead of writing a table" in text
+    assert "other colors, styles, finishes, models" in text and "first reply" in text
 
 
 def test_names_only_the_tools_that_exist_here(tmp_path):
