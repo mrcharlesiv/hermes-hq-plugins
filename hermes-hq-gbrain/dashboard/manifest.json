@@ -3,7 +3,7 @@
   "label": "GBrain",
   "description": "Browse, search and recall from your local GBrain knowledge graph right inside Hermes HQ.",
   "icon": "Brain",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "tab": {
     "path": "/gbrain",
     "position": "after:sessions"

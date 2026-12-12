@@ -1,9 +1,9 @@
 name: hermes-hq-gbrain
-version: "0.1.0-beta.1"
+version: "0.1.0-beta.2"
 manifest_version: 2
 kind: standalone
 label: "GBrain (Beta)"
-description: "Browse, search and recall from your local GBrain knowledge graph right inside Hermes HQ, and give your bots read-only (or opt-in read/write) access to your brain pages and facts. Runs locally through the gbrain CLI with no shell. Disclosure — Reads your local GBrain database when you browse or when a bot queries it; bot writes and automatic 1:1 recall are off until you turn them on. Nothing is sent anywhere except to the model your bot already uses."
+description: "Search GBrain, follow connected pages and save facts in Hermes HQ. Requires the GBrain CLI on the bot’s host. Disclosure — Bot reads start on and results go to its model. GBrain may use its configured providers for search, embeddings and sync. Bot writes and automatic recall start off."
 author: Hermes HQ
 license: MIT
 requires_hermes: ">=0.22"
@@ -20,8 +20,8 @@ config_schema:
   enabled:
     type: bool
     default: true
-    label: "Enable GBrain"
-    description: "When off, GBrain tools are hidden and automatic recall does not run."
+    label: "Allow bots to read"
+    description: "When off, this bot cannot use GBrain tools or auto-recall. You can still open GBrain in HQ."
   allow_writes:
     type: bool
     default: false
@@ -31,7 +31,7 @@ config_schema:
     type: bool
     default: false
     label: "Auto-recall facts in 1:1 chats"
-    description: "Off by default. Quietly pulls up to a few matching GBrain facts into your private 1:1 chats with this bot. Never runs in group chats or scheduled jobs."
+    description: "Off by default. Quietly pulls up to a few matching shared facts into your private 1:1 chats with this bot. Never runs in group chats or scheduled jobs."
   gbrain_bin:
     type: str
     default: ""
@@ -43,7 +43,7 @@ config_schema:
     default: ""
     advanced: true
     label: "Brain directory override"
-    description: "Optional GBRAIN_DIR override if your brain is not at the default location."
+    description: "Optional absolute path to the directory containing .gbrain (GBRAIN_HOME)."
   max_results:
     type: int
     default: 8

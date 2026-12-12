@@ -2,6 +2,15 @@
 
 What changed in hermes-hq-proactive, newest first. What it does today is in [README.md](README.md).
 
+## 0.8.0-beta.4
+
+- GBrain check-ins now use the page snippets returned by GBrain’s keyword search. They skip private fact results.
+- Turning off the source also blocks GBrain tools in check-ins. You can revoke access even after removing the CLI.
+
+## 0.8.0-beta.3
+
+- Added **GBrain Knowledge Base** under **What It May Read**. This read-only source is off by default.
+
 ## 0.8.0-beta.2
 
 - **A card past its expiry reads as expired** in `GET /tasks/states` even before the next sweep marks it, so the app draws it without Start.

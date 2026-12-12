@@ -61,6 +61,7 @@ class FenceConfig:
     not_allowed: frozenset[str] = frozenset()
     # Optional runtime lookup `(server, tool) -> Optional[bool]` from Hermes MCP readOnlyHint metadata.
     mcp_read_only_lookup: Optional[Callable[[str, str], Optional[bool]]] = None
+    gbrain_enabled: bool = False
 
 
 # Exact-name hard denies: shell, file mutation, messaging, cron mutation, browser control,
@@ -350,6 +351,15 @@ def check(
     # 2. Explicit per-config overrides and our own plugin tools.
     if name in cfg.not_allowed:
         return Verdict(False, f"'{name}' is not for {run}. Tell the user what you found instead.")
+
+    # The packet's source switch also covers direct tool calls, including
+    # connector aliases and a gbrain CLI request made during the check-in.
+    if ("gbrain" in tokens(name) or
+            (low == "proactive_cli_read" and str((args or {}).get("program", "")).strip().lower() == "gbrain")):
+        if not cfg.gbrain_enabled:
+            return Verdict(False, "GBrain is turned off for Proactivity.")
+        if low != "proactive_cli_read" and not read_like(name):
+            return Verdict(False, "Proactivity can only read GBrain.")
 
     if name.startswith("proactive_"):
         if name == "proactive_task_deck":

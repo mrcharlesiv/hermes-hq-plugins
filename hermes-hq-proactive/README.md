@@ -69,6 +69,7 @@ The basic settings are the ones in the app and on Hermes's own settings screen. 
 | Quiet hours (`quiet_start`, `quiet_end`) | 22:00–08:00 | Extra nudges wait until quiet hours end, heads-ups are skipped, and the hourly scan uses no model. A check-in set inside quiet hours still posts at its time. |
 | **Where It Tells You** (`finds_go_to`) | the chat | The chat; **Tasks › Ideas** in the Hermes HQ app (needs the `hermes-hq-push` add-on); or **Only on the Proactivity page**, which posts nothing in chat at all, not even check-ins. A place that is not there falls back to the next one, and the app shows where finds really go. |
 | Read connected apps (`scout_tools_enabled`) | on | Check-ins and heads-ups read this bot's connected calendar, mail, Slack, Notion and docs, strictly read-only. |
+| GBrain Knowledge Base (`gbrain_enabled`) | off | Look up people, projects and companies in [GBrain](../hermes-hq-gbrain/README.md) during check-ins. Requires the GBrain CLI on the bot’s host. |
 | Main bot reads your other bots (`watch_all_bots`) | on | See [What it reads](#what-it-reads). |
 | Watch For / Leave Alone (`focus_note`, `skip_note`) | empty | In your own words. |
 | **Put Overdue Items First** (Advanced; `autonomy_mode: full`) | off | Something past its date is marked **Time-sensitive** and comes first. Never during quiet hours. |
@@ -102,6 +103,7 @@ Most settings changed in the app are also written to Hermes's `config.yaml`, and
 - **Your Hermes HQ tasks and Tasks › Ideas,** read-only, so it never repeats what is already on your list.
 - **On your main bot, your other bots** (16 at most, unless you name some): what each said after its own scheduled jobs that you have not answered, and its tasks waiting on you. The hourly scan also reads new messages in your 1:1 chats with up to 6 of them, to keep their open items current. **Main bot reads your other bots** turns this off; a bot that is not the main one reads only the bots you name for it.
 - **With Read Mail and Calendar Directly on:** read-only `gh`, `gws` and `spark` commands.
+- **With GBrain Knowledge Base on** under **What It May Read**, check-ins use keyword searches for up to two topics from open items, upcoming events or tasks. The switch also controls access to GBrain tools during check-ins. This permission is independent of the GBrain plugin’s automatic recall for ordinary chats.
 
 Secrets (passwords, keys, codes) are masked before any text reaches a model. What it reads goes only to the model your bot already uses, or to the small model you set for the hourly scan.
 

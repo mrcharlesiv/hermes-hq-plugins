@@ -3,7 +3,7 @@
   "label": "Proactivity",
   "description": "Proactivity lets your bot keep an eye on what you’ve left open (replies you owe, deadlines, trips) and tell you in its chat. It only reads; it never sends, books or changes anything for you.",
   "icon": "Sparkles",
-  "version": "0.8.0-beta.3",
+  "version": "0.8.0-beta.4",
   "tab": {
     "path": "/proactive",
     "position": "after:sessions"
