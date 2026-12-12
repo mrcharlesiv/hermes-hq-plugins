@@ -857,13 +857,17 @@ _noted: dict[str, tuple[dict, frozenset, float]] = {}   # session key → (where
 _noted_lock = threading.Lock()
 _forwarded: set[str] = set()
 _context_reader = None
+_clarify_context_reader = None
 
 
-def set_context_reader(reader) -> None:
+def set_context_reader(reader, clarify_context_reader=None) -> None:
     """Register ``show_first.take_gateway_context`` so a clarify forwarded from a gateway producer turn (which never
-    streams interim assistant bubbles to the app) includes the explanation the bot wrote just before calling clarify."""
-    global _context_reader
+    streams interim assistant bubbles to the app) includes the explanation the bot wrote just before calling clarify.
+    ``clarify_context_reader`` (``show_first.take_clarify_context``) hands over the ``context`` argument of the bot's
+    clarify call, which then goes above the question instead of that prose."""
+    global _context_reader, _clarify_context_reader
     _context_reader = reader
+    _clarify_context_reader = clarify_context_reader
 NOTE_TTL = 600.0
 # Kept as short as Hermes keeps them: an approval card as long as the approval waits, a question as long as clarify.
 LONGEST = 86400.0
@@ -1186,13 +1190,21 @@ def _forward_clarify(adapter, path, chat_id, question, choices, clarify_id, sess
     timeout = LONGEST if timeout <= 0 else min(timeout, LONGEST)
     where = kept[0]
     qtext = str(question or "")
-    if callable(_context_reader):
+    # The card's wire params are Hermes's own contract (tui_gateway/contracts: no extra fields), so the bot's words go
+    # in the question text, above the question. Its clarify `context` argument wins over its earlier prose.
+    extra = ""
+    for reader, explicit in ((_clarify_context_reader, True), (_context_reader, False)):
+        if not callable(reader) or extra:
+            continue
         try:
-            extra = str(_context_reader(where["session_id"]) or "").strip()
-            if extra and extra not in qtext and len(extra) + 2 + len(qtext) <= 15500:
-                qtext = f"{extra}\n\n{qtext}" if qtext else extra
+            extra = str(reader(where["session_id"]) or "").strip()
         except Exception:
-            pass
+            extra = ""
+        if extra and explicit:
+            extra = extra[:max(0, 15500 - len(qtext) - 2)].rstrip()
+    if extra and extra not in qtext and len(extra) + 2 + len(qtext) <= 15500:
+        qtext = f"{extra}\n\n{qtext}" if qtext else extra
+
     params = {"clarify_id": str(clarify_id), "question": qtext,
               "choices": [str(c) for c in choices] if choices else None,
               "multi_select": bool(getattr(pending, "multi_select", False))}

@@ -107,6 +107,23 @@ messages from scheduled jobs or other bots, are left alone. The plugin adds the 
 only; the chat still shows what you typed. To turn it off for every bot on the computer, create an empty file named
 `ask-cards.off` in `~/.hermes/plugin-data/hermes-hq-push/`. It works after `hermes serve` restarts.
 
+Version 0.9.103 says **why a question card was refused** and adds an optional **`context` on `clarify`**. A card is
+held when the bot wrote no visible text in this turn (an explanation from an earlier turn doesn't count, e.g. a turn a
+notification started) or ran tools after its last explanation; the refusal now names which, and tells the bot what to do.
+With `plugins.entries.hermes-hq-push.allow_tool_override: true` in `config.yaml` the plugin re-registers Hermes's own
+`clarify` through the public plugin API (`register_tool(..., override=True)`) with one extra optional string,
+`context`: the bot's explanation (what it found, the options, its recommendation). A non-empty `context` counts as
+the context the guard asks for, unless the person just skipped a card or asked for an explanation. Without that
+setting the plugin logs it once, leaves `clarify` as Hermes ships it, and the refusals ask for a plain chat message.
+Hermes's own `clarify` ignores the extra argument; the plugin adds no transcript message. Where `context` shows:
+only in Hermes HQ. In a question a bot asks from a gateway/job turn the app shows it above the question on the card
+(Hermes's request format has no field for it, so it is the head of the question text); in every chat it is in the
+`clarify` call's arguments in the chat's history (the assistant message's `tool_calls[].function.arguments` JSON,
+`{"questions": [...], "context": "..."}`), which the app can draw above the card. It is not a message in the
+transcript, so other clients (CLI, Telegram, the desktop app) won't show it, and notification text is unchanged. A
+`context` message in Hermes itself would fix that for every client; the plugin should not fake one with private
+internals.
+
 Version 0.9.13 keeps the **Sessions list fast** on a bot that has run many scheduled jobs. To show one page of chats,
 Hermes read the first message of every chat the bot ever had, and each scheduled run is a chat: on a bot with 8,700
 runs whose prompts were long, one list took 2 seconds, and Hermes HQ asks three times per bot on every refresh. The
