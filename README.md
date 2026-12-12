@@ -230,8 +230,10 @@ fits on one line of the Sessions list on an iPhone instead of being cut off. Nam
 Version 0.9.32 adds **Tasks**: a shared to-do list between you and your bots. A task is yours (a bot only ever adds
 a short note to it, never changes it), a bot's own, or split into steps for each of you. A bot can flag its own work
 `prep` to get it ready ahead of time with its `tasks_next_prep` tool — research and drafts only, never sending,
-booking, buying, paying, posting or deleting anything — and tells your phone when its part is `ready` or
-`needs_you`, with the Approve/Deny relay this plugin already sends everything else through. A bot with open prep
+booking, buying, paying, posting or deleting anything — and tells your phone when there is something for you
+now: `ready` for something to look at, or `needs_you` for a decision, approval or action, with the Approve/Deny
+relay this plugin already sends everything else through. A bot waiting only for its own later check or an external
+event keeps the task `open` with `next_check`, not `ready` just because its run ended. A bot with open prep
 work gets its own "Task prep" scheduled job every few hours (`prep_every_hours` in Tasks' settings), removed again
 once it has none left. Quiet hours and a daily cap on prep runs are also in Tasks' settings. Never touches Hermes's
 own Kanban, which stays a bot's separate, private to-do list.
