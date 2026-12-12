@@ -1,1004 +1,623 @@
-/* hermes-hq-gbrain (Beta): browse, search, recall, and manage your local GBrain
- * knowledge graph inside Hermes HQ (iPhone, Mac, Windows) and Hermes Desktop.
- */
+/* GBrain in Hermes HQ and the standalone Hermes dashboard. The host SDK supplies
+ * React and the authenticated, profile-bound transport. No remote assets. */
 (function () {
   "use strict";
 
-  const PLUGIN_NAME = "hermes-hq-gbrain";
-  const API = "/api/plugins/hermes-hq-gbrain";
   const SDK = window.__HERMES_PLUGIN_SDK__;
   if (!SDK || !window.__HERMES_PLUGINS__) return;
+  const { React } = SDK;
+  const { createElement: h, Fragment, useState, useEffect, useRef, useLayoutEffect } = React;
+  const inHQ = !!(window.__HQ_HOST__ || window.__HQ_PAGE__);
+  const readOnly = window.__HQ_PAGE__?.readOnly === true;
+  const plugin = "hermes-hq-gbrain";
+  const tabs = { search: "Search", pages: "Pages", facts: "Facts", setup: "Setup" };
+  const modes = { keyword: "Keyword", hybrid: "Hybrid" };
+  const types = { "": "All", person: "People", company: "Companies", project: "Projects", meeting: "Meetings" };
+  const guide = "https://github.com/garrytan/gbrain#self-hosted";
 
-  const React = SDK.React;
-  const h = React.createElement;
-  const HOOKS = SDK.hooks || {};
-  const useState = HOOKS.useState || React.useState;
-  const useEffect = HOOKS.useEffect || React.useEffect;
-  const useCallback = HOOKS.useCallback || React.useCallback;
-
-  const TABS = [
-    ["search", "Search"],
-    ["pages", "Pages"],
-    ["facts", "Facts"],
-    ["setup", "Setup"],
-  ];
-
-  function apiFetch(path, options) {
-    if (!options) return SDK.fetchJSON(API + path);
-    return SDK.fetchJSON(API + path, options);
-  }
-
-  function BrainGlyph() {
-    return h(
-      "svg",
-      {
-        width: 20,
-        height: 20,
-        viewBox: "0 0 24 24",
-        fill: "none",
-        stroke: "currentColor",
-        strokeWidth: 1.8,
-        strokeLinecap: "round",
-        strokeLinejoin: "round",
-        "aria-hidden": "true",
-      },
-      h("path", { d: "M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-5.04Z" }),
-      h("path", { d: "M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-5.04Z" })
-    );
-  }
-
-  function totalPageCount(stats) {
-    if (!stats || typeof stats !== "object") return null;
-    if (typeof stats.total_pages === "number") return stats.total_pages;
-    if (typeof stats.pages === "number") return stats.pages;
-    if (typeof stats.distinct_slugs === "number") return stats.distinct_slugs;
-    if (Array.isArray(stats.groups)) {
-      return stats.groups.reduce(function (sum, g) {
-        return sum + (typeof g.count === "number" ? g.count : 0);
-      }, 0);
+  async function api(path, method = "GET", body) {
+    if (readOnly && method !== "GET") throw new Error("This connection is read-only.");
+    const options = body === undefined ? { method } : {
+      method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    };
+    const data = await SDK.fetchJSON("/api/plugins/" + plugin + path, options);
+    // CLI errors can arrive in a successful HTTP response, including on /facts.
+    if (!data || data.ok === false ||
+        (path === "/status" && (typeof data.installed !== "boolean" || typeof data.ready !== "boolean"))) {
+      throw new Error(data?.error || "GBrain couldn’t finish this request.");
     }
+    return data;
+  }
+
+  // A result belongs to the submitted filters, never to the text being typed.
+  // Keep the last successful read during a refresh, and ignore late responses.
+  function useRead() {
+    const [state, set] = useState({});
+    const generation = useRef(0);
+    async function load(path, scope) {
+      const id = ++generation.current;
+      set(prev => ({ path, scope, busy: true, data: prev.path === path ? prev.data : null }));
+      try {
+        const data = await api(path);
+        if (id === generation.current) set({ path, scope, data });
+      } catch (error) {
+        if (id === generation.current) {
+          set(prev => ({ ...prev, busy: false, error: error.message || "Couldn’t reach GBrain." }));
+        }
+      }
+    }
+    function reset(next = {}) {
+      ++generation.current;
+      set(next);
+    }
+    return { ...state, load, reset, retry: () => load(state.path, state.scope) };
+  }
+
+  // Lock synchronously, before the next render can disable the control.
+  function useAction() {
+    const lock = useRef(false);
+    const [busy, setBusy] = useState("");
+    const [failure, setFailure] = useState(null);
+    async function run(key, action) {
+      if (lock.current) return;
+      lock.current = true;
+      setFailure(null);
+      setBusy(key);
+      try {
+        await action();
+      } catch (err) {
+        setFailure({ key, text: err.message || "Couldn’t reach GBrain. Check your connection." });
+      } finally {
+        lock.current = false;
+        setBusy("");
+      }
+    }
+    return { busy, failure, run, clearError: () => setFailure(null) };
+  }
+
+  function pageCount(data) {
+    const stats = data.stats;
+    return stats?.total_pages ?? stats?.pages ?? stats?.distinct_slugs;
+  }
+
+  function statusText(data) {
+    const count = pageCount(data);
+    if (typeof count === "number") return "Ready · " + count + (count === 1 ? " page" : " pages");
+    return "Ready";
+  }
+
+  function button(label, onClick, options = {}) {
+    return h("button", {
+      type: "button", className: "hq-gb-btn", onClick, ...options,
+    }, label);
+  }
+
+  function message(text, error = false, retry) {
+    if (!text) return null;
+    return h("div", { role: error ? "alert" : "status", className: "hq-gb-notice" + (error ? " is-error" : "") },
+      h("span", null, text), retry && button("Try Again", retry));
+  }
+
+  function Progress({ text }) {
+    const [slow, setSlow] = useState(false);
+    useEffect(() => {
+      const timer = window.setTimeout(() => setSlow(true), 6000);
+      return () => window.clearTimeout(timer);
+    }, [text]);
+    return h("p", { className: "hq-gb-progress", role: "status" },
+      slow ? text + " Still waiting for the Hermes host." : text);
+  }
+
+  function progress(text) {
+    return h(Progress, { key: text, text });
+  }
+
+  function readState(request, activity) {
+    if (request.busy) return progress(activity);
+    if (request.error) return message(request.error, true, request.retry);
     return null;
   }
 
-  function statusSummary(status) {
-    if (!status) return "Checking local GBrain…";
-    if (!status.installed) return "GBrain CLI not found on this host";
-    if (!status.ready) return status.error || "Installed · database needs setup";
-    const parts = ["Ready"];
-    const pages = totalPageCount(status.stats);
-    if (pages !== null) parts.push(pages + (pages === 1 ? " page" : " pages"));
-    if (status.cli_version) parts.push(status.cli_version);
-    return parts.join(" · ");
+  function Tabs({ tab, onChange }) {
+    function keyDown(e) {
+      const keys = Object.keys(tabs);
+      const index = keys.indexOf(e.currentTarget.dataset.tab);
+      const rtl = getComputedStyle(e.currentTarget).direction === "rtl";
+      let next;
+      if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = keys.length - 1;
+      else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        next = (index + ((e.key === "ArrowRight") !== rtl ? 1 : -1) + keys.length) % keys.length;
+      } else return;
+      e.preventDefault();
+      e.currentTarget.parentElement.children[next].focus();
+      onChange(keys[next]);
+    }
+    return h("div", { className: "hq-gb-tabs", role: "tablist", "aria-label": "GBrain" },
+      Object.entries(tabs).map(([key, label]) => button(label, () => onChange(key), {
+        key, role: "tab", id: "gb-tab-" + key, "data-tab": key, "aria-controls": "gb-content",
+        "aria-selected": key === tab, tabIndex: key === tab ? 0 : -1, onKeyDown: keyDown, className: "hq-gb-tab",
+      })));
   }
 
-  function SettingSwitch(props) {
-    return h(
-      "div",
-      { className: "hq-gb-setting-row" },
-      h(
-        "div",
-        { className: "hq-gb-setting-copy" },
-        h("div", { className: "hq-gb-setting-label" }, props.label),
-        props.description ? h("div", { className: "hq-gb-setting-desc" }, props.description) : null
-      ),
-      h("button", {
-        type: "button",
-        role: "switch",
-        "aria-checked": props.checked ? "true" : "false",
-        "aria-label": props.label,
-        disabled: !!props.busy,
-        className: "hq-gb-switch" + (props.checked ? " is-on" : ""),
-        onClick: function () {
-          props.onChange(!props.checked);
-        },
-      })
-    );
+  function choices(label, options, selected, onChange) {
+    return h("div", { className: "hq-gb-choices", role: "group", "aria-label": label },
+      Object.entries(options).map(([value, title]) => button(title, () => onChange(value), {
+        key: title, className: "hq-gb-chip", "aria-pressed": value === selected,
+      })));
   }
 
-  function PageReaderSheet(props) {
-    const page = props.page;
-    const loading = props.loading;
-    return h(
-      "div",
-      {
-        className: "hq-gb-sheet-backdrop hq-gb-scope",
-        onClick: function (e) {
-          if (e.target === e.currentTarget) props.onClose();
-        },
+  function searchBar(label, value, onChange, action, submit, disabled, extra) {
+    return h("form", {
+      className: "hq-gb-form", role: "search", "aria-label": label,
+      onSubmit(e) { e.preventDefault(); if (!disabled) submit(); },
+    },
+    h("div", { className: "hq-gb-actions" },
+      h("input", {
+        className: "hq-gb-input", type: "search", placeholder: label, "aria-label": label,
+        maxLength: 500, autoComplete: "off", value, onChange: e => onChange(e.target.value),
+      }),
+      button(action, undefined, { type: "submit", disabled, className: "hq-gb-btn is-primary" })),
+    extra);
+  }
+
+  function toggle(key, label, description, checked, disabled, onChange) {
+    return h("div", { className: "hq-gb-setting" },
+      h("div", null, h("strong", null, label),
+        h("p", { className: "hq-gb-detail", id: "gb-info-" + key }, description)),
+      button(null, () => onChange(!checked), {
+        role: "switch", className: "hq-gb-switch", "aria-label": label, "aria-checked": checked,
+        "aria-describedby": "gb-info-" + key, disabled,
+      }));
+  }
+
+  function Meta({ fields }) {
+    const description = fields.filter(Boolean).join(" · ");
+    return description ? h("span", { className: "hq-gb-detail" }, description) : null;
+  }
+
+  function dateLabel(timestamp) {
+    if (!timestamp) return "";
+    const value = new Date(timestamp);
+    if (Number.isNaN(value.getTime())) return "";
+    // GBrain timeline entries at midnight UTC represent a calendar date.
+    const day = /^\d{4}-\d{2}-\d{2}(?:T00:00:00(?:\.0+)?Z)?$/.test(timestamp);
+    return value.toLocaleDateString(undefined, { dateStyle: "medium", timeZone: day ? "UTC" : undefined });
+  }
+
+  // Resolve wiki links against the server's actual graph. Unknown destinations
+  // remain text. No page-supplied HTML, external links or script run here.
+  const wikiLink = /\[\[([^\]\n|]{1,250})(?:\|([^\]\n]{1,250}))?\]\]/g;
+  function wikiText(text) {
+    return text.replace(wikiLink, (_, slug, alias) => alias || slug);
+  }
+
+  function PageText({ text, page, open }) {
+    const links = [...(page.backlinks || []), ...(page.neighbors || [])];
+    const parts = [];
+    let start = 0;
+    for (const match of text.matchAll(wikiLink)) {
+      const [, slug, alias] = match;
+      const target = links.find(link => link.slug === slug);
+      const label = alias || target?.title || slug;
+      parts.push(text.slice(start, match.index), target
+        ? button(label, e => open(target, e.currentTarget), { key: match.index, className: "hq-gb-inline" })
+        : label);
+      start = match.index + match[0].length;
+    }
+    parts.push(text.slice(start));
+    return h("div", { className: "hq-gb-prose" }, parts);
+  }
+
+  function typeLabel(type) {
+    return type && type[0].toUpperCase() + type.slice(1).replaceAll("_", " ");
+  }
+
+  function PageRows({ rows, open }) {
+    return h("div", { className: "hq-gb-list" }, rows.map((page, i) => {
+      const actionable = !!page.slug;
+      return h(actionable ? "button" : "div", {
+        key: i, className: "hq-gb-row",
+        ...(actionable ? { type: "button", onClick: () => open(page) } : {}),
       },
-      h(
-        "div",
-        { className: "hq-gb-sheet", role: "dialog", "aria-label": page ? page.title : "Page" },
-        h(
-          "div",
-          { className: "hq-gb-sheet-head" },
-          h(
-            "div",
-            { className: "hq-gb-head-text" },
-            h("h2", { className: "hq-gb-title" }, loading ? "Loading page…" : (page && page.title) || "Page"),
-            page && page.slug ? h("div", { className: "hq-gb-row-meta" }, page.slug) : null
-          ),
-          h("button", { type: "button", className: "hq-gb-btn", onClick: props.onClose }, "Close")
-        ),
-        props.error ? h("div", { className: "hq-gb-notice is-error" }, props.error) : null,
-        !loading && page
-          ? h(
-              React.Fragment,
-              null,
-              page.tags && page.tags.length
-                ? h(
-                    "div",
-                    { className: "hq-gb-chips" },
-                    page.type ? h("span", { className: "hq-gb-badge" }, page.type) : null,
-                    page.tags.map(function (t) {
-                      return h("span", { key: t, className: "hq-gb-badge" }, "#" + t);
-                    })
-                  )
-                : page.type
-                ? h("div", { className: "hq-gb-chips" }, h("span", { className: "hq-gb-badge" }, page.type))
-                : null,
-              h("div", { className: "hq-gb-section-title" }, "Compiled Truth"),
-              h("pre", { className: "hq-gb-pre" }, page.compiled_truth || page.content || "Empty page."),
-              page.timeline && page.timeline.length
-                ? h(
-                    React.Fragment,
-                    null,
-                    h("div", { className: "hq-gb-section-title" }, "Timeline"),
-                    h(
-                      "div",
-                      { className: "hq-gb-list" },
-                      page.timeline.map(function (item, idx) {
-                        return h(
-                          "div",
-                          { key: idx, className: "hq-gb-card" },
-                          item.date ? h("div", { className: "hq-gb-row-meta" }, item.date) : null,
-                          h("div", { className: "hq-gb-row-snippet" }, item.text)
-                        );
-                      })
-                    )
-                  )
-                : page.timeline_markdown
-                ? h(
-                    React.Fragment,
-                    null,
-                    h("div", { className: "hq-gb-section-title" }, "Timeline"),
-                    h("pre", { className: "hq-gb-pre" }, page.timeline_markdown)
-                  )
-                : null,
-              page.backlinks && page.backlinks.length
-                ? h(
-                    React.Fragment,
-                    null,
-                    h("div", { className: "hq-gb-section-title" }, "Backlinks (" + page.backlinks.length + ")"),
-                    h(
-                      "div",
-                      { className: "hq-gb-chips" },
-                      page.backlinks.map(function (bl) {
-                        return h(
-                          "button",
-                          {
-                            key: bl.slug + ":" + bl.link_type,
-                            type: "button",
-                            className: "hq-gb-chip",
-                            onClick: function () {
-                              props.onOpenSlug(bl.slug);
-                            },
-                          },
-                          bl.title || bl.slug
-                        );
-                      })
-                    )
-                  )
-                : null,
-              page.neighbors && page.neighbors.length
-                ? h(
-                    React.Fragment,
-                    null,
-                    h("div", { className: "hq-gb-section-title" }, "Connected Pages"),
-                    h(
-                      "div",
-                      { className: "hq-gb-chips" },
-                      page.neighbors.map(function (nb) {
-                        return h(
-                          "button",
-                          {
-                            key: nb.slug,
-                            type: "button",
-                            className: "hq-gb-chip",
-                            onClick: function () {
-                              props.onOpenSlug(nb.slug);
-                            },
-                          },
-                          nb.title || nb.slug
-                        );
-                      })
-                    )
-                  )
-                : null
-            )
-          : null
-      )
-    );
+      h("strong", null, page.title || page.slug),
+      h(Meta, { fields: [typeLabel(page.type), page.source_id !== "default" && page.source_id, dateLabel(page.updated_at)] }),
+      page.title && page.title !== page.slug && h("span", { className: "hq-gb-path", dir: "ltr" },
+        h("bdi", null, page.slug)),
+      page.snippet && h("span", { className: actionable ? "hq-gb-snippet" : undefined }, wikiText(page.snippet)));
+    }));
   }
 
-  function RememberSheet(props) {
-    const _fact = useState("");
-    const fact = _fact[0];
-    const setFact = _fact[1];
-    const _entity = useState("");
-    const entity = _entity[0];
-    const setEntity = _entity[1];
-    const _busy = useState(false);
-    const busy = _busy[0];
-    const setBusy = _busy[1];
-    const _err = useState("");
-    const err = _err[0];
-    const setErr = _err[1];
+  function FactRows({ rows }) {
+    return h("div", { className: "hq-gb-list" }, rows.map((f, i) =>
+      h("div", { className: "hq-gb-row", key: f.id || i },
+        h("span", null, f.fact),
+        h(Meta, { fields: [f.entity, f.kind !== "fact" && f.kind, f.provenance, dateLabel(f.created_at),
+          f.visibility === "private" ? "Private" : f.visibility === "world" ? "Shared" : ""] }))));
+  }
 
-    function submit(e) {
-      if (e && e.preventDefault) e.preventDefault();
-      if (!fact.trim() || busy) return;
-      setBusy(true);
-      setErr("");
-      apiFetch("/facts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fact: fact.trim(), entity: entity.trim(), provenance: "Hermes HQ" }),
-      })
-        .then(function () {
-          setBusy(false);
-          props.onSaved();
-        })
-        .catch(function (error) {
-          setBusy(false);
-          setErr((error && error.message) || "Could not save fact.");
-        });
+  // Native modal semantics make the background inert and return keyboard focus
+  // to the opener. The browser handles Escape through the same cancel path.
+  function Sheet({ title, onClose, back, busy, children }) {
+    const dialog = useRef(null);
+    useLayoutEffect(() => {
+      const node = dialog.current;
+      if (!node) return;
+      node.showModal();
+      return () => node.close();
+    }, []);
+    return h("dialog", {
+      className: "hq-gb-sheet", ref: dialog, "aria-labelledby": "gb-sheet-title",
+      onCancel(e) { e.preventDefault(); if (!busy) onClose(); },
+    },
+    h("div", { className: "hq-gb-sheet-head" },
+      back && button("Back", back),
+      h("h2", { id: "gb-sheet-title" }, title),
+      button(busy === undefined ? "Close" : "Cancel", onClose, { disabled: !!busy })),
+    children);
+  }
+
+  function pageLinks(title, links, open) {
+    if (!links?.length) return null;
+    return h("section", null,
+      h("h3", null, title),
+      h("div", { className: "hq-gb-choices" },
+        links.map((item, i) => button(item.title || item.slug, e => open(item, e.currentTarget), {
+          className: "hq-gb-chip", key: i,
+        }))));
+  }
+
+  function pagePath(page) {
+    const path = "/pages/" + page.slug.split("/").map(encodeURIComponent).join("/");
+    return page.source_id ? path + "?source_id=" + encodeURIComponent(page.source_id) : path;
+  }
+
+  function Reader({ selected, onClose }) {
+    const current = useRead();
+    const [history, setHistory] = useState([]);
+    const body = useRef(null);
+    const restore = useRef(null);
+    useEffect(() => { current.load(pagePath(selected), selected.title || selected.slug); }, [selected]);
+    useLayoutEffect(() => {
+      const element = body.current;
+      if (!element) return;
+      const previous = restore.current;
+      restore.current = null;
+      element.scrollTop = previous?.offset || 0;
+      const target = previous && element.querySelectorAll("button")[previous.index];
+      (target || element).focus({ preventScroll: true });
+    }, [current.path]);
+
+    function follow(next, opener) {
+      const container = body.current;
+      setHistory([...history, {
+        path: current.path, scope: current.scope, data: current.data,
+        offset: container?.scrollTop, index: container && [...container.querySelectorAll("button")].indexOf(opener),
+      }]);
+      current.load(pagePath(next), next.title || next.slug);
     }
 
-    return h(
-      "div",
-      {
-        className: "hq-gb-sheet-backdrop hq-gb-scope",
-        onClick: function (e) {
-          if (e.target === e.currentTarget && !busy) props.onClose();
-        },
-      },
-      h(
-        "form",
-        { className: "hq-gb-sheet", onSubmit: submit, role: "dialog", "aria-label": "Remember a Fact" },
-        h(
-          "div",
-          { className: "hq-gb-sheet-head" },
-          h("h2", { className: "hq-gb-title" }, "Remember a Fact"),
-          h("button", { type: "button", className: "hq-gb-btn", disabled: busy, onClick: props.onClose }, "Cancel")
-        ),
-        err ? h("div", { className: "hq-gb-notice is-error" }, err) : null,
-        h("textarea", {
-          className: "hq-gb-textarea",
-          placeholder: "Something durable you want your brain to remember…",
-          value: fact,
-          onChange: function (e) {
-            setFact(e.target.value);
-          },
-        }),
-        h("input", {
-          className: "hq-gb-input",
-          type: "text",
-          placeholder: "Entity (optional, e.g. user, people/alice-example)",
-          value: entity,
-          onChange: function (e) {
-            setEntity(e.target.value);
-          },
-        }),
-        h(
-          "div",
-          { className: "hq-gb-search-bar" },
-          h(
-            "button",
-            { type: "submit", className: "hq-gb-btn is-primary", disabled: busy || !fact.trim() },
-            busy ? "Saving…" : "Save to GBrain"
-          )
-        )
-      )
-    );
+    function goBack() {
+      const previous = history[history.length - 1];
+      setHistory(history.slice(0, -1));
+      restore.current = previous;
+      current.reset({ path: previous.path, scope: previous.scope, data: previous.data });
+    }
+
+    const page = current.data;
+    const truth = page?.compiled_truth ?? page?.content;
+    return h(Sheet, { title: page?.title || current.scope || selected.title || selected.slug, onClose, back: history.length ? goBack : null },
+      h("div", { ref: body, className: "hq-gb-sheet-body", tabIndex: -1 },
+        readState(current, "Opening page…"),
+        page && h(Fragment, null,
+          h(Meta, { fields: [typeLabel(page.type), page.title !== page.slug && page.slug, page.source_id !== "default" && page.source_id, ...(page.tags || []).map(t => "#" + t)] }),
+          page.warnings?.length ? message(page.warnings.join(" "), true, current.retry) : null,
+          truth && h("section", null, h("h3", null, "Compiled Truth"),
+            h(PageText, { text: truth, page, open: follow })),
+          page.facts?.length > 0 && h("section", null, h("h3", null, "Facts"), h(FactRows, { rows: page.facts })),
+          !truth && !page.facts?.length && !page.timeline?.length && !page.timeline_markdown &&
+            h("p", { className: "hq-gb-detail" }, "This page is empty."),
+          page.timeline?.length ? h("section", null, h("h3", null, "Timeline"),
+            page.timeline.map((entry, i) => h("div", { className: "hq-gb-entry", key: i },
+              h(Meta, { fields: [dateLabel(entry.date) || entry.date] }), h(PageText, { text: entry.text || "", page, open: follow }))))
+            : page.timeline_markdown && h("section", null, h("h3", null, "Timeline"),
+              h(PageText, { text: page.timeline_markdown.replace(/^##\s+Timeline\s*/i, ""), page, open: follow })),
+          pageLinks("Backlinks", page.backlinks, follow),
+          pageLinks("Connected Pages", page.neighbors, follow))));
+  }
+
+  function Remember({ onClose, onSaved }) {
+    const [fact, setFact] = useState("");
+    const [entity, setEntity] = useState("");
+    const [shared, setShared] = useState(false);
+    const save = useAction();
+    function submit(e) {
+      e.preventDefault();
+      if (!fact.trim()) return;
+      save.run("save", async () => {
+        const response = await api("/facts", "POST", {
+          fact: fact.trim(), entity: entity.trim(), provenance: "Hermes HQ",
+          visibility: shared ? "world" : "private",
+        });
+        onSaved(response.result);
+      });
+    }
+    return h(Sheet, { title: "Remember a Fact", onClose, busy: !!save.busy },
+      h("form", { className: "hq-gb-sheet-body", onSubmit: submit },
+        h("label", null, "Fact",
+          h("textarea", { className: "hq-gb-input", rows: 4, required: true, value: fact, maxLength: 2000,
+            readOnly: !!save.busy, onChange: e => setFact(e.target.value) })),
+        h("label", null, "Person or topic (optional)",
+          h("input", { className: "hq-gb-input", value: entity, maxLength: 160, placeholder: "e.g. projects/launch",
+            readOnly: !!save.busy, onChange: e => setEntity(e.target.value) })),
+        toggle("share", "Share with connected agents", "People with access to this database can see private facts. Sharing also lets connected agents recall this fact.",
+          shared, !!save.busy, setShared),
+        message(save.failure?.text, true),
+        save.busy && progress("Saving fact…"),
+        button("Save to GBrain", undefined, { className: "hq-gb-btn is-primary", type: "submit",
+          disabled: !!save.busy || !fact.trim() })));
+  }
+
+  function SetupCommand({ command, label }) {
+    const code = useRef(null);
+    const [feedback, setFeedback] = useState("");
+    async function copy() {
+      try {
+        await window.navigator.clipboard.writeText(command);
+        setFeedback("Copied.");
+      } catch {
+        // Custom URL schemes can lack clipboard access. Leave the exact command
+        // selected and explain the next step instead of claiming it was copied.
+        window.getSelection()?.selectAllChildren(code.current);
+        setFeedback("Copy the selected command.");
+      }
+    }
+    return h("div", { className: "hq-gb-command" },
+      h("code", { dir: "ltr", ref: code }, command),
+      button("Copy", copy, { "aria-label": label }),
+      feedback && h("span", { className: "hq-gb-detail", role: "status" }, feedback));
+  }
+
+  function SetupGuide({ installed, error, reload, busy }) {
+    return h("div", { className: "hq-gb-card" },
+      h("h2", null, installed ? "Connect your GBrain database" : "Set up GBrain on your Hermes host"),
+      installed
+        ? h(Fragment, null, message(error || "GBrain couldn’t open the database.", true),
+          h("p", null, "If you already use GBrain, check its configuration on the computer running Hermes."))
+        : h(Fragment, null,
+          h("p", null, "The plugin is active. Install GBrain on the computer running Hermes, using Bun and the same user account as Hermes."),
+          h(SetupCommand, { label: "Copy install command", command: "bun install -g github:garrytan/gbrain#stable" }),
+          h("p", { className: "hq-gb-detail" }, "Use the GitHub release. The npm package named gbrain is unrelated.")),
+      h("p", null, "If you’re starting a new database, run this once to use local storage without an API key."),
+      h(SetupCommand, { label: "Copy database command", command: "gbrain init --pglite --no-embedding" }),
+      h("div", { className: "hq-gb-actions" },
+        button("Check Again", reload, { disabled: busy, className: "hq-gb-btn is-primary" }),
+        h("a", { href: guide, rel: "noreferrer", target: "_blank" }, "GBrain setup guide")));
+  }
+
+  function Health({ data }) {
+    if (!data) return null;
+    const issues = (data.checks || []).filter(check => check.status === "fail" || check.status === "warn");
+    return h("div", { role: "status" },
+      h("strong", null, data.score != null ? "Health score " + data.score : "Health check complete"),
+      issues.map((issue, i) => h("p", { key: i }, [issue.name, issue.message].filter(Boolean).join(" · "))));
+  }
+
+  function Setup({ status, checking, reload, action, update, sync, doctor, notice }) {
+    const settings = status.settings;
+    const busy = !!action.busy || checking;
+    const enabled = settings?.enabled === true;
+    const [confirmSync, setConfirmSync] = useState(false);
+    return h(Fragment, null,
+      h("div", { className: "hq-gb-card" },
+        h("h2", null, "Database"),
+        h(Meta, { fields: [statusText(status), status.engine?.effective_engine || status.engine?.engine, status.cli_version] }),
+        h("div", { className: "hq-gb-actions" },
+          button("Check Connection", reload, { disabled: busy }),
+          button("Run Health Check", doctor.retry, { disabled: busy || doctor.busy }),
+          !readOnly && !confirmSync && button("Sync Now", () => setConfirmSync(true), { disabled: busy })),
+        confirmSync && h(Fragment, null,
+          h("p", null, "Sync updates your database from its Git sources. A local database without Git sources doesn’t need syncing."),
+          h("div", { className: "hq-gb-actions" }, button("Cancel", () => setConfirmSync(false)),
+            button("Sync Sources", () => { setConfirmSync(false); sync(); }, { disabled: busy, className: "hq-gb-btn is-primary" }))),
+        readState(doctor, "Checking GBrain…"),
+        h(Health, { data: doctor.data }),
+        action.busy === "sync" && progress("Syncing sources…"),
+        action.busy !== "settings" && message(notice),
+        action.failure?.key === "sync" && message(action.failure.text, true)),
+      settings && h("div", { className: "hq-gb-card" },
+        h("h2", null, "Bot Access"),
+        h("p", { className: "hq-gb-detail" }, "These settings apply to this bot. Bots connected to the same GBrain database share its contents."),
+        toggle("enabled", "Allow bots to read", "This bot can search pages and recall shared facts. Turning this off also turns off writes and auto-recall.",
+          enabled, busy || readOnly, on => update(on ? { enabled: true } : { enabled: false, allow_writes: false, auto_recall: false })),
+        toggle("allow_writes", "Allow bots to write", "This bot can save facts and create or replace pages." +
+          (readOnly ? "" : " You can save a fact yourself with this off."),
+          enabled && !!settings.allow_writes, !enabled || busy || readOnly, on => update({ allow_writes: on })),
+        toggle("auto_recall", "Auto-recall in 1:1 chats", "Add relevant shared facts to the context sent to the bot’s model in private chats.",
+          enabled && !!settings.auto_recall, !enabled || busy || readOnly, on => update({ auto_recall: on })),
+        action.busy === "settings" && progress("Saving bot access…"),
+        action.failure?.key === "settings" && message(action.failure.text, true)),
+      h("div", { className: "hq-gb-card" },
+        h("h2", null, "Proactivity"),
+        h("p", null, "Check-ins can read GBrain separately. To allow this in Hermes HQ, go to Settings → Proactivity (Beta) → What It May Read → GBrain Knowledge Base.")));
   }
 
   function GBrainPage() {
-    const _status = useState(null);
-    const status = _status[0];
-    const setStatus = _status[1];
-    const _loadErr = useState("");
-    const loadErr = _loadErr[0];
-    const setLoadErr = _loadErr[1];
-    const _tab = useState("search");
-    const tab = _tab[0];
-    const setTab = _tab[1];
+    const status = useRead();
+    const recent = useRead();
+    const pages = useRead();
+    const search = useRead();
+    const facts = useRead();
+    const doctor = useRead();
+    const action = useAction();
+    const [tab, setTab] = useState("search");
+    const [query, setQuery] = useState("");
+    const [mode, setMode] = useState("keyword");
+    const [pageQuery, setPageQuery] = useState("");
+    const [type, setType] = useState("");
+    const [question, setQuestion] = useState("");
+    const [selected, openPage] = useState(null);
+    const [remember, setRemember] = useState(false);
+    const [savedNotice, setSavedNotice] = useState("");
+    const [syncNotice, setSyncNotice] = useState("");
+    const ready = status.data?.installed && status.data.ready;
+    const showRecent = ready && tab === "search" && !search.path && pageCount(status.data) > 0;
+    const canSave = !readOnly && status.data?.supports_private_facts === true;
+    const reload = () => status.load("/status");
 
-    // Search state
-    const _query = useState("");
-    const query = _query[0];
-    const setQuery = _query[1];
-    const _mode = useState("hybrid");
-    const mode = _mode[0];
-    const setMode = _mode[1];
-    const _searchBusy = useState(false);
-    const searchBusy = _searchBusy[0];
-    const setSearchBusy = _searchBusy[1];
-    const _searchData = useState(null);
-    const searchData = _searchData[0];
-    const setSearchData = _searchData[1];
-
-    // Pages state
-    const _pageFilter = useState("");
-    const pageFilter = _pageFilter[0];
-    const setPageFilter = _pageFilter[1];
-    const _pageType = useState("");
-    const pageType = _pageType[0];
-    const setPageType = _pageType[1];
-    const _pages = useState([]);
-    const pages = _pages[0];
-    const setPages = _pages[1];
-    const _pagesBusy = useState(false);
-    const pagesBusy = _pagesBusy[0];
-    const setPagesBusy = _pagesBusy[1];
-    const _pagesErr = useState("");
-    const pagesErr = _pagesErr[0];
-    const setPagesErr = _pagesErr[1];
-
-    // Facts state
-    const _factQuery = useState("");
-    const factQuery = _factQuery[0];
-    const setFactQuery = _factQuery[1];
-    const _facts = useState([]);
-    const facts = _facts[0];
-    const setFacts = _facts[1];
-    const _factsBusy = useState(false);
-    const factsBusy = _factsBusy[0];
-    const setFactsBusy = _factsBusy[1];
-    const _rememberOpen = useState(false);
-    const rememberOpen = _rememberOpen[0];
-    const setRememberOpen = _rememberOpen[1];
-
-    // Reader state
-    const _reader = useState(null);
-    const reader = _reader[0];
-    const setReader = _reader[1];
-
-    // Actions & settings feedback
-    const _notice = useState(null);
-    const notice = _notice[0];
-    const setNotice = _notice[1];
-    const _busyKey = useState("");
-    const busyKey = _busyKey[0];
-    const setBusyKey = _busyKey[1];
-    const _doctor = useState(null);
-    const doctor = _doctor[0];
-    const setDoctor = _doctor[1];
-
-    const loadStatus = useCallback(function () {
-      setLoadErr("");
-      return apiFetch("/status")
-        .then(function (data) {
-          setStatus(data);
-          if (data && !data.installed) setTab("setup");
-        })
-        .catch(function (err) {
-          setLoadErr((err && err.message) || "Could not reach the GBrain plugin.");
-        });
-    }, []);
-
-    const loadPages = useCallback(function (opts) {
-      const q = opts && opts.q !== undefined ? opts.q : pageFilter;
-      const t = opts && opts.type !== undefined ? opts.type : pageType;
-      setPagesBusy(true);
-      setPagesErr("");
-      const params = new URLSearchParams();
-      if (q.trim()) params.set("q", q.trim());
-      if (t.trim()) params.set("type", t.trim());
-      params.set("limit", "50");
-      apiFetch("/pages?" + params.toString())
-        .then(function (data) {
-          setPagesBusy(false);
-          if (data && data.ok === false) {
-            setPagesErr(data.error || "Could not load pages.");
-            setPages([]);
-          } else {
-            setPages((data && data.pages) || []);
-          }
-        })
-        .catch(function (err) {
-          setPagesBusy(false);
-          setPagesErr((err && err.message) || "Could not load pages.");
-        });
-    }, [pageFilter, pageType]);
-
-    const loadFacts = useCallback(function (qText) {
-      const q = qText !== undefined ? qText : factQuery;
-      setFactsBusy(true);
-      const params = new URLSearchParams();
-      if (q.trim()) params.set("q", q.trim());
-      params.set("limit", "25");
-      apiFetch("/facts?" + params.toString())
-        .then(function (data) {
-          setFactsBusy(false);
-          setFacts((data && data.facts) || []);
-        })
-        .catch(function () {
-          setFactsBusy(false);
-        });
-    }, [factQuery]);
-
-    useEffect(function () {
-      loadStatus();
-    }, [loadStatus]);
-
-    useEffect(function () {
-      if (!status || !status.installed) return;
-      if (tab === "pages") loadPages({});
-      if (tab === "facts") loadFacts();
-    }, [tab, status && status.installed]);
-
-    function runSearch(e) {
-      if (e && e.preventDefault) e.preventDefault();
-      if (!query.trim()) return;
-      setSearchBusy(true);
-      const params = new URLSearchParams({ q: query.trim(), mode: mode, limit: "12" });
-      apiFetch("/search?" + params.toString())
-        .then(function (data) {
-          setSearchBusy(false);
-          setSearchData(data);
-        })
-        .catch(function (err) {
-          setSearchBusy(false);
-          setSearchData({ ok: false, error: (err && err.message) || "Search failed.", results: [], facts: [] });
-        });
+    function browse(selected = type, q = pageQuery.trim()) {
+      const params = new URLSearchParams({ limit: "50" });
+      if (q) params.set("q", q);
+      if (selected) params.set("type", selected);
+      pages.load("/pages?" + params, [types[selected], q && "“" + q + "”"].filter(Boolean).join(" · "));
     }
 
-    function openSlug(slug) {
-      if (!slug) return;
-      setReader({ loading: true, page: null, error: "" });
-      apiFetch("/pages/" + encodeURI(slug))
-        .then(function (data) {
-          setReader({ loading: false, page: data, error: "" });
-        })
-        .catch(function (err) {
-          setReader({ loading: false, page: { slug: slug, title: slug }, error: (err && err.message) || "Could not open page." });
-        });
+    function recall(q = question.trim()) {
+      const params = new URLSearchParams({ limit: "25" });
+      if (q) params.set("q", q);
+      facts.load("/facts?" + params, q ? "“" + q + "”" : "Saved facts");
     }
 
-    function updateSetting(key, value) {
-      if (!status) return;
-      const prev = status.settings || {};
-      setBusyKey(key);
-      setNotice(null);
-      setStatus(Object.assign({}, status, { settings: Object.assign({}, prev, { [key]: value }) }));
-      apiFetch("/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ [key]: value }),
-      })
-        .then(function (next) {
-          setBusyKey("");
-          setStatus(next);
-          setNotice({ text: "Saved.", isError: false });
-        })
-        .catch(function (err) {
-          setBusyKey("");
-          setStatus(Object.assign({}, status, { settings: prev }));
-          setNotice({ text: (err && err.message) || "Could not save setting.", isError: true });
-        });
+    useEffect(() => { reload(); }, []);
+    useEffect(() => {
+      if (!ready) return;
+      if (showRecent && !recent.path) recent.load("/pages?limit=5");
+      if (tab === "pages" && !pages.path) browse();
+      if (tab === "facts" && !facts.path) recall();
+    }, [tab, ready, showRecent, recent.path, pages.path, facts.path]);
+
+    function selectTab(next) {
+      if (next === tab) return;
+      setTab(next);
+      setSavedNotice("");
+      if (next !== "setup") {
+        setSyncNotice("");
+        action.clearError();
+      }
     }
 
-    function runSync() {
-      setBusyKey("sync");
-      setNotice(null);
-      apiFetch("/sync", { method: "POST" })
-        .then(function () {
-          setBusyKey("");
-          setNotice({ text: "Brain sync finished.", isError: false });
-          loadStatus();
-        })
-        .catch(function (err) {
-          setBusyKey("");
-          setNotice({ text: (err && err.message) || "Sync failed.", isError: true });
-        });
+    function runSearch(selected = mode) {
+      const q = query.trim();
+      if (!q) return;
+      const params = new URLSearchParams({ q, mode: selected, limit: "12" });
+      search.load("/search?" + params, modes[selected] + " · “" + q + "”");
     }
 
-    function runDoctor() {
-      setBusyKey("doctor");
-      setNotice(null);
-      apiFetch("/doctor")
-        .then(function (data) {
-          setBusyKey("");
-          setDoctor(data);
-        })
-        .catch(function (err) {
-          setBusyKey("");
-          setNotice({ text: (err && err.message) || "Health check failed.", isError: true });
-        });
+    function update(patch) {
+      action.run("settings", async () => {
+        setSyncNotice("");
+        const next = await api("/settings", "PATCH", patch);
+        status.reset({ data: { ...status.data, ...next }, path: "/status" });
+      });
     }
 
-    const tileClass =
-      "hq-gb-tile" + (status && status.ready ? " is-ready" : status && !status.ready ? " is-warn" : "");
+    function sync() {
+      action.run("sync", async () => {
+        setSyncNotice("");
+        await api("/sync", "POST");
+        setSyncNotice("Sync complete.");
+        recent.reset();
+        pages.reset();
+        search.reset();
+        facts.reset();
+        doctor.reset();
+        await reload();
+      });
+    }
 
-    const settings = (status && status.settings) || {};
+    function saved(result) {
+      setRemember(false);
+      setSavedNotice(result?.status_text || "Saved to GBrain.");
+      recent.reset();
+      search.reset();
+      setQuestion("");
+      recall("");
+    }
 
-    return h(
-      "div",
-      { className: "hq-gb-root" },
-      h(
-        "div",
-        { className: "hq-gb-page" },
-        // Header
-        h(
-          "div",
-          { className: "hq-gb-header" },
-          h(
-            "div",
-            { className: "hq-gb-head-left" },
-            h("div", { className: tileClass }, h(BrainGlyph)),
-            h(
-              "div",
-              { className: "hq-gb-head-text" },
-              h(
-                "div",
-                { className: "hq-gb-title-row" },
-                h("h1", { className: "hq-gb-title" }, "GBrain"),
-                h("span", { className: "hq-gb-badge" }, "Beta")
-              ),
-              h("div", { className: "hq-gb-sub" }, statusSummary(status))
-            )
-          ),
-          status && status.installed
-            ? h(
-                "button",
-                {
-                  type: "button",
-                  className: "hq-gb-btn",
-                  disabled: busyKey === "sync",
-                  onClick: runSync,
-                },
-                busyKey === "sync" ? "Syncing…" : "Sync Now"
-              )
-            : h(
-                "button",
-                { type: "button", className: "hq-gb-btn", onClick: loadStatus },
-                "Re-check"
-              )
-        ),
+    function searchPanel() {
+      const rows = search.data?.results || [];
+      const matches = search.data?.facts || [];
+      return h(Fragment, null,
+        searchBar("Search GBrain", query, text => {
+          setQuery(text);
+          if (!text.trim()) search.reset();
+        }, "Search", () => runSearch(), search.busy || !query.trim(),
+        choices("Search mode", modes, mode, next => {
+          if (next !== mode) { setMode(next); search.reset(); }
+        })),
+        mode === "hybrid" && h("p", { className: "hq-gb-detail" },
+          "Hybrid search also looks for related ideas. Your host’s embedding provider may receive your search text."),
+        !search.path && h("div", { className: "hq-gb-section-head" },
+          h("h2", null, showRecent ? "Recent Pages" : "Your GBrain"),
+          h("span", { className: "hq-gb-detail" }, statusText(status.data))),
+        showRecent && readState(recent, "Loading recent pages…"),
+        showRecent && recent.data?.pages?.length > 0 && h(PageRows, { rows: recent.data.pages, open: openPage }),
+        !search.path && (!showRecent || recent.data?.pages?.length === 0) && h("div", { className: "hq-gb-card" },
+          h("p", null, "Search for a name, project or phrase. You can also browse pages or recall saved facts."),
+          h("div", { className: "hq-gb-actions" },
+            button("Browse Pages", () => selectTab("pages")),
+            button("View Facts", () => selectTab("facts")))),
+        search.scope && h("h2", null, search.scope),
+        readState(search, "Searching GBrain…"),
+        search.data && !search.error && !search.busy && !rows.length && !matches.length && h("p", { role: "status" }, "No matches. Try fewer words or a different search mode."),
+        rows.length > 0 && h(Fragment, null, h("h3", null, "Pages (" + rows.length + ")"), h(PageRows, { rows, open: openPage })),
+        matches.length > 0 && h(Fragment, null, h("h3", null, "Matching Facts (" + matches.length + ")"), h(FactRows, { rows: matches })));
+    }
 
-        loadErr ? h("div", { className: "hq-gb-notice is-error" }, loadErr) : null,
-        notice ? h("div", { className: "hq-gb-notice" + (notice.isError ? " is-error" : "") }, notice.text) : null,
+    function pagesPanel() {
+      const rows = pages.data?.pages || [];
+      return h(Fragment, null,
+        searchBar("Filter pages by name", pageQuery, text => {
+          setPageQuery(text);
+          if (!text.trim()) browse(type, "");
+        }, "Filter", () => browse(), pages.busy,
+        choices("Page type", types, type, next => { setType(next); browse(next); })),
+        pages.scope && h("h2", null, pages.scope === types[""] ? "All Pages" : pages.scope),
+        readState(pages, "Loading pages…"),
+        rows.length > 0 && h(PageRows, { rows, open: openPage }),
+        pages.data && !pages.error && !pages.busy && !rows.length && (pages.scope !== types[""]
+          ? h("p", { role: "status" }, "No pages match. Choose All to remove the type filter, or clear the search field.")
+          : h("div", { className: "hq-gb-card" }, h("h2", null, "No pages yet"),
+            h("p", null, "Import a folder of Markdown notes on the computer running Hermes. After the import, tap Filter to check again."),
+            h("a", { href: guide, target: "_blank", rel: "noreferrer" }, "How to import notes"))));
+    }
 
-        // Tabs
-        h(
-          "div",
-          { className: "hq-gb-tabs", role: "tablist" },
-          TABS.map(function (entry) {
-            const id = entry[0];
-            const label = entry[1];
-            const active = tab === id;
-            return h(
-              "button",
-              {
-                key: id,
-                type: "button",
-                role: "tab",
-                "aria-selected": active ? "true" : "false",
-                className: "hq-gb-tab" + (active ? " is-active" : ""),
-                onClick: function () {
-                  setTab(id);
-                },
-              },
-              label
-            );
-          })
-        ),
+    function factsPanel() {
+      const rows = facts.data?.facts || [];
+      return h(Fragment, null,
+        searchBar("Ask about saved facts", question, text => {
+          setQuestion(text);
+          if (!text.trim()) recall("");
+        }, "Recall", () => recall(), facts.busy),
+        h("div", { className: "hq-gb-section-head" },
+          h("h2", null, facts.scope || "Saved facts"),
+          canSave && button("Remember", () => { setSavedNotice(""); setRemember(true); }, { className: "hq-gb-btn is-primary" })),
+        !canSave && !readOnly && message("Update the GBrain plugin to save facts with privacy controls."),
+        message(savedNotice),
+        readState(facts, "Recalling facts…"),
+        rows.length > 0 && h(FactRows, { rows }),
+        facts.data && !facts.error && !facts.busy && !rows.length && h("p", { role: "status" }, facts.scope === "Saved facts"
+          ? (canSave ? "No facts yet. Choose Remember to add one." : "No saved facts yet.")
+          : "No facts match. Clear the question to see all saved facts."));
+    }
 
-        // SEARCH TAB
-        tab === "search"
-          ? h(
-              React.Fragment,
-              null,
-              h(
-                "form",
-                { className: "hq-gb-card", onSubmit: runSearch },
-                h(
-                  "div",
-                  { className: "hq-gb-search-bar" },
-                  h("input", {
-                    className: "hq-gb-input",
-                    type: "search",
-                    placeholder: "Search people, companies, notes, decisions…",
-                    value: query,
-                    onChange: function (e) {
-                      setQuery(e.target.value);
-                    },
-                  }),
-                  h(
-                    "button",
-                    { type: "submit", className: "hq-gb-btn is-primary", disabled: searchBusy || !query.trim() },
-                    searchBusy ? "Searching…" : "Search"
-                  )
-                ),
-                h(
-                  "div",
-                  { className: "hq-gb-chips" },
-                  ["hybrid", "keyword"].map(function (m) {
-                    return h(
-                      "button",
-                      {
-                        key: m,
-                        type: "button",
-                        className: "hq-gb-chip" + (mode === m ? " is-active" : ""),
-                        onClick: function () {
-                          setMode(m);
-                        },
-                      },
-                      m === "hybrid" ? "Hybrid Search" : "Exact Keyword"
-                    );
-                  })
-                )
-              ),
-              searchData && searchData.error
-                ? h("div", { className: "hq-gb-notice is-error" }, searchData.error)
-                : null,
-              searchData && searchData.results && searchData.results.length
-                ? h(
-                    "div",
-                    { className: "hq-gb-list" },
-                    h("div", { className: "hq-gb-section-title" }, "Pages (" + searchData.results.length + ")"),
-                    searchData.results.map(function (r, idx) {
-                      return h(
-                        "button",
-                        {
-                          key: (r.slug || "res") + "-" + idx,
-                          type: "button",
-                          className: "hq-gb-row",
-                          onClick: function () {
-                            if (r.slug) openSlug(r.slug);
-                          },
-                        },
-                        h(
-                          "div",
-                          { className: "hq-gb-row-top" },
-                          h("div", { className: "hq-gb-row-title" }, r.title || r.slug),
-                          r.type ? h("span", { className: "hq-gb-badge" }, r.type) : null
-                        ),
-                        r.slug ? h("div", { className: "hq-gb-row-meta" }, r.slug) : null,
-                        r.snippet ? h("div", { className: "hq-gb-row-snippet" }, r.snippet) : null
-                      );
-                    })
-                  )
-                : searchData && !searchData.error
-                ? h("div", { className: "hq-gb-empty" }, "No matching pages found.")
-                : h("div", { className: "hq-gb-empty" }, "Search your GBrain knowledge graph by concept, person, company, or exact keyword."),
-              searchData && searchData.facts && searchData.facts.length
-                ? h(
-                    "div",
-                    { className: "hq-gb-list" },
-                    h("div", { className: "hq-gb-section-title" }, "Matching Facts (" + searchData.facts.length + ")"),
-                    searchData.facts.map(function (f, idx) {
-                      return h(
-                        "div",
-                        { key: f.id || idx, className: "hq-gb-card" },
-                        h("div", { className: "hq-gb-row-title" }, f.fact),
-                        f.entity ? h("div", { className: "hq-gb-row-meta" }, f.entity) : null
-                      );
-                    })
-                  )
-                : null
-            )
-          : null,
-
-        // PAGES TAB
-        tab === "pages"
-          ? h(
-              React.Fragment,
-              null,
-              h(
-                "div",
-                { className: "hq-gb-card" },
-                h(
-                  "div",
-                  { className: "hq-gb-search-bar" },
-                  h("input", {
-                    className: "hq-gb-input",
-                    type: "search",
-                    placeholder: "Filter by name, slug, or prefix…",
-                    value: pageFilter,
-                    onChange: function (e) {
-                      setPageFilter(e.target.value);
-                    },
-                  }),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "hq-gb-btn",
-                      disabled: pagesBusy,
-                      onClick: function () {
-                        loadPages({ q: pageFilter, type: pageType });
-                      },
-                    },
-                    pagesBusy ? "Loading…" : "Filter"
-                  )
-                ),
-                h(
-                  "div",
-                  { className: "hq-gb-chips" },
-                  [
-                    ["", "All"],
-                    ["person", "People"],
-                    ["company", "Companies"],
-                    ["project", "Projects"],
-                    ["meeting", "Meetings"],
-                  ].map(function (pair) {
-                    return h(
-                      "button",
-                      {
-                        key: pair[0] || "all",
-                        type: "button",
-                        className: "hq-gb-chip" + (pageType === pair[0] ? " is-active" : ""),
-                        onClick: function () {
-                          setPageType(pair[0]);
-                          loadPages({ q: pageFilter, type: pair[0] });
-                        },
-                      },
-                      pair[1]
-                    );
-                  })
-                )
-              ),
-              pagesErr ? h("div", { className: "hq-gb-notice is-error" }, pagesErr) : null,
-              pages.length
-                ? h(
-                    "div",
-                    { className: "hq-gb-list" },
-                    pages.map(function (p) {
-                      return h(
-                        "button",
-                        {
-                          key: p.slug,
-                          type: "button",
-                          className: "hq-gb-row",
-                          onClick: function () {
-                            openSlug(p.slug);
-                          },
-                        },
-                        h(
-                          "div",
-                          { className: "hq-gb-row-top" },
-                          h("div", { className: "hq-gb-row-title" }, p.title || p.slug),
-                          p.type ? h("span", { className: "hq-gb-badge" }, p.type) : null
-                        ),
-                        h("div", { className: "hq-gb-row-meta" }, p.slug)
-                      );
-                    })
-                  )
-                : !pagesBusy
-                ? h("div", { className: "hq-gb-empty" }, "No pages to show yet.")
-                : null
-            )
-          : null,
-
-        // FACTS TAB
-        tab === "facts"
-          ? h(
-              React.Fragment,
-              null,
-              h(
-                "div",
-                { className: "hq-gb-card" },
-                h(
-                  "div",
-                  { className: "hq-gb-search-bar" },
-                  h("input", {
-                    className: "hq-gb-input",
-                    type: "search",
-                    placeholder: "Ask a question or filter recalled facts…",
-                    value: factQuery,
-                    onChange: function (e) {
-                      setFactQuery(e.target.value);
-                    },
-                  }),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "hq-gb-btn",
-                      disabled: factsBusy,
-                      onClick: function () {
-                        loadFacts(factQuery);
-                      },
-                    },
-                    factsBusy ? "Loading…" : "Recall"
-                  ),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "hq-gb-btn is-primary",
-                      onClick: function () {
-                        setRememberOpen(true);
-                      },
-                    },
-                    "Remember"
-                  )
-                )
-              ),
-              facts.length
-                ? h(
-                    "div",
-                    { className: "hq-gb-list" },
-                    facts.map(function (f, idx) {
-                      return h(
-                        "div",
-                        { key: f.id || idx, className: "hq-gb-card" },
-                        h("div", { className: "hq-gb-row-title" }, f.fact),
-                        h(
-                          "div",
-                          { className: "hq-gb-chips" },
-                          f.entity ? h("span", { className: "hq-gb-badge" }, f.entity) : null,
-                          f.kind ? h("span", { className: "hq-gb-badge" }, f.kind) : null,
-                          f.provenance ? h("span", { className: "hq-gb-badge" }, f.provenance) : null
-                        )
-                      );
-                    })
-                  )
-                : !factsBusy
-                ? h("div", { className: "hq-gb-empty" }, "No saved facts matched. Tap Remember to save one.")
-                : null
-            )
-          : null,
-
-        // SETUP & HEALTH TAB
-        tab === "setup"
-          ? h(
-              React.Fragment,
-              null,
-              status && !status.installed
-                ? h(
-                    "div",
-                    { className: "hq-gb-card" },
-                    h("div", { className: "hq-gb-section-title" }, "Install GBrain on Your Host"),
-                    h(
-                      "p",
-                      { className: "hq-gb-setting-desc" },
-                      "GBrain runs locally on the same computer as Hermes. Once installed, tap Re-check above."
-                    ),
-                    h(
-                      "pre",
-                      { className: "hq-gb-code" },
-                      "bun install -g gbrain\ngbrain init --pglite\ngbrain import ~/notes/"
-                    )
-                  )
-                : h(
-                    "div",
-                    { className: "hq-gb-card" },
-                    h("div", { className: "hq-gb-section-title" }, "Brain Status"),
-                    h(
-                      "div",
-                      { className: "hq-gb-stats-grid" },
-                      h(
-                        "div",
-                        { className: "hq-gb-stat" },
-                        h("div", { className: "hq-gb-stat-num" }, status && status.ready ? "Ready" : "Check"),
-                        h("div", { className: "hq-gb-stat-label" }, (status && status.cli_version) || "CLI")
-                      ),
-                      totalPageCount(status && status.stats) !== null
-                        ? h(
-                            "div",
-                            { className: "hq-gb-stat" },
-                            h("div", { className: "hq-gb-stat-num" }, String(totalPageCount(status.stats))),
-                            h("div", { className: "hq-gb-stat-label" }, "Pages")
-                          )
-                        : null,
-                      status && status.engine && status.engine.engine
-                        ? h(
-                            "div",
-                            { className: "hq-gb-stat" },
-                            h("div", { className: "hq-gb-stat-num" }, String(status.engine.engine)),
-                            h("div", { className: "hq-gb-stat-label" }, "Engine")
-                          )
-                        : null
-                    ),
-                    h(
-                      "div",
-                      { className: "hq-gb-search-bar" },
-                      h(
-                        "button",
-                        { type: "button", className: "hq-gb-btn", disabled: busyKey === "doctor", onClick: runDoctor },
-                        busyKey === "doctor" ? "Checking…" : "Run Health Check"
-                      ),
-                      h(
-                        "button",
-                        { type: "button", className: "hq-gb-btn", disabled: busyKey === "sync", onClick: runSync },
-                        busyKey === "sync" ? "Syncing…" : "Sync Now"
-                      )
-                    ),
-                    doctor
-                      ? h(
-                          "div",
-                          { className: "hq-gb-setting-desc" },
-                          "Health score: " +
-                            (doctor.score !== null && doctor.score !== undefined ? doctor.score : "n/a") +
-                            " (" +
-                            ((doctor.checks && doctor.checks.length) || 0) +
-                            " checks)"
-                        )
-                      : null
-                  ),
-              h(
-                "div",
-                { className: "hq-gb-card" },
-                h("div", { className: "hq-gb-section-title" }, "Bot Access"),
-                h(SettingSwitch, {
-                  label: "Enable GBrain Tools",
-                  description: "Gives this bot read-only search, page lookup, and fact recall tools.",
-                  checked: settings.enabled !== false,
-                  busy: busyKey === "enabled",
-                  onChange: function (next) {
-                    updateSetting("enabled", next);
-                  },
-                }),
-                h(SettingSwitch, {
-                  label: "Allow Bots to Write",
-                  description: "Off by default. Lets this bot save new facts and update pages in GBrain.",
-                  checked: !!settings.allow_writes,
-                  busy: busyKey === "allow_writes",
-                  onChange: function (next) {
-                    updateSetting("allow_writes", next);
-                  },
-                }),
-                h(SettingSwitch, {
-                  label: "Auto-Recall in 1:1 Chats",
-                  description: "Off by default. Quietly pulls relevant GBrain facts into your private 1:1 chats.",
-                  checked: !!settings.auto_recall,
-                  busy: busyKey === "auto_recall",
-                  onChange: function (next) {
-                    updateSetting("auto_recall", next);
-                  },
-                })
-              ),
-              h(
-                "div",
-                { className: "hq-gb-card" },
-                h("div", { className: "hq-gb-section-title" }, "Works with Proactivity"),
-                h(
-                  "p",
-                  { className: "hq-gb-setting-desc" },
-                  "Turn on GBrain under Settings › Proactivity (Beta) › What It May Read to let check-ins pull read-only background context on people, companies, and projects."
-                )
-              )
-            )
-          : null
-      ),
-      reader
-        ? h(PageReaderSheet, {
-            page: reader.page,
-            loading: reader.loading,
-            error: reader.error,
-            onClose: function () {
-              setReader(null);
-            },
-            onOpenSlug: openSlug,
-          })
-        : null,
-      rememberOpen
-        ? h(RememberSheet, {
-            onClose: function () {
-              setRememberOpen(false);
-            },
-            onSaved: function () {
-              setRememberOpen(false);
-              setNotice({ text: "Saved to GBrain.", isError: false });
-              loadFacts(factQuery);
-            },
-          })
-        : null
-    );
+    return h("div", { className: "hq-gb-root" },
+      h("div", { className: "hq-gb-page" },
+        !inHQ && h("h1", null, "GBrain"),
+        readOnly && h("p", { className: "hq-gb-detail" }, "Read-only connection. You can browse and search, but can’t save facts, change bot access or sync."),
+        readState(status, "Checking the GBrain connection…"),
+        status.data && !ready && h(SetupGuide, { ...status.data, busy: status.busy, reload }),
+        ready && h(Fragment, null,
+          h(Tabs, { tab, onChange: selectTab }),
+          h("div", { role: "tabpanel", id: "gb-content", "aria-labelledby": "gb-tab-" + tab, className: "hq-gb-panel" },
+            tab === "search" && searchPanel(),
+            tab === "pages" && pagesPanel(),
+            tab === "facts" && factsPanel(),
+            tab === "setup" && h(Setup, { status: status.data, checking: !!status.busy, reload, action, update, sync, notice: syncNotice,
+              doctor: { ...doctor, retry: () => doctor.load("/doctor") } })))),
+      selected && h(Reader, { selected, onClose: () => openPage(null) }),
+      remember && canSave && h(Remember, { onClose: () => setRemember(false), onSaved: saved }));
   }
 
-  window.__HERMES_PLUGINS__.register(PLUGIN_NAME, GBrainPage);
+  window.__HERMES_PLUGINS__.register(plugin, GBrainPage);
 })();

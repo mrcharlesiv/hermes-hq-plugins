@@ -1728,6 +1728,24 @@ test("Settings: what it may read, and the promise under it", async () => {
   assert.deepEqual(settingsSent(ui), [{ scan_recent_chats: false }]);
 });
 
+test("GBrain waits for the CLI but a previously granted source can always be turned off", async () => {
+  const data = overviewOn();
+  const label = "GBrain Knowledge Base";
+  data.status.gbrain_available = false;
+  const missing = await mount(data, { tab: "settings" });
+  assert.equal(labelled(missing.tree, label).props.disabled, true);
+  assert.match(text(missing.tree), /Open GBrain in HQ/);
+  data.status.settings.gbrain_enabled = true;
+  const removed = await mount(data, { tab: "settings" });
+  await press(removed, labelled(removed.tree, label), label);
+  assert.deepEqual(settingsSent(removed), [{ gbrain_enabled: false }]);
+  data.status.gbrain_available = true;
+  data.status.settings.gbrain_enabled = false;
+  const available = await mount(data, { tab: "settings" });
+  await press(available, labelled(available.tree, label), label);
+  assert.deepEqual(settingsSent(available), [{ gbrain_enabled: true }]);
+});
+
 test("Settings: Advanced is five groups, one open at a time, each in plain words", async () => {
   const data = overviewOn();
   data.status.settings.daily_offer_budget = 4;
@@ -1804,7 +1822,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.8.0-beta.3");
+  assert.equal(version, "0.8.0-beta.4");
   assert.equal(manifest.label, "Proactivity", "the page is called Proactivity; the app's settings page keeps (Beta)");
 });
 

@@ -1,21 +1,40 @@
-# hermes-hq-gbrain (Beta)
+# GBrain for Hermes HQ (Beta)
 
-Connect your local [GBrain](https://github.com/garrytan/gbrain) knowledge graph to Hermes and Hermes HQ.
+Open **More → GBrain** under Apps & Extensions on iPhone. On Mac, choose **GBrain** in the sidebar. On Windows, open **Apps & Extensions → GBrain** in the sidebar. Select the bot that should use this brain. Older HQ versions list installed pages under **Plugin Pages**. You can also open GBrain in the Hermes dashboard.
 
-## What it adds
+## Connect a brain
 
-- **A GBrain page in Hermes HQ** (`More › Plugin Pages › GBrain`) and Hermes Desktop:
-  - **Search:** hybrid (semantic + keyword) and exact keyword search across pages and facts.
-  - **Pages:** browse pages, inspect Compiled Truth, Timeline, Backlinks, and linked graph neighbors.
-  - **Facts:** recall saved memory facts and add new facts directly.
-  - **Health & Setup:** inspect GBrain CLI version, engine status, stats, run `gbrain doctor`, trigger `gbrain sync`, and control bot permissions.
-- **Read-only bot tools (on by default):** `gbrain_query`, `gbrain_get_page`, `gbrain_recall`.
-- **Opt-in bot write tools (off by default):** `gbrain_remember`, `gbrain_put_page` (turn on *Allow bots to write* in Health & Setup).
-- **Opt-in 1:1 auto-recall (off by default):** quietly pulls relevant GBrain facts into private 1:1 chats.
-- **Slash command:** `/gbrain status`, `/gbrain query <topic>`, `/gbrain doctor`, `/gbrain sync`.
+Install **GBrain** for that bot in HQ, or run this on the computer hosting Hermes.
 
-## Safety & privacy
+```sh
+hermes plugins install mrcharlesiv/hermes-hq-plugins/hermes-hq-gbrain
+```
 
-- Every CLI call runs with `shell=False`, explicit argv lists, timeouts, and output caps.
-- Read routes only allow read-only GBrain subcommands.
-- Works seamlessly alongside **Proactivity (Beta)**: turn on **GBrain** under `Settings › Proactivity (Beta) › What It May Read` to let check-ins pull read-only background context from your brain.
+The plugin uses the [GBrain CLI](https://github.com/garrytan/gbrain#self-hosted) on the **bot’s host**. If you already use GBrain, run `gbrain stats --json` as the account that runs Hermes to check the connection. For a new local brain with Bun installed, use the following commands.
+
+```sh
+bun install -g github:garrytan/gbrain#stable
+gbrain init --pglite --no-embedding
+```
+
+Read the setup summary for GBrain’s own maintenance and conversation archive settings. In HQ, select **Check Again**. If the plugin is missing, check that it’s enabled on the selected bot and refresh the plugin list. Older Hermes versions may need a gateway restart.
+
+## Use GBrain
+
+- **Search** uses keywords by default. Hybrid search can also use embeddings if configured.
+- **Pages** lets you find a page by name or type, then follow backlinks, connected pages and timeline entries.
+- **Facts** lets you recall saved information and add a fact. A fact you save in HQ defaults to private. Choose to share it if connected agents should be able to recall it.
+- **Setup** checks the connection, runs a health check and controls bot permissions. Sync is for Git-backed sources. A local brain without a Git repository needs no sync.
+
+## Bot access
+
+Bot permissions are per Hermes profile. Profiles that point to the same GBrain installation share its data. Only enable the plugin on a trusted gateway.
+
+- Bot reads start on. The bot can use `gbrain_query`, `gbrain_get_page` and `gbrain_recall`. Bot results go to its model. GBrain can also contact providers you configured for embeddings, search and sync.
+- Bot writes start off. Turning them on allows `gbrain_remember` and `gbrain_put_page` to save facts and create or replace pages. Bot saves use GBrain’s visibility defaults. Your own Remember action is separate.
+- Auto-recall starts off. When enabled, it adds matching shared facts to private one-to-one turns. It skips group chats, scheduled tasks and helper sessions.
+- **Settings → Proactivity → What It May Read → GBrain Knowledge Base** is a separate, optional read-only source for check-ins. It uses the GBrain CLI on the bot’s host.
+
+In a private chat, try `/gbrain status`, `/gbrain query <topic>` or `/gbrain doctor`. The `/gbrain sync` command requires bot writes.
+
+For a nonstandard installation, configure `gbrain_bin` (absolute path to the executable named `gbrain`) and `brain_dir` (parent of `.gbrain`) in the host’s plugin settings. Set the host’s PATH and GBRAIN_HOME instead if you also use Proactivity so both plugins find the same brain.

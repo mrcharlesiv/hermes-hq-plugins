@@ -1,7 +1,7 @@
 """Per-profile settings store and pure helpers for hermes-hq-gbrain (Beta 0.1.0).
 
-Settings live in ``$HERMES_HOME/gbrain-hq/settings.json`` so each Hermes bot
-profile keeps its own write-access and auto-recall preferences cleanly isolated.
+Use Hermes's per-profile plugin settings, with the original gbrain-hq JSON
+file as a fallback for older hosts and profiles.
 """
 from __future__ import annotations
 
@@ -9,12 +9,14 @@ import json
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
 PLUGIN_ID = "hermes-hq-gbrain"
-PLUGIN_VERSION = "0.1.0-beta.1"
+PLUGIN_VERSION = "0.1.0-beta.2"
 PLUGIN_LABEL = "GBrain (Beta)"
+_SETTINGS_LOCK = threading.Lock()
 
 DEFAULTS: Dict[str, Any] = {
     "enabled": True,
@@ -50,6 +52,14 @@ def mask_secrets(text: str) -> str:
 
 
 def hermes_home() -> Path:
+    # On a shared gateway HERMES_HOME is the launch profile. A request for a
+    # different bot uses a context-local override, even in a FastAPI worker.
+    try:
+        from hermes_constants import get_hermes_home
+    except ImportError:
+        pass
+    else:
+        return Path(get_hermes_home())
     raw = os.environ.get("HERMES_HOME") or ""
     if raw.strip():
         return Path(raw).expanduser()
@@ -87,10 +97,11 @@ def _coerce_path_str(value: Any) -> str:
 
 def normalize_settings(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     src = raw if isinstance(raw, Mapping) else {}
+    enabled = _coerce_bool(src.get("enabled"), DEFAULTS["enabled"])
     return {
-        "enabled": _coerce_bool(src.get("enabled"), DEFAULTS["enabled"]),
-        "allow_writes": _coerce_bool(src.get("allow_writes"), DEFAULTS["allow_writes"]),
-        "auto_recall": _coerce_bool(src.get("auto_recall"), DEFAULTS["auto_recall"]),
+        "enabled": enabled,
+        "allow_writes": enabled and _coerce_bool(src.get("allow_writes"), DEFAULTS["allow_writes"]),
+        "auto_recall": enabled and _coerce_bool(src.get("auto_recall"), DEFAULTS["auto_recall"]),
         "gbrain_bin": _coerce_path_str(src.get("gbrain_bin")),
         "brain_dir": _coerce_path_str(src.get("brain_dir")),
         "max_results": _coerce_int(src.get("max_results"), DEFAULTS["max_results"], 1, 30),
@@ -98,27 +109,61 @@ def normalize_settings(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
 
 
 class GBrainStore:
-    """Atomic JSON-backed per-profile settings for hermes-hq-gbrain."""
+    """Profile-local permissions shared between Hermes and the HQ dashboard."""
 
     def __init__(self, base_dir: Optional[Path] = None) -> None:
+        self._use_hermes_config = base_dir is None
         self.base_dir = Path(base_dir) if base_dir is not None else (hermes_home() / "gbrain-hq")
         self.settings_path = self.base_dir / "settings.json"
 
     def get_settings(self) -> Dict[str, Any]:
-        if not self.settings_path.is_file():
-            return dict(DEFAULTS)
+        data = {}
         try:
-            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            if self.settings_path.is_file():
+                data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid GBrain settings")
         except (OSError, ValueError):
-            return dict(DEFAULTS)
-        return normalize_settings(data if isinstance(data, dict) else {})
+            data = {"enabled": False}
+        if self._use_hermes_config:
+            try:
+                from hermes_cli.config import load_config_readonly
+            except ImportError:
+                pass
+            else:
+                # Hermes's own plugin settings editor writes here. Honor its
+                # changes even on profiles with an earlier HQ settings file.
+                config = load_config_readonly() or {}
+                entry = config
+                for key in ("plugins", "entries", PLUGIN_ID):
+                    entry = entry.get(key) if isinstance(entry, Mapping) else None
+                settings = entry.get("settings", entry.get("config")) if isinstance(entry, Mapping) else None
+                if isinstance(settings, Mapping):
+                    data.update(settings)
+        return normalize_settings(data)
 
     def update_settings(self, patch: Mapping[str, Any]) -> Dict[str, Any]:
+        with _SETTINGS_LOCK:
+            return self._update_settings(patch)
+
+    def _update_settings(self, patch: Mapping[str, Any]) -> Dict[str, Any]:
         current = self.get_settings()
         for key in DEFAULTS:
             if key in patch and patch[key] is not None:
                 current[key] = patch[key]
         cleaned = normalize_settings(current)
+        if self._use_hermes_config:
+            try:
+                from hermes_cli.plugins_state import save_plugin_setting
+            except ImportError:
+                pass
+            else:
+                # Respect managed keys and the host's cross-process config lock.
+                # Persist the off state before clearing any dependent grants.
+                for key in DEFAULTS:
+                    if key in patch or (not cleaned["enabled"] and key in ("allow_writes", "auto_recall")):
+                        save_plugin_setting(PLUGIN_ID, (key,), cleaned[key])
+                return self.get_settings()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".settings-", suffix=".json", dir=str(self.base_dir))
         try:

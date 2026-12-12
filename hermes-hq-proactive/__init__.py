@@ -1040,6 +1040,7 @@ def register(ctx) -> None:
             allow_deck_flag = False if is_silent_look else (ft.allow_deck and store.deck_cards_enabled())
             cfg = fence.FenceConfig(
                 kind=ft.kind,
+                gbrain_enabled=bool(settings.get("gbrain_enabled", False)),
                 cli_read=bool(settings.get("cli_read_enabled", False)) and not ft.deny_all,
                 # A check-in is told packet.CHECKIN_READS; the fence leaves room for a slip or two.
                 max_calls=8 if is_silent_look else packet.CHECKIN_READS + 4,
