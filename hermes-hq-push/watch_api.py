@@ -25,7 +25,6 @@ Never logged: message text, tokens, cookies.
 import asyncio
 import dataclasses
 import hashlib
-import importlib
 import inspect
 import json
 import logging
@@ -58,6 +57,7 @@ DONE_TEXT_MAX = 32_000       # characters of the final reply in ``turn.done``
 AVATAR_MAX = 5 * 1024 * 1024
 MEMO_TTL = 900.0             # seconds a send's answer is kept for an exact retry (a steer has no durable receipt)
 MEMO_MAX = 512
+SEND_TIMEOUT = 20.0          # seconds a send waits for Hermes's admission (it still commits after; retry the client_id)
 
 PHASE_1 = ("send", "steer", "events_poll", "events_sse", "bots", "avatars")
 LATER = ("approvals", "questions", "model", "reasoning", "favorites")
@@ -69,6 +69,7 @@ _CURSOR = re.compile(r"^([A-Za-z0-9]{1,64}):(\d{1,18})$")
 _ORIGIN_KINDS = {"watch": "Apple Watch"}
 # The same marks the app's MessageOrigin strips from a device name (#1158), so a name can't close the bracket.
 _ORIGIN_FORBIDDEN = set("[]{}<>\"'\u201c\u201d\u2018\u2019")
+_ORIGIN_GENERIC = {"apple watch", "iphone", "ipad", "mac"}   # the kind's own name and the app's generic ones
 _AVATAR_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}   # Hermes's own asset types
 _AVATAR_MAGIC = {"png": [(0, 8, b"\x89PNG\r\n\x1a\n")], "jpg": [(0, 3, b"\xff\xd8\xff")],
                  "webp": [(0, 4, b"RIFF"), (8, 12, b"WEBP")]}
@@ -78,8 +79,8 @@ _STATUS = {
     "profile_not_found": 404, "invalid_params": 400, "invalid_profile": 400, "profile_required": 400,
     "invalid_cursor": 400, "invalid_name": 400, "unsupported_media_type": 415, "text_too_long": 413,
     "body_too_large": 413, "runtime_draining": 409, "admission_conflict": 409, "stale_generation": 409,
-    "steer_rejected": 409, "too_many_streams": 429, "feature_unavailable": 501, "authority_unavailable": 503,
-    "storage_unavailable": 503,
+    "too_many_streams": 429, "internal_error": 500, "feature_unavailable": 501, "authority_unavailable": 503,
+    "storage_unavailable": 503, "runtime_retired": 503, "send_timeout": 504,
 }
 
 router = APIRouter(prefix="/watch/v1")
@@ -226,12 +227,25 @@ def _plugin_version():
     return "unknown"
 
 
+_hermes_version_memo = None
+
+
 def _hermes_version():
-    try:
-        from hermes_cli import __version__
-        return str(__version__)
-    except Exception:
-        return "unknown"
+    """Hermes's own version line (``v0.23.1``-style base and distance), computed once off the loop."""
+    global _hermes_version_memo
+    if _hermes_version_memo is None:
+        version = "unknown"
+        try:
+            from hermes_cli.version_info import get_version_info
+            version = str(get_version_info().display_version or "unknown")
+        except Exception:
+            try:
+                from hermes_cli import __version__
+                version = str(__version__)
+            except Exception:
+                pass
+        _hermes_version_memo = version
+    return _hermes_version_memo
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -340,10 +354,14 @@ def _route(fn):
             return await fn(*args, **kwargs)
         except WatchError as error:
             return error.response()
+        except HTTPException:
+            raise
         except Exception as exc:
             if _is_store_error(exc):
                 return _refusal(exc).response()
-            raise
+            # Never the request's content: the route and the exception's type only.
+            log.warning("hermes-hq-push: watch route %s failed: %s", fn.__name__, type(exc).__name__)
+            return WatchError("internal_error").response()
     return wrapper
 
 
@@ -361,7 +379,8 @@ async def capabilities(request: Request, profile: str = ""):
     live = authority is not None
     features = {name: bool(found.get(name)) and (live or name in ("bots", "avatars")) for name in PHASE_1}
     features.update({name: False for name in LATER})
-    return {"ok": True, "api": API_VERSION, "plugin": _plugin_version(), "hermes": _hermes_version(),
+    return {"ok": True, "api": API_VERSION, "plugin": _plugin_version(),
+            "hermes": await asyncio.to_thread(_hermes_version),
             "authority": live, "features": features,
             "limits": {"text_max": TEXT_MAX, "wait_max": WAIT_MAX, "queue_max": QUEUE_MAX,
                        "streams_per_caller": STREAMS_PER_CALLER, "sse_max_seconds": SSE_MAX_SECONDS,
@@ -416,8 +435,12 @@ def _avatar_etag(path, blob=None):
 
 def _bot_rows():
     from hermes_cli.profiles import list_profiles
+    try:
+        found = list_profiles(lazy_skill_count=True)   # the polled form (GET /api/profiles): never walks skills
+    except TypeError:
+        found = list_profiles()
     rows = []
-    for info in list_profiles():
+    for info in found:
         name = str(getattr(info, "name", "") or "")
         if not name:
             continue
@@ -516,17 +539,46 @@ def _memo_put(key, digest, answer):
             _memo.popitem(last=False)
 
 
-def _origin_name(name):
-    """The device name as the app's MessageOrigin cleans it (#1158): no control or format characters, no brackets or
-    quotes, whitespace collapsed, at most 40 characters; a generic name ("Apple Watch") is no name."""
-    if not isinstance(name, str):
-        return None
+def _clusters(text):
+    """``text`` split into user-perceived characters, close enough to Swift's ``Character`` for a device name: a
+    combining or spacing mark, a variation selector or an emoji skin tone joins the character before it, and two
+    regional indicators make one flag. (Zero-width joiners never get here: they are format characters.)"""
+    import unicodedata
+    clusters, open_flag = [], False
+    for ch in text:
+        code = ord(ch)
+        regional = 0x1F1E6 <= code <= 0x1F1FF
+        extend = (unicodedata.category(ch) in ("Mn", "Mc", "Me") or 0xFE00 <= code <= 0xFE0F
+                  or 0x1F3FB <= code <= 0x1F3FF or 0xE0100 <= code <= 0xE01EF)
+        if clusters and (extend or (regional and open_flag)):
+            clusters[-1] += ch
+            open_flag = False if regional else open_flag
+            continue
+        clusters.append(ch)
+        open_flag = regional
+    return clusters
+
+
+def _clean_origin_name(name):
+    """MessageOrigin.clean (#1158): drop control, format, unassigned, line and paragraph separator characters and
+    ``[]{}<>"'“”‘’``, collapse whitespace, keep the first 40 characters."""
     import unicodedata
     kept = "".join(ch for ch in name if ch not in _ORIGIN_FORBIDDEN
-                   and unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))
-    cleaned = " ".join(kept.split())[:40].strip()
-    generic = {"apple watch", "watch", "iphone", "ipad", "mac", ""}
-    return None if cleaned.lower() in generic else cleaned
+                   and unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Cn", "Zl", "Zp"))
+    return "".join(_clusters(" ".join(kept.split()))[:40])
+
+
+def _origin_name(name):
+    """The device name exactly as the app's ``MessageOrigin.apiText`` writes it (#1158): cleaned when the origin is
+    made and once more when the line is written; a generic name ("Apple Watch", "iPhone", "iPad", "Mac") or nothing
+    left is no name. Checked against the app's own Swift (test_watch_api.py: ORIGIN_VECTORS)."""
+    for _ in range(2):
+        if not isinstance(name, str):
+            return None
+        name = _clean_origin_name(name)
+        if not name or name.lower() in _ORIGIN_GENERIC:
+            return None
+    return name
 
 
 def origin_line(origin):
@@ -595,7 +647,8 @@ def _admitted_before(authority, actor, sid, request_id):
 async def _steer(authority, actor, ref, text, mode):
     """Hermes's own ``session.steer`` (``correct``): the text joins the running turn after its current tool batch.
     ``None`` when there is nothing to steer (no turn, another turn, a managed worker, or ``auto`` while the chat's busy
-    mode isn't ``steer``): the caller queues it instead. Never interrupts."""
+    mode isn't ``steer``): the caller queues it instead. Never interrupts. Like the app's own steer, the text goes as
+    typed, without the origin line (a steer has no ``api_text``)."""
     from gateway import session_busy_controls as busy
     connection = SimpleNamespace(authority=authority, actor=actor)
     handle = await authority.resolve(actor, ref)
@@ -616,7 +669,23 @@ async def _steer(authority, actor, ref, text, mode):
         return {"status": "steered", "execution_generation": handle.execution_generation}
     if result.get("status") == "rejected" and result.get("delivered") is False:
         return None   # Hermes's own "not delivered, send it as the next prompt"
-    raise WatchError("steer_rejected")   # a live agent's refusal may follow delivery: never send it twice
+    # A live agent's "rejected" may follow delivery (Hermes says so; the app reads it as unconfirmed too): never
+    # send it a second time. The watch shows it as not confirmed.
+    return {"status": "unconfirmed", "execution_generation": handle.execution_generation}
+
+
+_inflight = {}   # memo key -> [asyncio.Lock, waiting]: one send per client_id at a time (all on the server's loop)
+
+
+async def _bounded(coro):
+    """``coro`` for at most SEND_TIMEOUT seconds. It is shielded: a slow store write still commits after the answer
+    went out, and the watch's retry with the same ``client_id`` gets that same admission."""
+    task = asyncio.ensure_future(coro)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), SEND_TIMEOUT)
+    except asyncio.TimeoutError:
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        raise WatchError("send_timeout") from None
 
 
 @router.post("/sessions/{sid}/messages", status_code=202)
@@ -629,32 +698,42 @@ async def send_message(sid: str, request: Request, profile: str = ""):
     client_id, text, mode, origin = _message_in(await _json_body(request))
     authority, http_actor = _caller(request, profile)
     actor = _actor(authority, http_actor)
-    ref = await _authorize(authority, actor, sid, "session:submit")
     request_id = "hq-watch:" + client_id
     digest = hashlib.sha256(json.dumps([text, mode, origin], sort_keys=True).encode()).hexdigest()
     memo_key = (actor.subject, authority.profile_id, sid, client_id)
-    answer = _memo_get(memo_key, digest)
-    if answer is not None:
-        return JSONResponse(answer, status_code=202)
-    cursor = _cursor_now(authority, sid)   # before the send: the turn's first frame comes after it
-    from gateway.session_contract import Submission
-    answer = None
-    async with _owner_scope(authority):
-        if mode != "queue" and probe()["features"].get("steer") and not _admitted_before(authority, actor, sid,
-                                                                                           request_id):
-            steered = await _steer(authority, actor, ref, text, mode)
-            if steered is not None:
-                answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
-        if answer is None:
-            payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
-            receipt = await authority.submit(actor, Submission(request_id, ref, payload, "queue"))
-            answer = {"ok": True, "status": receipt.status, "admission_id": receipt.admission_id,
-                      "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
-                      "cursor": cursor, "mode": mode}
-            if mode != "queue":
-                answer["fallback"] = "queue"
-    _memo_put(memo_key, digest, answer)
-    return JSONResponse(answer, status_code=202)
+    # Keyed by the loop too: an asyncio.Lock must never be shared across event loops (a waiter on another loop would
+    # never wake). The gateway has one loop; across loops Hermes's own admission still makes a retry idempotent.
+    inflight_key = (id(asyncio.get_running_loop()),) + memo_key
+    entry = _inflight.setdefault(inflight_key, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0], _owner_scope(authority):
+            ref = await _authorize(authority, actor, sid, "session:submit")
+            answer = _memo_get(memo_key, digest)
+            if answer is not None:
+                return JSONResponse(answer, status_code=202)
+            cursor = _cursor_now(authority, sid)   # before the send: the turn's first frame comes after it
+            from gateway.session_contract import Submission
+            answer = None
+            if mode != "queue" and probe()["features"].get("steer") and not _admitted_before(authority, actor, sid,
+                                                                                               request_id):
+                steered = await _bounded(_steer(authority, actor, ref, text, mode))
+                if steered is not None:
+                    answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
+            if answer is None:
+                payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
+                receipt = await _bounded(authority.submit(actor, Submission(request_id, ref, payload, "queue")))
+                answer = {"ok": True, "status": receipt.status, "admission_id": receipt.admission_id,
+                          "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
+                          "cursor": cursor, "mode": mode}
+                if mode != "queue":
+                    answer["fallback"] = "queue"
+            _memo_put(memo_key, digest, answer)
+            return JSONResponse(answer, status_code=202)
+    finally:
+        entry[1] -= 1
+        if entry[1] == 0 and _inflight.get(inflight_key) is entry:
+            del _inflight[inflight_key]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -669,8 +748,9 @@ async def session_state(sid: str, request: Request, profile: str = ""):
     sid = _session_id(sid)
     authority, http_actor = _caller(request, profile)
     actor = _actor(authority, http_actor)
-    ref = await _authorize(authority, actor, sid, "session:read")
-    handle = await authority.resolve(actor, ref)
+    async with _owner_scope(authority):
+        ref = await _authorize(authority, actor, sid, "session:read")
+        handle = await authority.resolve(actor, ref)
     stream = authority.sessions[sid].event_stream
     epoch, seq = stream.watermark()
     working = handle.execution_state == "running"
@@ -717,10 +797,19 @@ def watch_event(params):
         return {"seq": seq, "type": "status", "kind": _text(payload.get("kind"), 40),
                 "text": _text(payload.get("text"), 200)}
     if kind == "message.complete":
+        # ``text`` is the whole reply when Hermes sends it; empty when the reply already went out as deltas (or a
+        # queued message was cancelled: ``outcome`` says so).
         text = payload.get("text") if isinstance(payload.get("text"), str) else ""
+        outcome = payload.get("outcome") if isinstance(payload.get("outcome"), str) else None
+        status = payload.get("status") if isinstance(payload.get("status"), str) else None
         event = {"seq": seq, "type": "turn.done",
                  "admission_id": payload.get("admission_id") or params.get("admission_id"),
-                 "status": _text(payload.get("status") or "complete", 20), "text": text[:DONE_TEXT_MAX]}
+                 "status": _text(status or ("cancelled" if outcome == "cancelled" else "complete"), 20),
+                 "text": text[:DONE_TEXT_MAX]}
+        if outcome:
+            event["outcome"] = _text(outcome, 20)
+        if isinstance(payload.get("warning"), str) and payload["warning"]:
+            event["warning"] = _text(payload["warning"], 300)
         if len(text) > DONE_TEXT_MAX:
             event["truncated"] = True
         surface = payload.get("error_surface")
@@ -756,9 +845,9 @@ class Bridge:
     blocks, never raises. Past ``limit`` frames it stops listening (``overflowed``); the frames are still in Hermes's
     replay ring, so the next request resumes from its cursor, or learns it must reload (``gap``)."""
 
-    def __init__(self, loop, limit=QUEUE_MAX):
+    def __init__(self, loop, limit=None):
         self._loop = loop
-        self._limit = limit
+        self._limit = limit or QUEUE_MAX
         self._frames = deque()
         self._mutex = threading.Lock()
         self._wake = asyncio.Event()
@@ -901,7 +990,8 @@ def _take(frames, epoch, seq):
 async def _listen(request, profile, sid):
     authority, http_actor = _caller(request, profile)
     actor = _actor(authority, http_actor)
-    await _authorize(authority, actor, sid, "session:read")
+    async with _owner_scope(authority):
+        await _authorize(authority, actor, sid, "session:read")
     live = authority.sessions[sid]
     return authority, actor, live
 
