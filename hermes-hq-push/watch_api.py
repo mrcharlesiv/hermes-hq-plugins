@@ -1,0 +1,1015 @@
+"""Hermes HQ on an Apple Watch without its iPhone (#1149, phase 1): plain HTTP under
+``/api/plugins/hermes-hq-push/watch/v1/``.
+
+A watch on LTE can't open a WebSocket, and Hermes takes a typed message and sends a turn's events only over its socket
+(``/api/ws``). These routes give the watch the same verbs over HTTP, in the gateway's own process, behind the dashboard's
+own sign-in (cookie, bearer, Cloudflare Access): no new secret, no new login.
+
+Phase 1 is the chat: ``capabilities``, ``bots`` and a bot's ``avatar``, sending a message (queued, or steered into the
+running turn), a chat's ``state`` and its turn ``events`` (long-poll JSON, or SSE). Approvals, questions, model and
+favourites come later; their flags are false.
+
+Every chat verb goes through the ``SessionAuthority`` the socket uses (``gateway/session_authority.py``), as an actor
+WITHOUT ``session:operator``: Hermes's own ``authorize`` then lets only the chat's owner in (``same_owner``), checks the
+profile and restores a chat that isn't live. A send is Hermes's own durable admission, idempotent on the watch's
+``client_id``. Events come from the chat's own event stream: an observer that only appends to a bounded queue (it runs
+in the turn's thread under the stream's lock, so it never blocks), the cursor and replay are Hermes's (``since``).
+
+Hermes's internals are not a public API. ``probe()`` checks, once per process, the signatures this module calls; a
+feature whose check fails is off in ``capabilities`` and its routes answer 501 ``feature_unavailable``, and the watch
+keeps the relay through the iPhone. Without a session authority in this process (``hermes dashboard`` alone, or a
+plugin host with ``plugins.isolation: host``) the chat routes answer 503 ``authority_unavailable``.
+
+Never logged: message text, tokens, cookies.
+"""
+import asyncio
+import dataclasses
+import hashlib
+import importlib
+import inspect
+import json
+import logging
+import re
+import sys
+import threading
+import time
+import uuid
+from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+log = logging.getLogger("hermes-hq-push")
+
+API_VERSION = 1
+TEXT_MAX = 16_000            # characters of one message from the watch (dictation, a short reply)
+BODY_MAX = 256 * 1024        # bytes of one request body
+WAIT_MAX = 25.0              # seconds a long-poll may wait (under the usual 30 s proxy/CF idle limits)
+QUEUE_MAX = 512              # frames one request may hold before it stops listening (the next one replays)
+STREAMS_PER_CALLER = 2       # open polls/streams per signed-in person and chat; a third closes the oldest
+STREAMS_PER_SESSION = 8      # open polls/streams per chat, everyone together
+SSE_HEARTBEAT = 15.0
+SSE_MAX_SECONDS = 300.0      # one SSE response's life; the watch reconnects with Last-Event-ID
+BATCH_WINDOW = 0.25          # a long-poll that got a frame waits this long for more (fewer LTE round trips)
+DONE_TEXT_MAX = 32_000       # characters of the final reply in ``turn.done``
+AVATAR_MAX = 5 * 1024 * 1024
+MEMO_TTL = 900.0             # seconds a send's answer is kept for an exact retry (a steer has no durable receipt)
+MEMO_MAX = 512
+
+PHASE_1 = ("send", "steer", "events_poll", "events_sse", "bots", "avatars")
+LATER = ("approvals", "questions", "model", "reasoning", "favorites")
+_CAPABILITIES = frozenset({"session:read", "session:submit", "session:control"})   # never session:operator
+_CLIENT_ID = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,255}$")
+_BOT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_CURSOR = re.compile(r"^([A-Za-z0-9]{1,64}):(\d{1,18})$")
+_ORIGIN_KINDS = {"watch": "Apple Watch"}
+# The same marks the app's MessageOrigin strips from a device name (#1158), so a name can't close the bracket.
+_ORIGIN_FORBIDDEN = set("[]{}<>\"'\u201c\u201d\u2018\u2019")
+_AVATAR_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}   # Hermes's own asset types
+_AVATAR_MAGIC = {"png": [(0, 8, b"\x89PNG\r\n\x1a\n")], "jpg": [(0, 3, b"\xff\xd8\xff")],
+                 "webp": [(0, 4, b"RIFF"), (8, 12, b"WEBP")]}
+
+_STATUS = {
+    "unauthorized": 401, "permission_denied": 403, "profile_mismatch": 403, "not_found": 404,
+    "profile_not_found": 404, "invalid_params": 400, "invalid_profile": 400, "profile_required": 400,
+    "invalid_cursor": 400, "invalid_name": 400, "unsupported_media_type": 415, "text_too_long": 413,
+    "body_too_large": 413, "runtime_draining": 409, "admission_conflict": 409, "stale_generation": 409,
+    "steer_rejected": 409, "too_many_streams": 429, "feature_unavailable": 501, "authority_unavailable": 503,
+    "storage_unavailable": 503,
+}
+
+router = APIRouter(prefix="/watch/v1")
+
+
+class WatchError(Exception):
+    """A refusal with the contract's reason; the route answers ``{"ok": false, "error": reason}``."""
+
+    def __init__(self, reason, status=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status or _STATUS.get(reason, 409)
+
+    def response(self):
+        return JSONResponse({"ok": False, "error": self.reason}, status_code=self.status)
+
+
+def _refusal(exc):
+    """Hermes's ``RuntimeStoreError`` as a WatchError (its reason is a short code, never content)."""
+    return WatchError(str(getattr(exc, "reason", "") or "refused"))
+
+
+def _is_store_error(exc):
+    return type(exc).__name__ == "RuntimeStoreError" and hasattr(exc, "reason")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Which of Hermes's internals this Hermes has (checked once per process)
+# ---------------------------------------------------------------------------------------------------------------------
+
+_probe_lock = threading.Lock()
+_probed = None
+
+
+def _params(fn):
+    return list(inspect.signature(fn).parameters)
+
+
+def _kwonly(fn):
+    return {name for name, p in inspect.signature(fn).parameters.items() if p.kind is p.KEYWORD_ONLY}
+
+
+def _fields(cls):
+    return [field.name for field in dataclasses.fields(cls)]
+
+
+def _checks():
+    """{name: bool} for each internal this module calls. Each check imports lazily and never raises."""
+    found = {}
+
+    def check(name, test):
+        try:
+            found[name] = bool(test())
+        except Exception:
+            found[name] = False
+
+    def context():
+        from hermes_cli.web_server_sessions import _session_mutation_context
+        return _params(_session_mutation_context)[:2] == ["request", "profile"]
+
+    def contract():
+        from gateway.session_contract import AdmissionReceipt, SessionActor, SessionHandle, SessionRef, Submission
+        return (_fields(SessionActor) == ["subject", "profile_id", "capabilities", "transport_id"]
+                and _fields(SessionRef) == ["profile_id", "session_id"]
+                and _fields(Submission) == ["request_id", "ref", "payload", "intent"]
+                and {"admission_id", "sequence", "status", "execution_generation"} <= set(_fields(AdmissionReceipt))
+                and {"execution_generation", "execution_state"} <= set(_fields(SessionHandle)))
+
+    def authority():
+        from gateway.session_authority import SessionAuthority
+        return (_params(SessionAuthority.authorize)[:4] == ["self", "actor", "ref", "capability"]
+                and _params(SessionAuthority.resolve)[:3] == ["self", "actor", "ref"]
+                and inspect.iscoroutinefunction(SessionAuthority.resolve))
+
+    def submit():
+        from gateway.session_authority import SessionAuthority
+        from gateway.session_cli_turn import admit_cli_turn  # noqa: F401 — the api_text field (origin line)
+        return (_params(SessionAuthority.submit)[:3] == ["self", "actor", "request"]
+                and inspect.iscoroutinefunction(SessionAuthority.submit))
+
+    def steer():
+        from gateway import session_busy_controls as busy
+        return (_params(busy.correct)[:3] == ["connection", "ref", "params"] and "verb" in _kwonly(busy.correct)
+                and inspect.iscoroutinefunction(busy.correct)
+                and _params(busy.busy_config)[:3] == ["connection", "ref", "params"]
+                and inspect.iscoroutinefunction(busy.busy_config))
+
+    def events():
+        from gateway.session_events import SessionEvents
+        stream = SessionEvents()
+        return (isinstance(stream.observers, set) and hasattr(stream.lock, "acquire")
+                and isinstance(stream.execution, dict)
+                and _params(SessionEvents.since)[:3] == ["self", "epoch", "sequence"]
+                and _params(SessionEvents.watermark)[:1] == ["self"]
+                and _params(SessionEvents.publish)[:3] == ["self", "session_id", "payload"]
+                and _params(SessionEvents.progress_for)[:2] == ["self", "generation"])
+
+    def profiles():
+        from hermes_cli import profiles as p
+        return all(callable(getattr(p, name, None)) for name in
+                   ("list_profiles", "get_profile_dir", "validate_profile_name", "profile_exists"))
+
+    for name, test in (("context", context), ("contract", contract), ("authority", authority), ("submit", submit),
+                       ("steer", steer), ("events", events), ("profiles", profiles)):
+        check(name, test)
+    return found
+
+
+def probe(refresh=False):
+    """``{"features": {...}, "checks": {...}}`` for this process's Hermes; computed once (``refresh`` for tests)."""
+    global _probed
+    with _probe_lock:
+        if _probed is None or refresh:
+            c = _checks()
+            chat = c["context"] and c["contract"] and c["authority"]
+            send = chat and c["submit"]
+            events = chat and c["events"]
+            features = {"send": send, "steer": send and c["steer"], "events_poll": events, "events_sse": events,
+                        "bots": c["profiles"], "avatars": c["profiles"]}
+            features.update({name: False for name in LATER})
+            failed = sorted(name for name, ok in c.items() if not ok)
+            if failed:
+                log.warning("hermes-hq-push: watch API checks failed on this Hermes: %s", ", ".join(failed))
+            _probed = {"features": features, "checks": c}
+        return _probed
+
+
+def _require(feature):
+    if not probe()["features"].get(feature):
+        raise WatchError("feature_unavailable")
+
+
+def _plugin_version():
+    core = sys.modules.get("hermes_hq_push_core")
+    version = getattr(core, "PLUGIN_VERSION", None)
+    if version:
+        return str(version)
+    try:
+        for line in (Path(__file__).parent / "plugin.yaml").read_text(encoding="utf-8").splitlines():
+            if line.startswith("version:"):
+                return line.split(":", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _hermes_version():
+    try:
+        from hermes_cli import __version__
+        return str(__version__)
+    except Exception:
+        return "unknown"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Who is asking, and the chat's owner
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _caller(request, profile, *, need_authority=True):
+    """``(authority, http_actor)`` for a signed-in caller, through Hermes's own ``_session_mutation_context`` (the
+    principal from the dashboard's cookie or bearer, a native grant, or the loopback token; the profile's own authority).
+
+    ``need_authority=False`` (capabilities, bots, avatars): signed in is enough, ``authority`` may be None."""
+    if not isinstance(profile, str) or not profile.strip():
+        raise WatchError("profile_required")
+    state = request.state
+    if (getattr(state, "hosted_http_authenticated", None) is True
+            and getattr(state, "native_http_principal", None) is None and getattr(state, "session", None) is None):
+        # A plugin host (``plugins.isolation: host``): Hermes judged the sign-in on its own side; there is no live
+        # authority in this process.
+        if need_authority:
+            raise WatchError("authority_unavailable")
+        return None, None
+    try:
+        from hermes_cli.web_server_sessions import _session_mutation_context
+    except Exception:
+        raise WatchError("authority_unavailable") from None
+    try:
+        authority, actor = _session_mutation_context(request, profile.strip())
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, str) else ""
+        if exc.status_code == 401:
+            raise WatchError("unauthorized") from None
+        if exc.status_code == 400:
+            raise WatchError("invalid_profile") from None
+        if exc.status_code == 404:
+            raise WatchError("profile_not_found") from None
+        if not need_authority and exc.status_code in (403, 503):
+            # Raised only after the caller was identified: signed in, just no authority for this profile here.
+            return None, None
+        if exc.status_code == 403:
+            raise WatchError("profile_mismatch" if detail == "profile_mismatch" else "permission_denied") from None
+        raise WatchError("authority_unavailable") from None
+    if authority is None and need_authority:
+        raise WatchError("authority_unavailable")
+    return authority, actor
+
+
+def _actor(authority, http_actor):
+    """The watch's own actor: the caller's identity, this profile, and no ``session:operator`` (so ``authorize`` lets
+    only the chat's owner in, as on the socket)."""
+    from gateway.session_contract import SessionActor
+    return SessionActor(http_actor.subject, authority.profile_id, _CAPABILITIES, "hq-watch:" + uuid.uuid4().hex[:16])
+
+
+def _session_id(sid):
+    if not isinstance(sid, str) or not _SESSION_ID.match(sid):
+        raise WatchError("invalid_params")
+    return sid
+
+
+async def _authorize(authority, actor, sid, capability):
+    """Hermes's ``authorize`` (owner, profile, capability; restores a chat that isn't live). The socket first commits a
+    pending compression catch-up off the loop for a chat it hasn't restored; so does this."""
+    from gateway.session_contract import SessionRef
+    ref = SessionRef(authority.profile_id, sid)
+    if not getattr(authority, "retiring", False) and sid not in getattr(authority, "sessions", {sid: None}):
+        try:
+            from gateway.session_local_adoption import adopt_before_restore
+        except Exception:
+            adopt_before_restore = None
+        if adopt_before_restore is not None:
+            try:
+                await adopt_before_restore(authority, sid)
+            except Exception as exc:
+                if not _is_store_error(exc):
+                    raise
+    try:
+        authority.authorize(actor, ref, capability)
+    except Exception as exc:
+        if _is_store_error(exc):
+            raise _refusal(exc) from None
+        raise
+    return ref
+
+
+@asynccontextmanager
+async def _owner_scope(authority):
+    """The owning profile's runtime scope, as the socket's dispatch enters it (multi-profile gateways)."""
+    try:
+        from gateway.session_authorities import async_owner_scope
+    except Exception:
+        async_owner_scope = None
+    if async_owner_scope is None:
+        yield
+        return
+    async with async_owner_scope(authority):
+        yield
+
+
+def _route(fn):
+    """A route's WatchError and Hermes refusal as the contract's JSON answer."""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except WatchError as error:
+            return error.response()
+        except Exception as exc:
+            if _is_store_error(exc):
+                return _refusal(exc).response()
+            raise
+    return wrapper
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# capabilities
+# ---------------------------------------------------------------------------------------------------------------------
+
+@router.get("/capabilities")
+@_route
+async def capabilities(request: Request, profile: str = ""):
+    """What this gateway offers the watch. The watch asks at launch and every few hours, and turns on only what has
+    a true flag; a 404 here (an older plugin) or a false flag keeps the relay through the iPhone."""
+    authority, _ = _caller(request, profile, need_authority=False)
+    found = probe()["features"]
+    live = authority is not None
+    features = {name: bool(found.get(name)) and (live or name in ("bots", "avatars")) for name in PHASE_1}
+    features.update({name: False for name in LATER})
+    return {"ok": True, "api": API_VERSION, "plugin": _plugin_version(), "hermes": _hermes_version(),
+            "authority": live, "features": features,
+            "limits": {"text_max": TEXT_MAX, "wait_max": WAIT_MAX, "queue_max": QUEUE_MAX,
+                       "streams_per_caller": STREAMS_PER_CALLER, "sse_max_seconds": SSE_MAX_SECONDS,
+                       "sse_heartbeat": SSE_HEARTBEAT}}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# bots and avatars
+# ---------------------------------------------------------------------------------------------------------------------
+
+_avatar_cache = {}   # path -> (size, mtime_ns, etag)
+_avatar_cache_lock = threading.Lock()
+
+
+def _avatar_file(profile_dir):
+    """``(path, ext)`` of a bot's avatar inside its own ``assets`` folder, or None. A link pointing out of the bot's
+    folder is not followed."""
+    base = Path(profile_dir).resolve()
+    for ext in _AVATAR_TYPES:
+        candidate = base / "assets" / f"avatar.{ext}"
+        try:
+            if not candidate.is_file():
+                continue
+            real = candidate.resolve()
+            real.relative_to(base)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        return real, ext
+    return None
+
+
+def _sniffed(blob, ext):
+    return all(blob[start:end] == magic for start, end, magic in _AVATAR_MAGIC[ext])
+
+
+def _avatar_etag(path, blob=None):
+    """A strong ETag (content hash), cached per file while its size and mtime stay."""
+    st = path.stat()
+    with _avatar_cache_lock:
+        hit = _avatar_cache.get(str(path))
+        if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+            return hit[2]
+    if blob is None:
+        blob = path.read_bytes()
+    etag = '"' + hashlib.sha256(blob).hexdigest()[:32] + '"'
+    with _avatar_cache_lock:
+        if len(_avatar_cache) > 256:
+            _avatar_cache.clear()
+        _avatar_cache[str(path)] = (st.st_size, st.st_mtime_ns, etag)
+    return etag
+
+
+def _bot_rows():
+    from hermes_cli.profiles import list_profiles
+    rows = []
+    for info in list_profiles():
+        name = str(getattr(info, "name", "") or "")
+        if not name:
+            continue
+        row = {"name": name, "display_name": str(getattr(info, "display_name", "") or ""),
+               "bot_title": str(getattr(info, "bot_title", "") or ""),
+               "is_default": bool(getattr(info, "is_default", False)),
+               "model": getattr(info, "model", None), "provider": getattr(info, "provider", None),
+               "gateway_running": bool(getattr(info, "gateway_running", False)),
+               "has_avatar": False, "avatar_etag": None}
+        try:
+            found = _avatar_file(getattr(info, "path"))
+            if found is not None and found[0].stat().st_size <= AVATAR_MAX:
+                row["has_avatar"], row["avatar_etag"] = True, _avatar_etag(found[0])
+        except Exception:
+            log.debug("hermes-hq-push: watch avatar check failed for a bot", exc_info=True)
+        rows.append(row)
+    return rows
+
+
+@router.get("/bots")
+@_route
+async def bots(request: Request, profile: str = ""):
+    """This Hermes's bots (profiles) for the watch's bot picker, each with ``has_avatar`` and its ``avatar_etag``."""
+    _require("bots")
+    _caller(request, profile, need_authority=False)
+    return {"ok": True, "bots": await asyncio.to_thread(_bot_rows)}
+
+
+def _read_avatar(name):
+    """``(bytes, mime, etag)`` or None. The name is a profile name Hermes accepts; the file must be the bot's own
+    avatar, a real image of its declared type, and not over AVATAR_MAX."""
+    from hermes_cli import profiles
+    try:
+        profiles.validate_profile_name(name)
+    except Exception:
+        raise WatchError("invalid_name") from None
+    if not profiles.profile_exists(name):
+        return None
+    found = _avatar_file(profiles.get_profile_dir(name))
+    if found is None:
+        return None
+    path, ext = found
+    if path.stat().st_size > AVATAR_MAX:
+        return None
+    blob = path.read_bytes()
+    if not _sniffed(blob, ext):
+        return None
+    return blob, _AVATAR_TYPES[ext], _avatar_etag(path, blob)
+
+
+@router.get("/bots/{name}/avatar")
+@_route
+async def bot_avatar(name: str, request: Request, profile: str = ""):
+    """A bot's avatar image with a strong ``ETag``; ``If-None-Match`` answers 304."""
+    _require("avatars")
+    _caller(request, profile, need_authority=False)
+    if not _BOT_NAME.match(name or ""):
+        raise WatchError("invalid_name")
+    found = await asyncio.to_thread(_read_avatar, name)
+    if found is None:
+        raise WatchError("not_found")
+    blob, mime, etag = found
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"}
+    wanted = [tag.strip() for tag in request.headers.get("if-none-match", "").split(",")]
+    if etag in wanted or "*" in wanted:
+        return Response(status_code=304, headers=headers)
+    return Response(content=blob, media_type=mime, headers=headers)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Sending a message
+# ---------------------------------------------------------------------------------------------------------------------
+
+_memo = OrderedDict()   # (subject, profile_id, session, client_id) -> (time, digest, answer)
+_memo_lock = threading.Lock()
+
+
+def _memo_get(key, digest):
+    now = time.monotonic()
+    with _memo_lock:
+        for stale in [k for k, v in _memo.items() if now - v[0] > MEMO_TTL]:
+            _memo.pop(stale, None)
+        hit = _memo.get(key)
+    if hit is None:
+        return None
+    if hit[1] != digest:
+        raise WatchError("admission_conflict")   # the same client_id with another message
+    return dict(hit[2])
+
+
+def _memo_put(key, digest, answer):
+    with _memo_lock:
+        _memo[key] = (time.monotonic(), digest, dict(answer))
+        _memo.move_to_end(key)
+        while len(_memo) > MEMO_MAX:
+            _memo.popitem(last=False)
+
+
+def _origin_name(name):
+    """The device name as the app's MessageOrigin cleans it (#1158): no control or format characters, no brackets or
+    quotes, whitespace collapsed, at most 40 characters; a generic name ("Apple Watch") is no name."""
+    if not isinstance(name, str):
+        return None
+    import unicodedata
+    kept = "".join(ch for ch in name if ch not in _ORIGIN_FORBIDDEN
+                   and unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"))
+    cleaned = " ".join(kept.split())[:40].strip()
+    generic = {"apple watch", "watch", "iphone", "ipad", "mac", ""}
+    return None if cleaned.lower() in generic else cleaned
+
+
+def origin_line(origin):
+    """The model-only attribution line the app adds (#1158): ``[Sent from HQ on Apple Watch “Name”]``."""
+    kind = _ORIGIN_KINDS[origin["kind"]]
+    name = _origin_name(origin.get("name"))
+    return f"[Sent from HQ on {kind}" + (f" \u201c{name}\u201d" if name else "") + "]"
+
+
+async def _json_body(request):
+    if "application/json" not in request.headers.get("content-type", "").lower():
+        # Also what keeps a cross-site HTML form from posting here: it cannot send JSON without a CORS preflight.
+        raise WatchError("unsupported_media_type")
+    raw = await request.body()
+    if len(raw) > BODY_MAX:
+        raise WatchError("body_too_large")
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        raise WatchError("invalid_params") from None
+    if not isinstance(body, dict):
+        raise WatchError("invalid_params")
+    return body
+
+
+def _message_in(body):
+    if set(body) - {"client_id", "text", "mode", "origin", "voice"}:
+        raise WatchError("invalid_params")
+    client_id, text, mode = body.get("client_id"), body.get("text"), body.get("mode", "queue")
+    origin = body.get("origin", {"kind": "watch"})
+    if not isinstance(client_id, str) or not _CLIENT_ID.match(client_id):
+        raise WatchError("invalid_params")
+    if not isinstance(text, str) or not text.strip():
+        raise WatchError("invalid_params")
+    if len(text) > TEXT_MAX:
+        raise WatchError("text_too_long")
+    if mode not in ("queue", "steer", "auto"):
+        raise WatchError("invalid_params")
+    if (not isinstance(origin, dict) or set(origin) - {"kind", "name"} or origin.get("kind") not in _ORIGIN_KINDS
+            or not isinstance(origin.get("name", ""), (str, type(None)))):
+        raise WatchError("invalid_params")
+    if "voice" in body and type(body["voice"]) is not bool:
+        raise WatchError("invalid_params")
+    return client_id, text, mode, origin
+
+
+def _cursor_now(authority, sid):
+    live = authority.sessions.get(sid)
+    if live is None:
+        return None
+    epoch, seq = live.event_stream.watermark()
+    return f"{epoch}:{seq}"
+
+
+def _admitted_before(authority, actor, sid, request_id):
+    """Whether Hermes already holds this exact send as an admission (an LTE retry of a send that fell back to the
+    queue). Optional: an older store without the lookup just answers False."""
+    try:
+        from hermes_state_runtime import find_session_admission
+        return find_session_admission(authority.db, principal_id=actor.subject, session_id=sid,
+                                      request_id=request_id) is not None
+    except Exception:
+        return False
+
+
+async def _steer(authority, actor, ref, text, mode):
+    """Hermes's own ``session.steer`` (``correct``): the text joins the running turn after its current tool batch.
+    ``None`` when there is nothing to steer (no turn, another turn, a managed worker, or ``auto`` while the chat's busy
+    mode isn't ``steer``): the caller queues it instead. Never interrupts."""
+    from gateway import session_busy_controls as busy
+    connection = SimpleNamespace(authority=authority, actor=actor)
+    handle = await authority.resolve(actor, ref)
+    if handle.execution_state != "running":
+        return None
+    if mode == "auto":
+        config = await busy.busy_config(connection, ref, {"session_id": ref.session_id, "key": "busy"})
+        if (config or {}).get("value") != "steer":
+            return None
+    params = {"session_id": ref.session_id, "text": text, "execution_generation": handle.execution_generation}
+    try:
+        result = await busy.correct(connection, ref, params, verb="steer")
+    except Exception as exc:
+        if _is_store_error(exc) and exc.reason in ("stale_generation", "unsupported_control", "execution_not_ready"):
+            return None
+        raise
+    if result.get("status") == "queued":
+        return {"status": "steered", "execution_generation": handle.execution_generation}
+    if result.get("status") == "rejected" and result.get("delivered") is False:
+        return None   # Hermes's own "not delivered, send it as the next prompt"
+    raise WatchError("steer_rejected")   # a live agent's refusal may follow delivery: never send it twice
+
+
+@router.post("/sessions/{sid}/messages", status_code=202)
+@_route
+async def send_message(sid: str, request: Request, profile: str = ""):
+    """Send the watch's message into a chat: ``queue`` (Hermes's durable FIFO, the default), ``steer`` (into the running
+    turn, else queued) or ``auto`` (steer only when the chat's busy mode is ``steer``). Idempotent on ``client_id``."""
+    _require("send")
+    sid = _session_id(sid)
+    client_id, text, mode, origin = _message_in(await _json_body(request))
+    authority, http_actor = _caller(request, profile)
+    actor = _actor(authority, http_actor)
+    ref = await _authorize(authority, actor, sid, "session:submit")
+    request_id = "hq-watch:" + client_id
+    digest = hashlib.sha256(json.dumps([text, mode, origin], sort_keys=True).encode()).hexdigest()
+    memo_key = (actor.subject, authority.profile_id, sid, client_id)
+    answer = _memo_get(memo_key, digest)
+    if answer is not None:
+        return JSONResponse(answer, status_code=202)
+    cursor = _cursor_now(authority, sid)   # before the send: the turn's first frame comes after it
+    from gateway.session_contract import Submission
+    answer = None
+    async with _owner_scope(authority):
+        if mode != "queue" and probe()["features"].get("steer") and not _admitted_before(authority, actor, sid,
+                                                                                           request_id):
+            steered = await _steer(authority, actor, ref, text, mode)
+            if steered is not None:
+                answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
+        if answer is None:
+            payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
+            receipt = await authority.submit(actor, Submission(request_id, ref, payload, "queue"))
+            answer = {"ok": True, "status": receipt.status, "admission_id": receipt.admission_id,
+                      "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
+                      "cursor": cursor, "mode": mode}
+            if mode != "queue":
+                answer["fallback"] = "queue"
+    _memo_put(memo_key, digest, answer)
+    return JSONResponse(answer, status_code=202)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A chat's state and its turn events
+# ---------------------------------------------------------------------------------------------------------------------
+
+@router.get("/sessions/{sid}/state")
+@_route
+async def session_state(sid: str, request: Request, profile: str = ""):
+    """Whether a turn runs, which one, its current tool, and the events cursor to poll from."""
+    _require("events_poll")
+    sid = _session_id(sid)
+    authority, http_actor = _caller(request, profile)
+    actor = _actor(authority, http_actor)
+    ref = await _authorize(authority, actor, sid, "session:read")
+    handle = await authority.resolve(actor, ref)
+    stream = authority.sessions[sid].event_stream
+    epoch, seq = stream.watermark()
+    working = handle.execution_state == "running"
+    stamp = dict(stream.execution or {})
+    state = {"ok": True, "session_id": sid, "working": working, "execution_state": handle.execution_state,
+             "execution_generation": handle.execution_generation, "cursor": f"{epoch}:{seq}"}
+    if working:
+        if stamp.get("execution_generation") == handle.execution_generation and stamp.get("admission_id"):
+            state["admission_id"] = stamp["admission_id"]
+        progress = stream.progress_for(handle.execution_generation)
+        if progress.get("tool"):
+            state["tool"] = str(progress["tool"])[:80]
+        if progress.get("progress_at"):
+            state["progress_at"] = progress["progress_at"]
+    return state
+
+
+def _text(value, limit):
+    return value[:limit] if isinstance(value, str) else ""
+
+
+def watch_event(params):
+    """One of Hermes's event frames as the watch reads it, or None for a frame the watch doesn't show. Only what the
+    watch needs: no tool arguments or results, bounded text."""
+    kind = params.get("type")
+    payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
+    seq = params.get("seq")
+    if kind == "message.start":
+        return {"seq": seq, "type": "turn.started", "admission_id": params.get("admission_id"),
+                "execution_generation": params.get("execution_generation")}
+    if kind == "message.delta":
+        if payload.get("text") is None:
+            return {"seq": seq, "type": "segment"}   # Hermes's segment boundary (text before a tool line ends)
+        return {"seq": seq, "type": "delta", "text": _text(payload.get("text"), TEXT_MAX)}
+    if kind == "message.interim":
+        return {"seq": seq, "type": "interim", "text": _text(payload.get("text"), TEXT_MAX)}
+    if kind in ("tool.start", "tool.complete"):
+        event = {"seq": seq, "type": "tool", "phase": "start" if kind == "tool.start" else "done",
+                 "name": _text(payload.get("name") or "tool", 80), "tool_id": _text(payload.get("tool_id"), 120)}
+        if kind == "tool.complete":
+            event["is_error"] = bool(payload.get("is_error"))
+        return event
+    if kind == "status.update":
+        return {"seq": seq, "type": "status", "kind": _text(payload.get("kind"), 40),
+                "text": _text(payload.get("text"), 200)}
+    if kind == "message.complete":
+        text = payload.get("text") if isinstance(payload.get("text"), str) else ""
+        event = {"seq": seq, "type": "turn.done",
+                 "admission_id": payload.get("admission_id") or params.get("admission_id"),
+                 "status": _text(payload.get("status") or "complete", 20), "text": text[:DONE_TEXT_MAX]}
+        if len(text) > DONE_TEXT_MAX:
+            event["truncated"] = True
+        surface = payload.get("error_surface")
+        if isinstance(surface, dict):
+            event["error"] = {key: _text(surface.get(key), 300) for key in ("reason", "title", "message", "layer")
+                              if isinstance(surface.get(key), str)}
+        return event
+    if kind in ("approval.request", "approval.settled", "clarify.request", "clarify.settled"):
+        # Phase 1 only says one is waiting (answer it on the phone); phase 2 answers it here.
+        return {"seq": seq, "type": kind.replace("clarify.", "question."),
+                "execution_generation": params.get("execution_generation")}
+    if kind == "error":
+        return {"seq": seq, "type": "error", "message": _text(payload.get("message"), 500)}
+    return None
+
+
+def coalesce(events):
+    """Adjacent deltas as one (the last one's seq): fewer, larger events over LTE."""
+    out = []
+    for event in events:
+        if event["type"] == "delta" and out and out[-1]["type"] == "delta":
+            out[-1] = {**out[-1], "seq": event["seq"], "text": out[-1]["text"] + event["text"]}
+        else:
+            out.append(event)
+    return out
+
+
+class Bridge:
+    """One request's listener on a chat's event stream.
+
+    ``__call__`` is the stream observer: Hermes calls it in the publishing thread (a turn's worker) while it holds the
+    stream's lock, so it only appends to a bounded deque and wakes the loop with ``call_soon_threadsafe``: O(1), never
+    blocks, never raises. Past ``limit`` frames it stops listening (``overflowed``); the frames are still in Hermes's
+    replay ring, so the next request resumes from its cursor, or learns it must reload (``gap``)."""
+
+    def __init__(self, loop, limit=QUEUE_MAX):
+        self._loop = loop
+        self._limit = limit
+        self._frames = deque()
+        self._mutex = threading.Lock()
+        self._wake = asyncio.Event()
+        self.closed = False
+        self.overflowed = False
+        self.reason = None
+
+    def __call__(self, frame):
+        if self.closed:
+            return
+        params = frame.get("params") if isinstance(frame, dict) else None
+        if not isinstance(params, dict):
+            return
+        with self._mutex:
+            if len(self._frames) >= self._limit:
+                self.overflowed = self.closed = True
+                self.reason = self.reason or "overflow"
+            else:
+                self._frames.append(params)
+        self._signal()
+
+    def _signal(self):
+        try:
+            self._loop.call_soon_threadsafe(self._wake.set)
+        except RuntimeError:   # the loop is closed: nobody is listening any more
+            self.closed = True
+
+    def close(self, reason):
+        self.reason = self.reason or reason
+        self.closed = True
+        self._signal()
+
+    def drain(self):
+        self._wake.clear()
+        with self._mutex:
+            frames = list(self._frames)
+            self._frames.clear()
+        return frames
+
+    async def wait(self, timeout):
+        if timeout <= 0:
+            return
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+
+
+_streams = {}   # (profile_id, session) -> [(subject, Bridge, SessionEvents)]
+_streams_lock = threading.Lock()
+
+
+def open_streams(profile_id=None, sid=None):
+    """How many polls/streams are listening (all, or one chat's); for tests and ``status``."""
+    with _streams_lock:
+        if profile_id is None:
+            return sum(len(entries) for entries in _streams.values())
+        return len(_streams.get((profile_id, sid), ()))
+
+
+def _register(key, subject, bridge, stream):
+    """Count a new listener: a caller's third on the same chat closes its oldest (a watch that lost its connection
+    and reconnected), and a chat takes at most STREAMS_PER_SESSION."""
+    superseded = []
+    with _streams_lock:
+        entries = _streams.get(key, [])
+        mine = [entry for entry in entries if entry[0] == subject]
+        if len(mine) < STREAMS_PER_CALLER and len(entries) >= STREAMS_PER_SESSION:
+            raise WatchError("too_many_streams")
+        while len(mine) >= STREAMS_PER_CALLER:   # replacing one's own oldest never grows the chat's count
+            oldest = mine.pop(0)
+            entries.remove(oldest)
+            superseded.append(oldest)
+        entries.append((subject, bridge, stream))
+        _streams[key] = entries
+    for _, old, old_stream in superseded:
+        old.close("superseded")
+        with old_stream.lock:
+            old_stream.observers.discard(old)
+
+
+def _unregister(key, bridge, stream):
+    with stream.lock:
+        stream.observers.discard(bridge)
+    with _streams_lock:
+        entries = _streams.get(key, [])
+        entries[:] = [entry for entry in entries if entry[1] is not bridge]
+        if not entries:
+            _streams.pop(key, None)
+
+
+def _parse_cursor(value):
+    if value is None or value == "":
+        return None
+    match = _CURSOR.match(value)
+    if not match:
+        raise WatchError("invalid_cursor")
+    return match.group(1), int(match.group(2))
+
+
+def _attach(stream, bridge, cursor):
+    """Replay after ``cursor`` and start listening in ONE hold of the stream's lock: every frame is either in the
+    replay or arrives live, never both, never neither. ``(epoch, seq, replay, gap)``."""
+    with stream.lock:
+        if cursor is None:
+            epoch, seq = stream.watermark()
+            replay = []
+        else:
+            found = stream.since(*cursor)
+            epoch, seq = found["epoch"], found["latest_seq"]
+            if found["snapshot_required"]:
+                return epoch, seq, [], True
+            replay = found["events"]
+            seq = cursor[1]
+        stream.observers.add(bridge)
+    return epoch, seq, replay, False
+
+
+def _gap(epoch, seq):
+    return {"seq": seq, "type": "gap", "snapshot_required": True, "cursor": f"{epoch}:{seq}"}
+
+
+def _take(frames, epoch, seq):
+    """Map raw frames after ``seq``: ``(events, seq, gap)``. A frame from another epoch (Hermes restarted the chat's
+    sequence) is a gap: the watch reloads the chat."""
+    events = []
+    for params in frames:
+        if params.get("replay_epoch") not in (None, epoch):
+            return events, seq, True
+        number = params.get("seq")
+        if not isinstance(number, int) or number <= seq:
+            continue
+        seq = number
+        event = watch_event(params)
+        if event is not None:
+            events.append(event)
+    return events, seq, False
+
+
+async def _listen(request, profile, sid):
+    authority, http_actor = _caller(request, profile)
+    actor = _actor(authority, http_actor)
+    await _authorize(authority, actor, sid, "session:read")
+    live = authority.sessions[sid]
+    return authority, actor, live
+
+
+async def _poll(authority, actor, live, sid, cursor, wait):
+    loop = asyncio.get_running_loop()
+    stream = live.event_stream
+    bridge = Bridge(loop)
+    key = (authority.profile_id, sid)
+    _register(key, actor.subject, bridge, stream)
+    try:
+        epoch, seq, replay, gap = _attach(stream, bridge, cursor)
+        if gap:
+            return {"ok": True, "events": [_gap(epoch, seq)], "cursor": f"{epoch}:{seq}", "snapshot_required": True}
+        events, seq, gap = _take(replay, epoch, seq)
+        deadline = loop.time() + wait
+        while not events and not gap and not bridge.closed:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await bridge.wait(remaining)
+            got, seq, gap = _take(bridge.drain(), epoch, seq)
+            events += got
+            if events and not gap and not any(e["type"] == "turn.done" for e in events):
+                await bridge.wait(min(BATCH_WINDOW, max(0.0, deadline - loop.time())))
+                more, seq, gap = _take(bridge.drain(), epoch, seq)
+                events += more
+        if not gap and authority.sessions.get(sid) is not live:
+            gap = True   # the chat was replaced or retired: this stream ends here
+        if gap:
+            events.append(_gap(epoch, seq))
+        answer = {"ok": True, "events": coalesce(events), "cursor": f"{epoch}:{seq}", "snapshot_required": gap}
+        if bridge.reason == "superseded":
+            answer["superseded"] = True
+        return answer
+    finally:
+        _unregister(key, bridge, stream)
+
+
+def _sse_frame(event, epoch):
+    return (f"id: {epoch}:{event['seq']}\nevent: {event['type']}\n"
+            f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n")
+
+
+async def sse_stream(request, authority, actor, live, sid, cursor):
+    """Server-sent events for a watch with the app on screen: the same bridge, a ``: ping`` every SSE_HEARTBEAT
+    seconds, and an end after SSE_MAX_SECONDS, a gap, an overflow or a newer stream of the same caller (the watch
+    reconnects with ``Last-Event-ID``)."""
+    loop = asyncio.get_running_loop()
+    stream = live.event_stream
+    bridge = Bridge(loop)
+    key = (authority.profile_id, sid)
+    _register(key, actor.subject, bridge, stream)
+    try:
+        epoch, seq, replay, gap = _attach(stream, bridge, cursor)
+        yield f"retry: 3000\n: cursor {epoch}:{seq}\n\n"
+        if gap:
+            yield _sse_frame(_gap(epoch, seq), epoch)
+            return
+        events, seq, gap = _take(replay, epoch, seq)
+        for event in coalesce(events):
+            yield _sse_frame(event, epoch)
+        if gap:
+            yield _sse_frame(_gap(epoch, seq), epoch)
+            return
+        ends = loop.time() + SSE_MAX_SECONDS
+        while loop.time() < ends:
+            await bridge.wait(min(SSE_HEARTBEAT, ends - loop.time()))
+            events, seq, gap = _take(bridge.drain(), epoch, seq)
+            if events:
+                for event in coalesce(events):
+                    yield _sse_frame(event, epoch)
+            else:
+                yield ": ping\n\n"
+            if not gap and authority.sessions.get(sid) is not live:
+                gap = True
+            if gap:
+                yield _sse_frame(_gap(epoch, seq), epoch)
+                return
+            if bridge.closed:
+                return   # overflow (resume from the last id replays the rest) or superseded
+            if request is not None and await request.is_disconnected():
+                return
+    finally:
+        _unregister(key, bridge, stream)
+
+
+@router.get("/sessions/{sid}/events")
+@_route
+async def session_events(sid: str, request: Request, profile: str = "", after: str = "", wait: float = 20.0):
+    """A chat's turn events after ``after`` (``epoch:seq`` from ``state``, ``messages`` or the last answer).
+
+    JSON long-poll by default: waits up to ``wait`` seconds (at most WAIT_MAX) for the first event, then answers
+    ``{events, cursor, snapshot_required}``. With ``Accept: text/event-stream``: SSE (``Last-Event-ID`` resumes)."""
+    sse = "text/event-stream" in request.headers.get("accept", "").lower()
+    _require("events_sse" if sse else "events_poll")
+    sid = _session_id(sid)
+    cursor = _parse_cursor(after or (request.headers.get("last-event-id", "") if sse else ""))
+    if not isinstance(wait, (int, float)) or wait != wait:
+        raise WatchError("invalid_params")
+    wait = min(max(float(wait), 0.0), WAIT_MAX)
+    authority, actor, live = await _listen(request, profile, sid)
+    if sse:
+        return StreamingResponse(sse_stream(request, authority, actor, live, sid, cursor),
+                                 media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+    return await _poll(authority, actor, live, sid, cursor, wait)
+
+
+# Phase 2/3 (approvals, questions, prompts, model, reasoning, favorites) are not routes yet: they answer 404, and
+# their capability flags are false.
