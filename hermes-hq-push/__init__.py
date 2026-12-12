@@ -71,6 +71,10 @@ moves them into the person's Main vault on their tick (``move_private``), so the
 0.9.95: show_first.py and ask_cards.py always require visible plain-text context in chat before any clarify card
 (cold step-1 questions, after any research/work tool such as web_search/web_extract/terminal/browser, and before
 follow-up clarify calls), ignoring hidden <think> blocks so the person always knows what they're agreeing to.
+0.9.103: gateway_logins.py finds Hermes's local adapter through the gateway runner (not only the ones it saw being
+built) and keeps the state its wrappers and the pre_tool_call hook share in one place however many times this file is
+loaded, so a bot's clarify in a Bot Chat turn nobody typed (another bot's message) reaches the app again (#60); it logs
+once, with a short reason code, why a question wasn't sent.
 """
 import importlib.util
 import logging
@@ -536,7 +540,7 @@ def _job_clarify(tool_name):
         from tools import approval_context
         key = approval_context.get_current_session_key(default="")
         if not push.bot_chat(key):
-            return None
+            return gateway_logins.declined("not_bot_chat", key)
         path = gateway_logins.socket_path(push.data_dir())
         gateway_logins.note_clarify(path, key)
         message = gateway_logins.clarify_unreachable(path, key)

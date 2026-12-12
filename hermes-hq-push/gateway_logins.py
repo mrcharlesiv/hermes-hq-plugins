@@ -852,11 +852,52 @@ ASK_KINDS = ("approval", "clarify")
 ASK_MARK = "_hermes_hq_job_asks"
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _kinds = {"at": 0.0, "kinds": frozenset(), "path": ""}
-_adapters: "weakref.WeakSet" = weakref.WeakSet()   # Hermes's LocalSessionAdapter(s) in this process
-_noted: dict[str, tuple[dict, frozenset, float]] = {}   # session key → (where, kinds, when): the turn's own context
-_noted_lock = threading.Lock()
-_forwarded: set[str] = set()
+STATE_ATTR = "_hermes_hq_job_asks_state"
+DECLINE_EVERY = 600.0   # one INFO line per reason and chat at most this often (seconds)
+DECLINE_KEPT = 256
+
+
+def _new_state() -> dict:
+    return {"adapters": weakref.WeakSet(),   # Hermes's LocalSessionAdapter(s) seen in this process
+            "noted": {},                      # session key → (where, kinds, when): the turn's own context
+            "lock": threading.Lock(), "forwarded": set(), "declined": {}, "reader": None}
+
+
+# What the wrappers on Hermes's adapter and the pre_tool_call hook share. Hermes can load this file twice in one
+# process (two module copies); the class keeps the first copy's wrappers, so every copy must read and write the one
+# state those wrappers use. It rides on the installed ``send_clarify`` wrapper (STATE_ATTR) and is adopted by ``_adopt``.
+_state = _new_state()
+_adapters: "weakref.WeakSet" = _state["adapters"]
+_noted: dict[str, tuple[dict, frozenset, float]] = _state["noted"]
+_noted_lock = _state["lock"]
+_forwarded: set[str] = _state["forwarded"]
+_declined: dict = _state["declined"]
 _context_reader = None
+
+
+def _local_class():
+    """Hermes's ``LocalSessionAdapter`` when it is already loaded (never imports it: the plugin also runs where it
+    isn't)."""
+    return getattr(sys.modules.get("gateway.session_local"), "LocalSessionAdapter", None)
+
+
+def _adopt_state(state) -> None:
+    global _state, _adapters, _noted, _noted_lock, _forwarded, _declined
+    if not isinstance(state, dict) or state is _state:
+        return
+    _state = state
+    _adapters, _noted, _noted_lock = state["adapters"], state["noted"], state["lock"]
+    _forwarded, _declined = state["forwarded"], state["declined"]
+    if state.get("reader") is None and _context_reader is not None:
+        state["reader"] = _context_reader
+
+
+def _adopt() -> None:
+    """Use the state of the wrappers that are on Hermes's adapter now (they may come from another copy of this
+    file). A class without them (not installed yet, or put back) leaves this copy's own state."""
+    cls = _local_class()
+    if cls is not None:
+        _adopt_state(getattr(cls.__dict__.get("send_clarify"), STATE_ATTR, None))
 
 
 def set_context_reader(reader) -> None:
@@ -864,6 +905,29 @@ def set_context_reader(reader) -> None:
     streams interim assistant bubbles to the app) includes the explanation the bot wrote just before calling clarify."""
     global _context_reader
     _context_reader = reader
+    _adopt()
+    if _state.get("reader") is None:
+        _state["reader"] = reader
+
+
+def declined(reason: str, key: str = "", what: str = "question", detail: str = "") -> None:
+    """Say once at INFO why a question or approval wasn't sent to the app, as a short reason code (never its content).
+    The same reason for the same chat is repeated at most every ``DECLINE_EVERY`` seconds. Always returns None."""
+    try:
+        now = time.monotonic()
+        code = f"{reason}:{detail}" if detail else reason
+        mark = (code, str(key), what)
+        with _noted_lock:
+            if now - _declined.get(mark, -DECLINE_EVERY) < DECLINE_EVERY:
+                return None
+            if len(_declined) >= DECLINE_KEPT:
+                for old in [m for m, at in _declined.items() if now - at >= DECLINE_EVERY] or list(_declined):
+                    _declined.pop(old, None)
+            _declined[mark] = now
+        log.info("hermes-hq-push: %s in %s not sent to the app (%s)", what, chat_of(key) or "-", code)
+    except Exception:
+        pass
+    return None
 NOTE_TTL = 600.0
 # Kept as short as Hermes keeps them: an approval card as long as the approval waits, a question as long as clarify.
 LONGEST = 86400.0
@@ -906,38 +970,84 @@ def bridge_kinds(path: Path) -> frozenset:
 
 
 def _remember_adapter(adapter) -> None:
+    _adopt()
     try:
         _adapters.add(adapter)
     except TypeError:
         pass
 
 
+def _core_adapters() -> list:
+    """The local adapters Hermes itself holds: the gateway runner (the weak reference ``gateway.run`` keeps for its
+    own modules) has one in ``runner.adapters`` for the launch profile and one in ``runner._profile_adapters[name]``
+    per served profile, as ``gateway/session_local_recovery.local_adapter_map`` reads them. Found without any record
+    of ours, so an adapter built before this file wrapped the class is still found. Read only; [] outside the gateway."""
+    try:
+        ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
+        runner = ref() if callable(ref) else None
+        if runner is None:
+            return []
+        from gateway.config import Platform
+        maps = [getattr(runner, "adapters", None)] + list((getattr(runner, "_profile_adapters", None) or {}).values())
+        found = []
+        for adapters in maps:
+            adapter = adapters.get(Platform.LOCAL) if isinstance(adapters, dict) else None
+            if adapter is not None and all(adapter is not other for other in found):
+                found.append(adapter)
+        return found
+    except Exception:
+        return []
+
+
+def _adapter_for(chat: str):
+    """The local adapter that holds this chat: one we saw (fast), else one Hermes holds (and then remembered)."""
+    _adopt()
+    for adapter in list(_adapters):
+        if chat in (getattr(adapter, "policies", None) or {}):
+            return adapter
+    for adapter in _core_adapters():
+        if chat in (getattr(adapter, "policies", None) or {}):
+            _remember_adapter(adapter)
+            return adapter
+    return None
+
+
+def _viewer_via(adapter, chat: str, capability: str):
+    """``(answer, why)``: whether a viewer attached to this chat in ``adapter`` holds ``capability`` (True/False), or
+    None with the reason it isn't a plain local chat we can judge (a hosted room, a forwarded peer, no live session)."""
+    policy = (getattr(adapter, "policies", None) or {}).get(chat)
+    if policy is None:
+        return None, "no_policy"
+    if getattr(policy, "source", "") == "bot_room":
+        return None, "bot_room"
+    try:
+        from gateway.session_a2a import is_forward_policy
+        if is_forward_policy(policy):
+            return None, "forwarded_peer"
+    except Exception:
+        return None, "policy_unreadable"
+    live = (getattr(getattr(adapter, "authority", None), "sessions", None) or {}).get(chat)
+    if live is None:
+        return None, "no_live_session"
+    try:
+        with live.event_stream.lock:
+            return any(capability in member.capabilities for member in live.subscribers.values()), ""
+    except Exception:
+        return None, "viewers_unreadable"
+
+
+def _viewer_state(chat: str, capability: str):
+    adapter = _adapter_for(chat)
+    if adapter is None:
+        return None, "no_adapter"
+    return _viewer_via(adapter, chat, capability)
+
+
 def _viewer_can(chat: str, capability: str):
     """Whether a viewer attached to this local chat holds ``capability`` (``session:approve`` answers approvals,
-    ``session:respond`` questions): True/False, or None when this isn't a plain local chat we know (no adapter seen
-    yet, no live session, a hosted room or a forwarded peer), which leaves Hermes alone."""
-    for adapter in list(_adapters):
-        policies = getattr(adapter, "policies", None) or {}
-        if chat not in policies:
-            continue
-        policy = policies[chat]
-        if getattr(policy, "source", "") == "bot_room":
-            return None
-        try:
-            from gateway.session_a2a import is_forward_policy
-            if is_forward_policy(policy):
-                return None
-        except Exception:
-            return None
-        live = (getattr(getattr(adapter, "authority", None), "sessions", None) or {}).get(chat)
-        if live is None:
-            return None
-        try:
-            with live.event_stream.lock:
-                return any(capability in member.capabilities for member in live.subscribers.values())
-        except Exception:
-            return None
-    return None
+    ``session:respond`` questions): True/False, or None when this isn't a plain local chat we know (no adapter holds
+    it, no live session, a hosted room or a forwarded peer), which leaves Hermes alone."""
+    return _viewer_state(chat, capability)[0]
 
 
 def _producer_turn() -> bool:
@@ -952,18 +1062,27 @@ def _producer_turn() -> bool:
 
 def job_turn(key: str, capability: str = "session:approve") -> dict | None:
     """The chat's ``{session_id, home}`` when this thread's turn is one nobody can answer here: a local chat in the
-    gateway, a turn nobody typed, and no viewer attached that could answer. Else None (Hermes as it was)."""
+    gateway, a turn nobody typed, and no viewer attached that could answer. Else None (Hermes as it was), with the
+    reason logged once (``declined``)."""
+    what = "question" if capability == "session:respond" else "approval"
     chat = chat_of(key)
-    if not chat or _serving() or not _producer_turn() or _viewer_can(chat, capability) is not False:
-        return None
+    if not chat:
+        return declined("not_local_chat", key, what)
+    if _serving():
+        return declined("serving", key, what)
+    if not _producer_turn():
+        return declined("not_producer_turn", key, what)
+    viewer, why = _viewer_state(chat, capability)
+    if viewer is not False:
+        return declined("viewer_can_respond" if viewer else "viewer_unknown", key, what, why)
     where = turn()
     if where is None:
         try:
             from hermes_constants import get_hermes_home
         except Exception:
-            return None
+            return declined("no_home", key, what)
         if not _SESSION.fullmatch(chat):
-            return None
+            return declined("bad_id", key, what)
         where = {"session_id": chat, "home": str(get_hermes_home())}
     return where
 
@@ -1070,8 +1189,10 @@ def _approval_turn(path, key, request_id, params, where, timeout):
 def note_clarify(path: Path, key: str) -> None:
     """``pre_tool_call`` for clarify, in the bot's own thread: keep the turn's chat and home for the question's send,
     which runs on the gateway's loop where neither is known (one gateway may run several bots)."""
+    _adopt()
     where = turn()
     if where is None or chat_of(key) == "":
+        declined("no_note", key, "question", "not_a_gateway_turn")
         return
     now = time.monotonic()
     with _noted_lock:
@@ -1081,6 +1202,7 @@ def note_clarify(path: Path, key: str) -> None:
 
 
 def _take_note(key: str):
+    _adopt()
     with _noted_lock:
         kept = _noted.get(key)
     if kept is None or time.monotonic() - kept[2] > NOTE_TTL:
@@ -1101,10 +1223,18 @@ def would_forward_clarify(path: Path, key: str) -> bool:
     return job_turn(key, "session:respond") is not None and "clarify" in bridge_kinds(path)
 
 
+def _original(function):
+    """Hermes's own method under any wrappers of this add-on (from this copy of the file or another)."""
+    while getattr(function, ASK_MARK, False) and hasattr(function, "__wrapped__"):
+        function = function.__wrapped__
+    return function
+
+
 def install_job_asks(data_dir: Path) -> str:
-    """Let a job's Bot Chat turn ask through the app, once per process: "installed", "already", "absent" (no local
-    sessions in this Hermes, or this is the server) or "changed" (Hermes's adapter isn't shaped as expected: left
-    untouched)."""
+    """Let a job's Bot Chat turn ask through the app, once per process: "installed", "already" (wrappers of this or
+    another copy of this file with the shared state are on Hermes's adapter: this copy uses their state),
+    "replaced" (wrappers of an older add-on without it, put back and wrapped again), "absent" (no local sessions in
+    this Hermes, or this is the server) or "changed" (Hermes's adapter isn't shaped as expected: left untouched)."""
     import inspect
 
     try:
@@ -1112,24 +1242,37 @@ def install_job_asks(data_dir: Path) -> str:
     except Exception:
         return "absent"
     send = getattr(LocalSessionAdapter, "send_clarify", None)
+    replaced = False
     if getattr(send, ASK_MARK, False):
-        return "already"
+        state = getattr(send, STATE_ATTR, None)
+        if state is not None:
+            _adopt_state(state)
+            return "already"
+        if getattr(send, "__globals__", None) is globals():
+            return "already"
+        replaced = True   # an older add-on's wrappers keep a record of their own that this copy can't see
     wanted = {"send_clarify": ["self", "chat_id", "question", "choices", "clarify_id", "session_key", "metadata"],
               "__init__": ["self", "authority"], "register_source": ["self", "source"],
               "_unanswerable_clarify": ["self", "chat_id"]}
+    originals = {}
     for name, params in wanted.items():
         try:
-            if list(inspect.signature(getattr(LocalSessionAdapter, name)).parameters) != params:
+            originals[name] = _original(getattr(LocalSessionAdapter, name))
+            if list(inspect.signature(originals[name]).parameters) != params:
                 return "changed"
         except (AttributeError, TypeError, ValueError):
             return "changed"
-    if not inspect.iscoroutinefunction(send):
+    if not inspect.iscoroutinefunction(originals["send_clarify"]):
         return "changed"
     path = socket_path(data_dir)
-    LocalSessionAdapter.send_clarify = _wrap_send_clarify(send, path)
-    LocalSessionAdapter.__init__ = _recording(LocalSessionAdapter.__init__)
-    LocalSessionAdapter.register_source = _recording(LocalSessionAdapter.register_source)
-    return "installed"
+    wrapper = _wrap_send_clarify(originals["send_clarify"], path)
+    setattr(wrapper, STATE_ATTR, _state)
+    LocalSessionAdapter.send_clarify = wrapper
+    LocalSessionAdapter.__init__ = _recording(originals["__init__"])
+    LocalSessionAdapter.register_source = _recording(originals["register_source"])
+    for adapter in _core_adapters():   # built before this wrapped the class (sessions restored at start-up)
+        _remember_adapter(adapter)
+    return "replaced" if replaced else "installed"
 
 
 def _recording(original):
@@ -1166,19 +1309,35 @@ def _wrap_send_clarify(original, path: Path):
 def _forward_clarify(adapter, path, chat_id, question, choices, clarify_id, session_key) -> bool:
     """On the gateway's loop: Hermes would refuse this question (nobody can answer the chat), the app can show it,
     and the bot's own thread noted where the chat is. Then the question goes to the app on its own thread and
-    Hermes hears it was delivered; else Hermes's own send runs."""
-    if _serving() or not chat_of(session_key) or str(chat_id) != chat_of(session_key) \
-            or not _ID.fullmatch(str(clarify_id or "")):
+    Hermes hears it was delivered; else Hermes's own send runs. Each "no" is logged once with its reason."""
+    _adopt()
+
+    def no(reason, detail=""):
+        declined(reason, session_key, "question", detail)
         return False
-    if not adapter._unanswerable_clarify(chat_id) or _viewer_can(str(chat_id), "session:respond") is not False:
-        return False
+
+    if _serving():
+        return no("serving")
+    if not chat_of(session_key):
+        return no("not_local_chat")
+    if str(chat_id) != chat_of(session_key):
+        return no("chat_mismatch")
+    if not _ID.fullmatch(str(clarify_id or "")):
+        return no("bad_id")
+    if not adapter._unanswerable_clarify(chat_id):
+        return no("answerable")   # Hermes asks it itself: a viewer can answer, or a viewer's own turn waits
+    viewer, why = _viewer_via(adapter, str(chat_id), "session:respond")
+    if viewer is not False:
+        return no("viewer_can_respond" if viewer else "viewer_unknown", why)
     kept = _take_note(session_key)
-    if kept is None or "clarify" not in kept[1]:
-        return False
+    if kept is None:
+        return no("no_note", "none_for_turn")
+    if "clarify" not in kept[1]:
+        return no("no_note", "app_cannot_show_it")
     from tools import clarify_gateway
     pending = clarify_gateway.get_pending(clarify_id)
     if pending is None:
-        return False
+        return no("no_pending")
     try:
         timeout = float(clarify_gateway.get_clarify_timeout())
     except Exception:
@@ -1186,9 +1345,10 @@ def _forward_clarify(adapter, path, chat_id, question, choices, clarify_id, sess
     timeout = LONGEST if timeout <= 0 else min(timeout, LONGEST)
     where = kept[0]
     qtext = str(question or "")
-    if callable(_context_reader):
+    reader = _state.get("reader") or _context_reader
+    if callable(reader):
         try:
-            extra = str(_context_reader(where["session_id"]) or "").strip()
+            extra = str(reader(where["session_id"]) or "").strip()
             if extra and extra not in qtext and len(extra) + 2 + len(qtext) <= 15500:
                 qtext = f"{extra}\n\n{qtext}" if qtext else extra
         except Exception:

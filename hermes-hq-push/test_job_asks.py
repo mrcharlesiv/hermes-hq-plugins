@@ -564,6 +564,208 @@ def test_a_question_before_the_turn_was_noted_keeps_hermess_own_path(logins, gat
     assert not sent.success and app.frame("clarify", timeout=1) is None
 
 
+# MARK: A producer turn's question when this add-on wasn't there first (#60)
+
+@pytest.fixture
+def early(logins, folder, adapter_class, monkeypatch):
+    """The gateway's local adapter and its Bot Chat, built BEFORE this add-on wrapped the class (sessions the gateway
+    restores at start-up), whose turn came from another bot's message: nobody typed it, nobody watches."""
+    live = Live()
+    adapter = adapter_class(SimpleNamespace(runner=None, sessions={SESSION: live}, db=object()))
+    adapter.policies[SESSION] = SimpleNamespace(source="cli", platform="cli", request_json="{}")
+    admission = {"payload": {"text": "a message from another bot", "local_automation_v1": {"owner": SESSION}}}
+    import hermes_state_runtime
+    monkeypatch.setattr(hermes_state_runtime, "list_session_admissions",
+                        lambda db, session_id=None: [{"status": "started", **admission}])
+    from tools import approval_context
+    monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 20)
+    return SimpleNamespace(adapter=adapter, live=live, admission=admission, path=logins.socket_path(folder))
+
+
+def held_by_hermes(monkeypatch, *adapters):
+    """The gateway runner as ``gateway.run`` keeps it for its own modules: the launch profile's local adapter."""
+    import gateway.run as run
+    from gateway.config import Platform
+    runner = SimpleNamespace(adapters={Platform.LOCAL: adapters[0]} if adapters else {}, _profile_adapters={})
+    monkeypatch.setattr(run, "_gateway_runner_ref", lambda: runner)
+    return runner
+
+
+@contextlib.contextmanager
+def listening(logins, folder, name="test-job-asks-early"):
+    server = logins._Server(str(logins.socket_path(folder)), logins._Handler)
+    threading.Thread(target=server.serve_forever, name=name, daemon=True).start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def asked_from_a_producer_turn(addon, adapter, app, sent, monkeypatch):
+    """The bot calls clarify in the turn (the hooks), Hermes's send runs, the person answers on the app's card."""
+    from tools.human_input_hooks import _identity
+    app.open_chat()
+    with job_turn(monkeypatch):
+        assert addon.pre_tool_call(tool_name="clarify", args={"question": "Which environment?"}) is None
+        addon.on_human_input_request(kind="clarify", request_id="q1", prompt="Which environment?", **_identity())
+    clarify_id, result = ask(adapter)
+    assert result.success, "Hermes hears the question was delivered (it declined it before: no viewer can answer)"
+    waiting, box = answer_later(clarify_id)
+    frame = app.frame("clarify")
+    assert frame is not None
+    app.answer(frame, {"answers": {clarify_id: "staging"}})
+    waiting.join(10)
+    assert box["value"] == "staging"
+    assert len(sent) == 1 and sent[0].kind == "input" and sent[0].ask == "clarify" and sent[0].session == SESSION
+
+
+def test_a_producer_turns_question_from_an_adapter_built_before_the_wrap_is_asked_and_alerts(early, folder, app,
+                                                                                            monkeypatch):
+    addon, sent = _addon(monkeypatch)
+    logins = addon.gateway_logins
+    monkeypatch.setattr(addon.push, "data_dir", lambda: folder)
+    assert logins.install_job_asks(folder) == "installed"
+    assert early.adapter not in logins._adapters, "built before the wrap: only Hermes knows it"
+    held_by_hermes(monkeypatch, early.adapter)
+    with listening(logins, folder):
+        asked_from_a_producer_turn(addon, early.adapter, app, sent, monkeypatch)
+    assert early.adapter in logins._adapters, "found through Hermes, then remembered"
+
+
+def test_the_adapter_hermes_holds_at_install_is_remembered_then(early, folder, monkeypatch):
+    held_by_hermes(monkeypatch, early.adapter)
+    logins = _fresh("gateway_logins_at_install")
+    assert logins.install_job_asks(folder) == "installed"
+    assert early.adapter in logins._adapters
+
+
+def test_a_secondary_profiles_adapter_is_found_too(early, folder, monkeypatch):
+    from gateway.config import Platform
+    runner = held_by_hermes(monkeypatch)
+    runner._profile_adapters["otto"] = {Platform.LOCAL: early.adapter}
+    logins = _fresh("gateway_logins_secondary")
+    assert logins.install_job_asks(folder) == "installed"
+    with job_turn(monkeypatch):
+        assert logins.job_turn(BOT_CHAT, "session:respond") == {
+            "session_id": SESSION, "home": str(Path(os.environ["HERMES_HOME"]))}
+
+
+def test_an_adapter_nobody_knows_leaves_hermes_as_it_was(early, folder, app, monkeypatch):
+    addon, sent = _addon(monkeypatch)
+    logins = addon.gateway_logins
+    monkeypatch.setattr(addon.push, "data_dir", lambda: folder)
+    assert logins.install_job_asks(folder) == "installed"
+    held_by_hermes(monkeypatch)   # a runner with no local adapter, and none seen
+    app.open_chat()
+    with listening(logins, folder), job_turn(monkeypatch):
+        assert addon.pre_tool_call(tool_name="clarify", args={"question": "Which one?"}) is None
+        assert logins.job_turn(BOT_CHAT, "session:respond") is None
+    assert not sent and app.frame("clarify", timeout=1) is None
+
+
+@pytest.mark.parametrize("wrapped_first", ["plain", "plugin"])
+def test_a_second_copy_of_the_file_shares_the_wrappers_state(wrapped_first, early, folder, app, monkeypatch):
+    """Hermes can load the add-on twice in a process: the class keeps the first copy's wrappers, the second copy's
+    hooks note the turn in the second copy's own record, which the wrappers never read (the question went undelivered
+    and nothing was logged)."""
+    addon, sent = _addon(monkeypatch)
+    monkeypatch.setattr(addon.push, "data_dir", lambda: folder)
+    plain = _fresh("gateway_logins_first_copy")
+    first, second = (plain, addon.gateway_logins) if wrapped_first == "plain" else (addon.gateway_logins, plain)
+    assert first.install_job_asks(folder) == "installed"
+    assert second.install_job_asks(folder) == "already"
+    assert second._noted is first._noted and second._adapters is first._adapters
+    held_by_hermes(monkeypatch, early.adapter)
+    with listening(addon.gateway_logins, folder):
+        if wrapped_first == "plugin":
+            # the plain copy's hooks run (a second import of the same file) while the add-on's wrappers are installed
+            from tools.human_input_hooks import _identity
+            app.open_chat()
+            with job_turn(monkeypatch):
+                plain.note_clarify(early.path, BOT_CHAT)
+                assert plain.would_forward_clarify(early.path, BOT_CHAT)
+            clarify_id, result = ask(early.adapter)
+            assert result.success
+            waiting, box = answer_later(clarify_id)
+            app.answer(app.frame("clarify"), {"answers": {clarify_id: "staging"}})
+            waiting.join(10)
+            assert box["value"] == "staging"
+        else:
+            asked_from_a_producer_turn(addon, early.adapter, app, sent, monkeypatch)
+
+
+def test_wrappers_of_an_older_add_on_are_replaced_so_the_state_is_shared(early, folder, adapter_class):
+    old = _fresh("gateway_logins_older")
+    assert old.install_job_asks(folder) == "installed"
+    del adapter_class.send_clarify._hermes_hq_job_asks_state   # what an add-on from before this state looked like
+    new = _fresh("gateway_logins_newer")
+    assert new.install_job_asks(folder) == "replaced"
+    assert adapter_class.send_clarify.__wrapped__ is not None
+    assert adapter_class.send_clarify._hermes_hq_job_asks_state is new._state
+    assert new.install_job_asks(folder) == "already"
+    assert _fresh("gateway_logins_third").install_job_asks(folder) == "already"
+
+
+# MARK: Why a question wasn't sent
+
+def reasons(caplog):
+    return [r.getMessage() for r in caplog.records if "not sent to the app" in r.getMessage()]
+
+
+def test_each_reason_a_question_isnt_sent_is_logged_once_without_its_content(logins, early, folder, caplog,
+                                                                              monkeypatch):
+    import logging
+    caplog.set_level(logging.INFO, logger="hermes-hq-push")
+    assert logins.install_job_asks(folder) == "installed"
+    secret = "Which environment?"
+    with job_turn(monkeypatch):
+        logins.note_clarify(early.path, BOT_CHAT)   # the chat isn't known to Hermes or to us: viewer unknown
+        assert logins.job_turn(BOT_CHAT, "session:respond") is None
+        assert logins.job_turn(BOT_CHAT, "session:respond") is None
+    assert len(reasons(caplog)) == 1 and "viewer_unknown:no_adapter" in reasons(caplog)[0], reasons(caplog)
+    assert SESSION in reasons(caplog)[0] and "question" in reasons(caplog)[0]
+    logins._remember_adapter(early.adapter)
+    with job_turn(monkeypatch):
+        with typed_turn(early.live):
+            assert logins.job_turn(BOT_CHAT, "session:respond") is None
+        early.live.watch("session:respond")
+        assert logins.job_turn(BOT_CHAT, "session:respond") is None
+        early.live.subscribers.clear()
+    assert logins.job_turn("agent:otto:telegram:dm:12345", "session:respond") is None
+    codes = " ".join(reasons(caplog))
+    for code in ("not_producer_turn", "viewer_can_respond", "not_local_chat"):
+        assert code in codes, codes
+    # Hermes's send keeps its own refusal and says why: the turn's note says the app can't be reached to show it
+    caplog.clear()
+    clarify_id, result = ask(early.adapter, question=secret)
+    assert not result.success and "no viewer can answer" in result.error
+    assert len(reasons(caplog)) == 1 and "no_note:app_cannot_show_it" in reasons(caplog)[0], reasons(caplog)
+    ask(early.adapter, question=secret)
+    assert len(reasons(caplog)) == 1, "the same reason for the same chat isn't repeated"
+    logins._noted.clear()   # a question whose turn never noted it (no clarify hook ran)
+    logins._declined.clear()
+    ask(early.adapter, question=secret)
+    assert "no_note:none_for_turn" in reasons(caplog)[-1], reasons(caplog)
+    assert secret not in caplog.text and "staging" not in caplog.text
+
+
+def test_the_reason_log_is_bounded_and_repeats_after_a_while(logins, caplog, monkeypatch):
+    import logging
+    caplog.set_level(logging.INFO, logger="hermes-hq-push")
+    for n in range(logins.DECLINE_KEPT * 2):
+        logins.declined("not_local_chat", f"agent:otto:telegram:dm:{n}")
+    assert len(logins._declined) <= logins.DECLINE_KEPT
+    caplog.clear()
+    logins.declined("serving", BOT_CHAT)
+    logins.declined("serving", BOT_CHAT)
+    assert len(reasons(caplog)) == 1
+    clock = iter([time.monotonic() + logins.DECLINE_EVERY + 1])
+    monkeypatch.setattr(logins.time, "monotonic", lambda: next(clock))
+    logins.declined("serving", BOT_CHAT)
+    assert len(reasons(caplog)) == 2
+
+
 # MARK: Hermes shaped differently
 
 def test_a_changed_adapter_is_left_untouched(logins, folder, adapter_class):
