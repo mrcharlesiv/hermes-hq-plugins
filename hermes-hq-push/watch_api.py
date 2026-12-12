@@ -646,29 +646,40 @@ def _admitted_before(authority, actor, sid, request_id):
 
 async def _steer(authority, actor, ref, text, mode):
     """Hermes's own ``session.steer`` (``correct``): the text joins the running turn after its current tool batch.
-    ``None`` when there is nothing to steer (no turn, another turn, a managed worker, or ``auto`` while the chat's busy
-    mode isn't ``steer``): the caller queues it instead. Never interrupts. Like the app's own steer, the text goes as
-    typed, without the origin line (a steer has no ``api_text``)."""
+    Never interrupts. Like the app's own steer, the text goes as typed, without the origin line (a steer has no
+    ``api_text``).
+
+    A string (why) when it is queued instead: ``idle`` (no turn running), ``busy_mode`` (``auto`` while the chat's
+    busy mode isn't ``steer``), ``no_open_tool``, ``not_delivered`` (Hermes's own refusal: another turn, a managed
+    worker, the turn ended meanwhile).
+
+    ``no_open_tool``: Hermes 0.23 hands a steer to the turn's next model call (after the open tool batch, or before
+    the next request). A steer that arrives while the final answer streams has no next call: Hermes gives it back only
+    to a classic CLI client, and an app chat's turn ends without it (seen on a real gateway: never sent to the model,
+    never in the chat). So the watch steers only while a tool call is open, and otherwise queues: never lost."""
     from gateway import session_busy_controls as busy
     connection = SimpleNamespace(authority=authority, actor=actor)
     handle = await authority.resolve(actor, ref)
     if handle.execution_state != "running":
-        return None
+        return "idle"
     if mode == "auto":
         config = await busy.busy_config(connection, ref, {"session_id": ref.session_id, "key": "busy"})
         if (config or {}).get("value") != "steer":
-            return None
+            return "busy_mode"
+    live = authority.sessions.get(ref.session_id)
+    if live is None or not live.event_stream.progress_for(handle.execution_generation).get("tool"):
+        return "no_open_tool"
     params = {"session_id": ref.session_id, "text": text, "execution_generation": handle.execution_generation}
     try:
         result = await busy.correct(connection, ref, params, verb="steer")
     except Exception as exc:
         if _is_store_error(exc) and exc.reason in ("stale_generation", "unsupported_control", "execution_not_ready"):
-            return None
+            return "not_delivered"
         raise
     if result.get("status") == "queued":
         return {"status": "steered", "execution_generation": handle.execution_generation}
     if result.get("status") == "rejected" and result.get("delivered") is False:
-        return None   # Hermes's own "not delivered, send it as the next prompt"
+        return "not_delivered"   # Hermes's own "not delivered, send it as the next prompt"
     # A live agent's "rejected" may follow delivery (Hermes says so; the app reads it as unconfirmed too): never
     # send it a second time. The watch shows it as not confirmed.
     return {"status": "unconfirmed", "execution_generation": handle.execution_generation}
@@ -714,12 +725,18 @@ async def send_message(sid: str, request: Request, profile: str = ""):
                 return JSONResponse(answer, status_code=202)
             cursor = _cursor_now(authority, sid)   # before the send: the turn's first frame comes after it
             from gateway.session_contract import Submission
-            answer = None
-            if mode != "queue" and probe()["features"].get("steer") and not _admitted_before(authority, actor, sid,
-                                                                                               request_id):
-                steered = await _bounded(_steer(authority, actor, ref, text, mode))
-                if steered is not None:
-                    answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
+            answer, reason = None, None
+            if mode != "queue":
+                if not probe()["features"].get("steer"):
+                    reason = "steer_unavailable"
+                elif _admitted_before(authority, actor, sid, request_id):
+                    reason = "already_queued"   # a retry of a send that already fell back to the queue
+                else:
+                    steered = await _bounded(_steer(authority, actor, ref, text, mode))
+                    if isinstance(steered, dict):
+                        answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
+                    else:
+                        reason = steered
             if answer is None:
                 payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
                 receipt = await _bounded(authority.submit(actor, Submission(request_id, ref, payload, "queue")))
@@ -727,7 +744,7 @@ async def send_message(sid: str, request: Request, profile: str = ""):
                           "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
                           "cursor": cursor, "mode": mode}
                 if mode != "queue":
-                    answer["fallback"] = "queue"
+                    answer["fallback"], answer["fallback_reason"] = "queue", reason
             _memo_put(memo_key, digest, answer)
             return JSONResponse(answer, status_code=202)
     finally:

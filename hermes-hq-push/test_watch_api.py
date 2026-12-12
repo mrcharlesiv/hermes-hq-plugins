@@ -410,9 +410,15 @@ def test_origin_line_matches_the_apps_swift():
     assert watch.origin_line({"kind": "watch"}) == "[Sent from HQ on Apple Watch]"
 
 
+def _open_tool(live, generation):
+    """A tool call open in the running turn, as Hermes records it (``publish_execution``'s ``note_progress``)."""
+    with live.event_stream.lock:
+        live.event_stream.note_progress(generation, "tool.start", {"tool_id": "t1", "name": "terminal"})
+
+
 def test_steer_into_the_running_turn(watch, monkeypatch):
     authority = Authority()
-    authority.add("s1")
+    _open_tool(authority.add("s1"), 4)
     authority.state["s1"] = (4, "running")
     client, _ = _client(watch, monkeypatch, authority)
     response = _send(client, mode="steer", origin={"kind": "watch", "name": "Wrist"})
@@ -425,38 +431,47 @@ def test_steer_into_the_running_turn(watch, monkeypatch):
     assert len(authority.steers) == 1
 
 
-@pytest.mark.parametrize("state,reply,busy,mode,expected", [
-    ("idle", "latch", None, "steer", "queue"),           # nothing running: the next prompt
-    ("running", "none", None, "steer", "queue"),         # Hermes: not delivered, queue it
-    ("running", "stale", None, "steer", "queue"),        # the turn ended meanwhile
-    ("running", "latch", "queue", "auto", "queue"),      # auto follows the chat's busy mode
-    ("running", "latch", "steer", "auto", "steered"),
-    ("running", "refuse", None, "steer", "unconfirmed"),  # a live agent's refusal may follow delivery: not resent
+@pytest.mark.parametrize("state,tool,reply,busy,mode,expected", [
+    ("idle", True, "latch", None, "steer", "idle"),                # nothing running: the next prompt
+    ("running", False, "latch", None, "steer", "no_open_tool"),    # the final answer may be streaming: queue it
+    ("running", False, "latch", "steer", "auto", "no_open_tool"),
+    ("running", True, "none", None, "steer", "not_delivered"),     # Hermes: not delivered, queue it
+    ("running", True, "stale", None, "steer", "not_delivered"),    # the turn ended meanwhile
+    ("running", True, "latch", "queue", "auto", "busy_mode"),      # auto follows the chat's busy mode
+    ("running", True, "latch", "steer", "auto", "steered"),
+    ("running", True, "refuse", None, "steer", "unconfirmed"),     # a live agent's refusal may follow delivery
 ])
-def test_steer_falls_back_to_the_queue(watch, monkeypatch, state, reply, busy, mode, expected):
+def test_steer_falls_back_to_the_queue(watch, monkeypatch, state, tool, reply, busy, mode, expected):
     authority = Authority()
-    authority.add("s1", busy=busy)
+    live = authority.add("s1", busy=busy)
+    if tool:
+        _open_tool(live, 4)
     authority.state["s1"] = (4, state)
     authority.steer_reply = reply
     client, _ = _client(watch, monkeypatch, authority)
     body = _send(client, mode=mode).json()
-    if expected == "queue":
-        assert body["status"] == "queued" and body["fallback"] == "queue" and len(authority.submits) == 1
-        assert authority.submits[0][1].payload["api_text"].endswith("[Sent from HQ on Apple Watch]")
+    if expected in ("steered", "unconfirmed"):
+        assert body["status"] == expected and authority.submits == [] and "fallback" not in body
     else:
-        assert body["status"] == expected and authority.submits == []
+        assert body["status"] == "queued" and len(authority.submits) == 1
+        assert (body["fallback"], body["fallback_reason"]) == ("queue", expected)
+        assert authority.submits[0][1].payload["api_text"].endswith("[Sent from HQ on Apple Watch]")
+    if expected in ("idle", "no_open_tool", "busy_mode"):
+        assert authority.steers == []   # never offered to Hermes
 
 
 def test_a_retry_of_a_queued_fallback_is_not_steered(watch, monkeypatch):
     authority = Authority()
-    authority.add("s1")
+    live = authority.add("s1")
     client, _ = _client(watch, monkeypatch, authority)
-    assert _send(client, mode="steer").json()["fallback"] == "queue"     # idle: queued
+    assert _send(client, mode="steer").json()["fallback_reason"] == "idle"   # idle: queued
     authority.state["s1"] = (5, "running")
+    _open_tool(live, 5)
     watch._memo.clear()                                                   # e.g. the gateway restarted
     monkeypatch.setattr(watch, "_admitted_before", lambda *a: True)       # Hermes holds this request id
     body = _send(client, mode="steer").json()
-    assert body["status"] == "queued" and authority.steers == [] and len(authority.submits) == 1
+    assert body["status"] == "queued" and body["fallback_reason"] == "already_queued"
+    assert authority.steers == [] and len(authority.submits) == 1
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -833,6 +848,10 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
         from gateway.session_cli_turn import cli_turn
         # The chat shows ``text``; the model gets the committed ``api_text`` (the origin line), as for the app.
         ran.append((event.text, cli_turn(event.message_id).get("api_text")))
+        # A tool call opens, as the agent's callbacks publish it: a steer has a next model call to join.
+        authority, sid = holder["authority"], holder["sid"]
+        authority.publish_execution(sid, authority.executing.get(sid), "tool.start",
+                                    {"tool_id": "t1", "name": "terminal"})
         while not gate.is_set():
             await asyncio.sleep(0.01)
         return "echo: " + event.text
@@ -861,7 +880,7 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
                                                               "cwd": str(tmp_path), "model": "m", "toolsets": []})
                 return authority, ref.session_id
             authority, sid = client.portal.call(build)
-            holder["authority"] = authority
+            holder["authority"], holder["sid"] = authority, sid
 
             assert _send(client, sid=sid, headers=BOB).status_code == 403
             sent = _send(client, sid=sid, origin={"kind": "watch", "name": "Wrist"})
@@ -887,6 +906,10 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
             state = client.get(f"{PREFIX}/sessions/{sid}/state?profile=default", headers=ALICE).json()
             assert state["working"] is True and state["admission_id"] == first["admission_id"]
 
+            stream = authority.sessions[sid].event_stream
+            while not stream.progress_for(started["execution_generation"]).get("tool") and \
+                    time.monotonic() < deadline:
+                time.sleep(0.01)
             steer = _send(client, sid=sid, client_id="watch-msg-0002", text="and one more thing",
                           mode="steer").json()
             assert steer["status"] == "steered" and steer["execution_generation"] == started["execution_generation"]
