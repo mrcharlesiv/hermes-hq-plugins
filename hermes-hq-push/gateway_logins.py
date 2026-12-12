@@ -64,7 +64,14 @@ def _serving() -> bool:
 
 
 def turn() -> dict | None:
-    """The chat this thread's turn runs in, when its prompts can go through the app: a local chat in the gateway."""
+    """The chat this thread's turn runs in, when its prompts can go through the app: a local chat in the gateway.
+    Not in the server: a turn the app runs there has the app's own prompts (logins ask through ``tui_gateway``)."""
+    return None if _serving() else gateway_turn()
+
+
+def gateway_turn() -> dict | None:
+    """``{session_id, home}`` of the local chat this thread's gateway turn runs in, whether or not this process also
+    serves the app (a unified gateway does both: its Bot Chat turns are still gateway turns)."""
     try:
         from tools import approval_context
         from gateway.session_context import get_session_env
@@ -72,7 +79,7 @@ def turn() -> dict | None:
     except Exception:
         return None
     key = approval_context.get_current_session_key(default="")
-    if not _local_chat(key) or _serving():
+    if not _local_chat(key):
         return None
     session = approval_context._approval_session_id.get() or get_session_env("HERMES_SESSION_ID") or ""
     if not _SESSION.fullmatch(str(session)):
@@ -1068,14 +1075,16 @@ def job_turn(key: str, capability: str = "session:approve") -> dict | None:
     chat = chat_of(key)
     if not chat:
         return declined("not_local_chat", key, what)
-    if _serving():
-        return declined("serving", key, what)
+    # No "serving" exit here: a unified gateway (messaging gateway and ``hermes serve`` in one process) is serving too, and
+    # Hermes refuses a producer turn's question there all the same. What decides is below: a turn nobody typed, in a
+    # local chat a gateway adapter holds, with no viewer attached that could answer. In a standalone server the app's
+    # turns have no such adapter (``viewer_unknown:no_adapter``) and ask through ``tui_gateway`` as before.
     if not _producer_turn():
         return declined("not_producer_turn", key, what)
     viewer, why = _viewer_state(chat, capability)
     if viewer is not False:
         return declined("viewer_can_respond" if viewer else "viewer_unknown", key, what, why)
-    where = turn()
+    where = gateway_turn()
     if where is None:
         try:
             from hermes_constants import get_hermes_home
@@ -1190,7 +1199,7 @@ def note_clarify(path: Path, key: str) -> None:
     """``pre_tool_call`` for clarify, in the bot's own thread: keep the turn's chat and home for the question's send,
     which runs on the gateway's loop where neither is known (one gateway may run several bots)."""
     _adopt()
-    where = turn()
+    where = gateway_turn()
     if where is None or chat_of(key) == "":
         declined("no_note", key, "question", "not_a_gateway_turn")
         return
@@ -1234,7 +1243,7 @@ def install_job_asks(data_dir: Path) -> str:
     """Let a job's Bot Chat turn ask through the app, once per process: "installed", "already" (wrappers of this or
     another copy of this file with the shared state are on Hermes's adapter: this copy uses their state),
     "replaced" (wrappers of an older add-on without it, put back and wrapped again), "absent" (no local sessions in
-    this Hermes, or this is the server) or "changed" (Hermes's adapter isn't shaped as expected: left untouched)."""
+    this Hermes) or "changed" (Hermes's adapter isn't shaped as expected: left untouched)."""
     import inspect
 
     try:
@@ -1316,8 +1325,6 @@ def _forward_clarify(adapter, path, chat_id, question, choices, clarify_id, sess
         declined(reason, session_key, "question", detail)
         return False
 
-    if _serving():
-        return no("serving")
     if not chat_of(session_key):
         return no("not_local_chat")
     if str(chat_id) != chat_of(session_key):
