@@ -53,6 +53,11 @@ tasks_update({
   - `text` (Markdown: short lines, `- ` lists, `- [ ]` / `- [x]` checklists, `**bold**`, `[links](https://…)`) for
     **findings, reasons and drafts**. A long draft (an email, a script) goes in `made` as a note instead.
   - Good part titles: "Options", "What I found", "Draft", "Open questions", "Prices", "Decisions". A few words each.
+- **Something for them now?** Set `status: "ready"` only when there is something for the person to look at now,
+  with a short `status_note` saying what. Finishing your part for this run alone is not ready.
+- **Only waiting for your own later check or an external event?** Set `status: "open"` with `next_check` for when
+  you'll look again. Keep `summary` and `next` clear about what you're waiting for and what you'll do next.
+  A future check may also accompany a real hand-off for them now; it does not by itself rule out `ready`.
 - **Waiting on them?** Set `status: "needs_you"` with the question in `status_note`: the page shows it in its own
   banner at the top. Say what's waiting in `next` too ("Waiting for your pick").
 - **Done?** Leave a `summary` that tells the outcome ("Booked Elm & Oak for the 14th; confirmation is in Made.").

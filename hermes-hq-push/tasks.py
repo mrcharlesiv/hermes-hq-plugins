@@ -2,8 +2,9 @@
 owner's own (``who: "me"``, a bot never touches them except to add a note), some are a bot's (``who: "bot"``), and
 some are split into steps the owner and a bot each do (``who: "together"``). A bot flags a task ``prep: true`` to
 get it ready ahead of time (research and drafts only: never send, book, buy, pay, post or delete), and tells the
-owner when its part is ``ready`` or it ``needs_you`` with a short line. **Never touches Hermes's Kanban**: Kanban is
-a Hermes-native feature for bots' own work, this is the owner's shared list.
+owner when there is something to look at now (``ready``) or a decision/action needed (``needs_you``), with a
+short line. Waiting only for the bot's later check stays ``open`` with ``next_check``. **Never touches Hermes's
+Kanban**: Kanban is a Hermes-native feature for bots' own work, this is the owner's shared list.
 
 The store (below) is one SQLite file (WAL) in the root plugin-data (``push.data_dir() / "tasks.db"``), shared by
 every bot's own process and by ``hermes serve``'s dashboard routes: every write is one transaction, so two
@@ -2370,7 +2371,9 @@ OWN_RULE = ("This task is yours alone, start to finish: do the work and finish i
             "or have saved, the total with shipping and tax, how it would be paid), so the one question covers all "
             "of it and never comes one detail at a time. End "
             "this run by saying where it stands: status done (what you did goes in made or on its page), needs_you, "
-            "ready, or next_check for when you'll look again. Don't leave it working.")
+            "ready only when there is something for the person to look at now, or open with next_check for when "
+            "you'll look again. Waiting only for your own later check or an external event is not ready. "
+            "Don't leave it working.")
 PREP_JOB_NAME = "Task prep"
 PREP_JOB_PROMPT = (
     "Work through Tasks prep. Call tasks_next_prep. If it returns {\"stop\": ...}, stop here for this run — don't "
@@ -2379,14 +2382,18 @@ PREP_JOB_PROMPT = (
     "only. Never send, book, buy, pay, post or delete anything, and never act on or finish the user's own steps in "
     "a together task. When you have something (or need the user), call tasks_update: list anything you made with "
     "made (a note in Markdown, one line per item), tick off your own finished steps with done_steps, write where it "
-    "stands on its Task Page with page (summary, next, and blocks for what you found), then set status to 'ready' with one short status_note "
-    "for what's ready, or to 'needs_you' with the question in status_note if it needs the user to decide, pay, "
+    "stands on its Task Page with page (summary, next, and blocks for what you found). Set status to 'ready' "
+    "only when there is something for the person to look at now, with one short status_note for what's ready. "
+    "If waiting only for your own later check or an external event, set status to 'open' with next_check for "
+    "when you'll look again. Set status to 'needs_you' with the question in status_note if it needs the user to decide, pay, "
     "approve or act instead of you finishing it. If the task has watch, check that first, where it says (their "
     "email, a message, an item you keep): if it already happened, say what happened in status_note (\"Sam replied "
     "at 3:12pm with the signed contract\") with what they need in made; if not, get their next move ready (a short draft they "
     "can send) and say so (\"No reply yet; a nudge is drafted\"). Then call tasks_next_prep again, and keep going "
     "until it says stop. If the task you get has next_check, it's a check you promised: look again, and set "
-    "next_check again if it still waits. If what the task was waiting on has now come through (a payment they "
+    "status to 'open' with next_check again if it still waits only for your own later check or an external event. "
+    "That is not ready: finishing this run alone is not a hand-off to the person. If what the task was waiting on "
+    "has now come through (a payment they "
     "approved, a confirmation, a reply) and the next step is one you must not take here (send, book, buy, pay, post "
     "or delete), don't mark it ready and don't end quietly: set status to 'needs_you', say in status_note that it "
     "came through and what is left (\"Payment approved; the order isn't placed yet\") and give choices such as "
@@ -2565,8 +2572,13 @@ def ensure_check_job(at: float, store: "Store", profile: str) -> None:
             log.info("hermes-hq-push: tasks check job set for %s", when)
             return
         display = (job.get("schedule") or {}).get("display") or ""
+        updates = {}
+        if (job.get("prompt") or "") != PREP_JOB_PROMPT:
+            updates["prompt"] = PREP_JOB_PROMPT
         if display != f"once at {when.replace('T', ' ')}" or not job.get("enabled", True):
-            cron_jobs.update_job(job["id"], {"schedule": when, "enabled": True, "state": "scheduled"})
+            updates.update(schedule=when, enabled=True, state="scheduled")
+        if updates:
+            cron_jobs.update_job(job["id"], updates)
     except Exception:
         log.debug("hermes-hq-push: tasks check job not ensured", exc_info=True)
 
@@ -2619,7 +2631,8 @@ def start_prep_now(store: Store, task: dict, profile: str, home=None) -> str:
         return ("not started: your Task prep job couldn't be started now; it runs at its next scheduled time. If "
                 "your step is quick, do it in this reply instead.")
     return ("started: your Task prep job is working on your step in the background now (usually within a minute "
-            "or two). It sets the task ready, which alerts the user, when your part is done. Tell them what you'll "
+            "or two). It sets the task ready, which alerts the user, only when there is something for the person to look "
+            "at now; waiting only for its own later check stays open with next_check. Tell them what you'll "
             "have ready; don't do the same work again in this reply.")
 
 
@@ -2714,9 +2727,11 @@ OWNER_CHAT_RULE = (
     "with done_steps (theirs too), untick with undone_steps, a new date with due, a new name with title, new "
     "steps with add_steps, status 'done' when they say it's finished. Do their part only when they ask you to "
     "(\"send it\": send it, then tick it). Keep page.summary and page.next current. If you'll look at it again "
-    "later (a reply you're waiting for, a date), set next_check to when and say it. When you need them, set "
+    "later (a reply you're waiting for, a date) and are waiting only for your own later check or an external "
+    "event, set status to 'open' with next_check to when and say it. When you need them, set "
     "needs_you with the question in status_note and up to 3 short choices they can tap (\"Send it\", \"Not "
-    "yet\"); when your part is done, set ready. Don't repeat the task back to them.")
+    "yet\"); set ready only when there is something for the person to look at now, not merely because "
+    "your part is done for this run. Don't repeat the task back to them.")
 
 
 def task_chat_line(task: dict, page: dict | None = None) -> str:
@@ -2837,7 +2852,9 @@ def answer_finished(store: Store, session_id: str) -> None:
 
 PREP_RULE = ("Prep is research and drafts only: never send, book, buy, pay, post or delete anything for the "
             "user. If a task needs the user to decide, pay, approve or act, set status to needs_you with the "
-            "question instead of doing it yourself.")
+            "question instead of doing it yourself. Set ready only when there is something for the person to "
+            "look at now. If waiting only for your own later check or an external event, set status open with "
+            "next_check, not ready just because this run is done.")
 
 
 def _schema(name: str, description: str, properties: dict, required=()) -> dict:
@@ -2975,13 +2992,18 @@ UPDATE_SCHEMA = _schema(
     "(yours who 'bot', then "
     "theirs who 'me'), plus prep=true and start_now=true to start a long step in the background. If another bot "
     "does your part (you asked it with message_agent), keep the step yours and set status 'working' instead of "
-    "start_now, so the work isn't started twice. Set status 'ready' with a one-line status_note when your part is "
-    "done; set 'needs_you' with the question in status_note when you need the user. Both push a notification to "
+    "start_now, so the work isn't started twice. Set status 'ready' with a one-line status_note only when there is "
+    "something for the person to look at now; set 'needs_you' with the question in status_note when you need the "
+    "user. If waiting only for your own later check or an external event, set status 'open' with next_check, "
+    "not ready just because this run is done. Both ready and needs_you push a notification to "
     "their phone. You can fix due on a task you added. Keep its Task Page current with page. In the task's own "
     "chat the person's word counts: there you may also tick or untick their steps, rename it, move its date and "
     "mark it done, as they say. " + PREP_RULE,
     {"id": {"type": "string", "description": "Required: the task's id."},
-     "status": {"type": "string", "enum": list(STATUSES)},
+     "status": {"type": "string", "enum": list(STATUSES), "description": "open: work remains, including waiting "
+                "only for your own later check or an external event (set next_check). working: actively doing the "
+                "work now. ready: something for the person to look at now, not just the end of your run. "
+                "needs_you: a decision, approval or action needed from them now. done: task finished."},
      "status_note": {"type": "string", "description": "One short line, e.g. \"Number and a Dec 9 slot\"."},
      "done_steps": {"type": "array", "items": {"type": "string"}, "description": "ids of steps to tick: your own; "
                     "in the task's own chat or when the user tells you in chat, theirs too."},
@@ -2990,7 +3012,8 @@ UPDATE_SCHEMA = _schema(
      "title": {"type": "string", "description": "In the task's own chat only, when they ask: its new name."},
      "next_check": {"type": "string", "description": "When you'll look at it again by yourself (a reply you're "
                     "waiting for, a date): words with a time, like \"wed 9am\", or YYYY-MM-DDTHH:MM. A run comes "
-                    "then, even if it waits on them. Empty clears it."},
+                    "then, even if it waits on them. Waiting only for this check or an external event: set status open, "
+                    "not ready. A future check can also accompany a real hand-off for them now. Empty clears it."},
      "priority": PRIORITY,
      "tags": TAGS,
      "choices": {"type": "array", "items": {"type": "string"}, "description": "With needs_you or ready: up to 3 "
