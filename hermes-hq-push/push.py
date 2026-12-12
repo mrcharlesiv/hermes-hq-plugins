@@ -189,6 +189,11 @@ class Store:
             # [viewing] 0.9.66: the chat a device has on screen, in front of its person, right now (one row per device).
             db.execute("""create table if not exists viewing (
                 device_id text primary key, session text not null, profile text not null, expires_at real not null)""")
+            # [viewing] When each device last had each chat on screen, once it no longer has (left, switched, ran
+            # out): a reply written while it still did was read there, however late its alert would go out.
+            db.execute("""create table if not exists shown (
+                device_id text not null, session text not null, profile text not null, until real not null,
+                primary key (device_id, session, profile))""")
             # [read] Chats whose reply alert went out and nobody has read since (a chat coming on screen clears them
             # from the other devices; app issue 784).
             db.execute("""create table if not exists alerted (
@@ -214,21 +219,26 @@ class Store:
         with self._db() as db:
             db.execute("delete from live where device_id = ?", (device_id,))
             db.execute("delete from viewing where device_id = ?", (device_id,))
+            db.execute("delete from shown where device_id = ?", (device_id,))
             return db.execute("delete from devices where device_id = ?", (device_id,)).rowcount > 0
 
     # [viewing] Which chat each device shows its person right now. A row lives for the seconds its device asked for
     # and is written again while the chat stays in front, so a device that sleeps, crashes or walks away stops
-    # counting by itself.
+    # counting by itself. A row that ends (the device says so, shows another chat, or stops saying it) leaves in
+    # `shown` the time it ended, for SHOWN_KEEP: a reply written before then was on that screen.
 
     def set_viewing(self, device_id: str, session: str, profile: str, expires_at: float,
                     now: float | None = None) -> tuple | None:
         """Writes the row; returns the (session, profile) this device was still showing before, if any."""
+        now = time.time() if now is None else now
         with closing(self._db()) as db, db:
-            before = db.execute("select session, profile from viewing where device_id = ? and expires_at > ?",
-                                (device_id, time.time() if now is None else now)).fetchone()
+            row = db.execute("select session, profile, expires_at from viewing where device_id = ?",
+                             (device_id,)).fetchone()
+            if row and ((row[0], row[1]) != (session, profile) or row[2] <= now):
+                _note_shown(db, device_id, row[0], row[1], min(row[2], now))   # what it showed, until when
             db.execute("insert or replace into viewing (device_id, session, profile, expires_at) values (?,?,?,?)",
                        (device_id, session, profile, expires_at))
-            return tuple(before) if before else None
+            return (row[0], row[1]) if row and row[2] > now else None
 
     # [read] A reply alert went out for this chat (note_alerted); the first device to show it afterwards takes the
     # mark (take_alerted), and the others are told to clear it. Marks older than ALERTED_KEEP no longer matter.
@@ -245,15 +255,30 @@ class Store:
             return db.execute("delete from alerted where session = ? and profile = ? and at > ?",
                               (session, profile, now - ALERTED_KEEP)).rowcount > 0
 
-    def clear_viewing(self, device_id: str) -> bool:
+    def clear_viewing(self, device_id: str, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
         with closing(self._db()) as db, db:
+            row = db.execute("select session, profile, expires_at from viewing where device_id = ?",
+                             (device_id,)).fetchone()
+            if row:
+                _note_shown(db, device_id, row[0], row[1], min(row[2], now))
             return db.execute("delete from viewing where device_id = ?", (device_id,)).rowcount > 0
 
     def viewed(self, now: float) -> list[tuple]:
-        """(device_id, session, profile) for every chat on show now; rows past their time are dropped."""
+        """(device_id, session, profile) for every chat on show now; rows past their time move to `shown`."""
         with closing(self._db()) as db, db:
+            for device_id, session, profile, expires_at in db.execute(
+                    "select device_id, session, profile, expires_at from viewing where expires_at <= ?", (now,)).fetchall():
+                _note_shown(db, device_id, session, profile, expires_at)
             db.execute("delete from viewing where expires_at <= ?", (now,))
+            db.execute("delete from shown where until <= ?", (now - SHOWN_KEEP,))
             return db.execute("select device_id, session, profile from viewing").fetchall()
+
+    def shown_since(self, at: float) -> list[tuple]:
+        """(device_id, session, profile) for every chat a device still had on screen at `at` or later, and no longer
+        has (`viewed` holds the ones it has now). Call `viewed` first: it moves rows that ran out here."""
+        with closing(self._db()) as db, db:
+            return db.execute("select device_id, session, profile from shown where until >= ?", (at,)).fetchall()
 
     def remove_token(self, token: str) -> None:
         with self._db() as db:
@@ -409,8 +434,22 @@ def check_activity_id(activity_id: str) -> None:
 
 
 VIEWING_TTL = (5.0, 120.0)   # the shortest and longest a device may ask its row to live, in seconds
+# [viewing] How long a chat that left a screen still counts for replies written while it was there: past the
+# ReplyWatcher's longest wait for a reply's row to say it ended (RECHECK_S), and a minute for polling.
+SHOWN_KEEP = 660.0
+# [viewing] A reply's row is stamped as Hermes stores its turn, after the words streamed onto the screen and the
+# turn's hooks ran (the messaging gateway stamps every row of a turn with the moment it stores them). A screen that
+# had the chat up to this long before that stamp had the reply come in.
+SHOWN_SLACK = 5.0
 ALERTED_KEEP = 7 * 86400.0    # [read] how long a chat's unread alert is remembered for clearing elsewhere
 _readers: dict = {}           # [read] this process's Dispatcher per data folder, for the silent "read" pushes
+
+
+def _note_shown(db: sqlite3.Connection, device_id: str, session: str, profile: str, until: float) -> None:
+    """[viewing] `device_id` had (session, profile) on screen until `until` (the latest such time is kept)."""
+    db.execute("insert into shown (device_id, session, profile, until) values (?,?,?,?) on conflict"
+               " (device_id, session, profile) do update set until = max(shown.until, excluded.until)",
+               (device_id, session, profile, until))
 
 
 def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, now: float | None = None,
@@ -419,7 +458,8 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
     all chats while actively using desktop) of bot `profile` (or '*' for all bots) on screen, in front of its person,
     for the next `ttl` seconds; the app says so again while that stays true. Any signed-in device may say it,
     registered for notifications or not (a desktop app with notifications off still shows the chat). Nothing but the
-    chat's id and the bot's name is kept, and only until the row runs out or the socket closes."""
+    chat's id and the bot's name is kept: while the row lives, and then for SHOWN_KEEP as when the chat stopped being
+    shown there (a reply written before that was read on this screen, even if its alert would go out after)."""
     check_device_id(device_id)
     valid_session = isinstance(session, str) and (session == "*" or bool(re.fullmatch(r"[A-Za-z0-9_.:@-]{1,200}", session)))
     valid_profile = isinstance(profile, str) and (profile == "*" or bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile)))
@@ -448,10 +488,10 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
     return {"ok": True, "ttl": ttl}
 
 
-def clear_viewing(root: Path, device_id: str) -> dict:
+def clear_viewing(root: Path, device_id: str, now: float | None = None) -> dict:
     """DELETE /viewing/<device>: the chat left the screen, or the app left the front."""
     check_device_id(device_id)
-    Store(root / "devices.db").clear_viewing(device_id)
+    Store(root / "devices.db").clear_viewing(device_id, now=now)
     return {"ok": True}
 
 
@@ -641,6 +681,7 @@ class Push:
     to: str = ""       # only this device (a Device Access wake-up goes to the phone the request is for)
     skip: str = ""     # [read] every device but this one (the one the chat was read on)
     queued: float = 0.0  # when the Dispatcher took it (its clock): a reply alert too late to matter isn't retried
+    written: float = 0.0  # [viewing] a reply's: when its row was stored (epoch); a screen showing the chat then had it
 
     def payload(self, previews: bool = True, account: str = "") -> dict:
         dispatch = {k: v for k, v in {
@@ -1172,6 +1213,26 @@ _OPEN_SQL = f"""SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_
   WHERE m.id > ? AND m.id <= ? AND m.finish_reason IS NULL AND {_APP_REPLY} {{replay}}"""
 
 
+def reply_stamps(db: sqlite3.Connection, row_ids: list[int]) -> dict[int, float]:
+    """[viewing] When each reply row was stored (Hermes's epoch `timestamp`), by id; {} when the rows don't say."""
+    if not row_ids:
+        return {}
+    try:
+        marks = ",".join("?" * len(row_ids))
+        found = db.execute(f"SELECT id, timestamp FROM messages WHERE id IN ({marks})", row_ids).fetchall()
+    except sqlite3.Error:
+        return {}  # an older database without the column: the check asks only about now, as before
+    stamps = {}
+    for row_id, at in found:
+        try:
+            at = float(at)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(at) and at > 0:
+            stamps[row_id] = at
+    return stamps
+
+
 def reply_history_filter(db: sqlite3.Connection, cutoff: float) -> tuple[str, tuple]:
     """Compaction reissues the retained tail with fresh row ids, but its original epoch timestamps.
 
@@ -1535,6 +1596,7 @@ class ReplyWatcher:
                                if not silent_reply(content) and written_to_bot(db, session, row_id, content)}
                     cards = {row_id: card for row_id, session, content, _ in rows
                              if says_nothing(content) and (card := shown_alert(db, session, row_id))}
+                    stamps = reply_stamps(db, [row_id for row_id, *_ in rows])
             except sqlite3.Error:
                 continue  # busy, or not a Hermes database yet: next pass
             for row_id, *_ in rows:
@@ -1555,17 +1617,18 @@ class ReplyWatcher:
                         self.turn_ended(profile, session)
                     except Exception:
                         log.debug(f"{NAME} live end skipped", exc_info=True)
-            last: dict[str, tuple[str, str]] = {}
+            last: dict[str, tuple[str, str, int]] = {}
             for row_id, session, content, source in sorted(rows):
                 card = cards.get(row_id, "")
                 if not card and (silent_reply(content) or (session in rooms and room_pass(content))):
                     continue
                 if row_id in to_bots:
                     continue  # for another bot: nothing new for the owner (a reply to them in the same burst alerts)
-                last[session] = (card or without_closing_marker(str(content)), source)  # a burst: its last reply
-            for session, (content, source) in last.items():
+                last[session] = (card or without_closing_marker(str(content)), source, row_id)  # a burst: its last reply
+            for session, (content, source, row_id) in last.items():
                 self.submit(Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
-                                 text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else ""))
+                                 text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else "",
+                                 written=stamps.get(row_id, 0.0)))
                 sent += 1
         return sent
 
@@ -1699,12 +1762,16 @@ class Dispatcher:
         return sent
 
     def being_read(self, push: Push) -> bool:
-        """A device reports this reply's chat (or desktop-wide '*' presence) as active on screen now. The chat may have
-        changed id mid-turn (compression): the id the device knows is then one of the new id's ancestors."""
+        """A device reports this reply's chat (or desktop-wide '*' presence) as active on screen now, or had it on
+        screen when the reply was written or since (its words came in there: read, though that screen moved on before
+        this alert could go out). Any one device is enough. The chat may have changed id mid-turn (compression): the
+        id the device knows is then one of the new id's ancestors."""
         if not push.session:
             return False
         try:
             all_rows = self.store.viewed(time.time())
+            if push.written:
+                all_rows += self.store.shown_since(push.written - SHOWN_SLACK)
             if not all_rows:
                 return False
             if any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
