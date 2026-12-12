@@ -71,6 +71,12 @@ moves them into the person's Main vault on their tick (``move_private``), so the
 0.9.95: show_first.py and ask_cards.py always require visible plain-text context in chat before any clarify card
 (cold step-1 questions, after any research/work tool such as web_search/web_extract/terminal/browser, and before
 follow-up clarify calls), ignoring hidden <think> blocks so the person always knows what they're agreeing to.
+0.9.103: gateway_logins.py finds Hermes's local adapter through the gateway runner (not only the ones it saw being
+built) and keeps the state its wrappers and the pre_tool_call hook share in one place however many times this file is
+loaded, so a bot's clarify in a Bot Chat turn nobody typed (another bot's message) reaches the app again (#60); it logs
+once, with a short reason code, why a question wasn't sent. In a unified gateway (the messaging gateway and the app's
+listener in one process) the same holds: a process that serves the app no longer steps aside for a producer turn's
+question or approval, since Hermes refuses those there too when no viewer holds session:respond / session:approve.
 """
 import importlib.util
 import logging
@@ -294,15 +300,16 @@ def on_human_input_request(**kwargs):
     """A bot in an app chat waits for a password, login, code, secret or answer: alert the phone, as an approval does,
     so the prompt isn't missed while the app is in the background (its socket closed, nothing shows the card)."""
     try:
-        if not _serves_app_sessions():
+        kind = str(kwargs.get("kind") or "")
+        path = gateway_logins.socket_path(push.data_dir())
+        # [job-asks] A question in a job's Bot Chat turn that Hermes would refuse goes to the app's copy of the chat, in a
+        # unified gateway (this process serves the app too) as in a messaging-only one: alerted here, once, as a desktop
+        # prompt. In a standalone server nothing qualifies (no gateway adapter holds the chat), so it falls through.
+        if kind == "clarify" and gateway_logins.would_forward_clarify(path, str(kwargs.get("session_key") or "")):
+            kwargs = {**kwargs, "platform": "desktop"}
+        elif not _serves_app_sessions():
             # [gateway-logins] A vault prompt in a gateway turn that goes to the app's copy of the chat (0.9.17).
-            # [job-asks] So does a question in a job's Bot Chat turn (0.9.57).
-            kind = str(kwargs.get("kind") or "")
-            path = gateway_logins.socket_path(push.data_dir())
-            if kind.startswith("vault_"):
-                if not gateway_logins.would_ask(path):
-                    return
-            elif kind != "clarify" or not gateway_logins.would_forward_clarify(path, str(kwargs.get("session_key") or "")):
+            if not kind.startswith("vault_") or not gateway_logins.would_ask(path):
                 return
             kwargs = {**kwargs, "platform": "desktop"}
         profile = _profile()
@@ -529,14 +536,15 @@ def on_interim_message(session_id="", text="", **kwargs):
 def _job_clarify(tool_name):
     """[job-asks] clarify in a job's Bot Chat turn, in the gateway: note where the chat is for the question's send
     (gateway_logins.note_clarify); when the app can't be reached to show it, tell the bot at once to ask in its
-    reply instead (Hermes would refuse the question). Only in the messaging gateway; never raises."""
-    if tool_name != "clarify" or _serves_app_sessions():
+    reply instead (Hermes would refuse the question). Also in a unified gateway that serves the app (the alert for
+    such a question goes the serving branch of ``on_human_input_request``, once); never raises."""
+    if tool_name != "clarify":
         return None
     try:
         from tools import approval_context
         key = approval_context.get_current_session_key(default="")
         if not push.bot_chat(key):
-            return None
+            return gateway_logins.declined("not_bot_chat", key)
         path = gateway_logins.socket_path(push.data_dir())
         gateway_logins.note_clarify(path, key)
         message = gateway_logins.clarify_unreachable(path, key)
@@ -785,7 +793,7 @@ def _gateway_logins():
         log.info("hermes-hq-push: moved logins %s", gateway_logins.install_moved())
     except Exception:
         log.debug("hermes-hq-push: moved logins not installed", exc_info=True)
-    try:  # [job-asks] the gateway's local chats; in the server it steps aside at each call (gateway_logins._serving)
+    try:  # [job-asks] the gateway's local chats; in a standalone server no adapter holds the app's chats, so it steps aside at each call (gateway_logins.job_turn)
         gateway_logins.set_context_reader(show_first.take_gateway_context)
         log.info("hermes-hq-push: questions in job turns %s", gateway_logins.install_job_asks(push.data_dir()))
     except Exception:
