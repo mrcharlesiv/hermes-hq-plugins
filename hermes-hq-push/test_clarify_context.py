@@ -227,7 +227,7 @@ def test_gateway_forward_keeps_context_out_of_question_and_preserves_media(monke
     from tools import clarify_gateway
     captured = []
     monkeypatch.setattr(gateway, "_serving", lambda: False)
-    monkeypatch.setattr(gateway, "_viewer_can", lambda *a: False)
+    monkeypatch.setattr(gateway, "_viewer_via", lambda *a: (False, ""))
     monkeypatch.setattr(gateway, "_take_note", lambda key: ({"session_id": "s", "home": str(tmp_path)}, {"clarify"}))
     monkeypatch.setattr(clarify_gateway, "get_pending", lambda qid: NS(multi_select=False))
     monkeypatch.setattr(gateway.threading, "Thread", lambda **kw: NS(start=lambda: captured.append(kw["args"])))
