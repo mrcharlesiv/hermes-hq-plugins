@@ -35,11 +35,28 @@ BOT_CHAT = f"agent:otto:local:dm:{SESSION}"
 COMMAND = "curl -s https://api.example.com/report"
 
 
-def _fresh(name="gateway_logins_job_asks"):
+def _fresh(name="gateway_logins_job_asks", serving=False):
+    """A copy of the add-on's file. ``_serving`` is stated, never read from the process: another test's listener thread
+    left behind would otherwise make every copy say it is the server."""
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("gateway_logins.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module._serving = lambda: serving
     return module
+
+
+def stub_admissions(monkeypatch, authority, admission):
+    """The admission row Hermes reads to tell a job's turn from a typed one: current Hermes reads it from the
+    authority's persistence (``authority_persistence(authority).admissions.list``), older Hermes from
+    ``hermes_state_runtime.list_session_admissions``. Both are stood in for, whichever this Hermes uses."""
+    authority.persistence = SimpleNamespace(admissions=SimpleNamespace(
+        list=lambda session_id=None: [SimpleNamespace(status="started", payload=admission["payload"])]))
+    try:
+        import hermes_state_runtime
+    except ImportError:
+        return
+    monkeypatch.setattr(hermes_state_runtime, "list_session_admissions", lambda db, session_id=None: [{"status": "started", **admission}],
+                        raising=False)
 
 
 @pytest.fixture
@@ -93,9 +110,7 @@ def gateway(logins, folder, adapter_class, monkeypatch):
     adapter = adapter_class(authority)
     adapter.policies[SESSION] = SimpleNamespace(source="cli", platform="cli", request_json="{}")
     admission = {"payload": {"text": "report", "local_automation_v1": {"owner": SESSION}}}
-    import hermes_state_runtime
-    monkeypatch.setattr(hermes_state_runtime, "list_session_admissions",
-                        lambda db, session_id=None: [{"status": "started", **admission}])
+    stub_admissions(monkeypatch, authority, admission)
     from tools import approval_context
     monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 20)
     return SimpleNamespace(adapter=adapter, live=live, admission=admission, path=logins.socket_path(folder))
@@ -191,7 +206,10 @@ def in_background(call, *args, **kwargs):
 
 def wait_for_approval(notify, key=BOT_CHAT, command=COMMAND, **flags):
     """Hermes's own gateway approval wait, as the terminal tool's guard calls it."""
-    from tools.approval_gateway_wait import _await_gateway_decision
+    try:
+        from tools.approval_gateway_wait import _await_gateway_decision
+    except ImportError:   # newer Hermes moved it
+        from approval.gateway_wait import _await_gateway_decision
     data = {"command": command, "pattern_key": "network", "pattern_keys": ["network"], "description": "network request",
             "allow_permanent": True, "allow_session": True, **flags}
     return _await_gateway_decision(key, notify, data, surface="gateway")
@@ -368,6 +386,7 @@ def _addon(monkeypatch):
     monkeypatch.setattr(addon, "_sender", lambda profile: "Otto")
     # This test process imports ``tui_gateway.server`` (the app's side); the hooks here run as in the gateway.
     monkeypatch.setattr(addon, "_serves_app_sessions", lambda: False)
+    addon.gateway_logins._serving = lambda: False   # (stated: a listener thread left by another test isn't this process's)
     return addon, sent
 
 
@@ -375,7 +394,10 @@ def test_a_cli_surface_bot_chat_approval_alerts_and_opens_its_chat(gateway, adap
     addon, sent = _addon(monkeypatch)
     addon.gateway_logins._adapters.add(gateway.adapter)
     from tools import approval
-    from tools.approval_gateway_wait import _ApprovalEntry
+    try:
+        from tools.approval_gateway_wait import _ApprovalEntry
+    except ImportError:   # newer Hermes moved it
+        from approval.gateway_wait import _ApprovalEntry
     entry = _ApprovalEntry({"command": COMMAND, "pattern_key": "network", "pattern_keys": ["network"]})
     approval._gateway_queues[BOT_CHAT] = [entry]
     try:
@@ -571,12 +593,11 @@ def early(logins, folder, adapter_class, monkeypatch):
     """The gateway's local adapter and its Bot Chat, built BEFORE this add-on wrapped the class (sessions the gateway
     restores at start-up), whose turn came from another bot's message: nobody typed it, nobody watches."""
     live = Live()
-    adapter = adapter_class(SimpleNamespace(runner=None, sessions={SESSION: live}, db=object()))
+    authority = SimpleNamespace(runner=None, sessions={SESSION: live}, db=object())
+    adapter = adapter_class(authority)
     adapter.policies[SESSION] = SimpleNamespace(source="cli", platform="cli", request_json="{}")
     admission = {"payload": {"text": "a message from another bot", "local_automation_v1": {"owner": SESSION}}}
-    import hermes_state_runtime
-    monkeypatch.setattr(hermes_state_runtime, "list_session_admissions",
-                        lambda db, session_id=None: [{"status": "started", **admission}])
+    stub_admissions(monkeypatch, authority, admission)
     from tools import approval_context
     monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 20)
     return SimpleNamespace(adapter=adapter, live=live, admission=admission, path=logins.socket_path(folder))
@@ -662,6 +683,66 @@ def test_an_adapter_nobody_knows_leaves_hermes_as_it_was(early, folder, app, mon
         assert addon.pre_tool_call(tool_name="clarify", args={"question": "Which one?"}) is None
         assert logins.job_turn(BOT_CHAT, "session:respond") is None
     assert not sent and app.frame("clarify", timeout=1) is None
+
+
+# MARK: A unified gateway: the messaging gateway and the app's listener in one process
+
+def test_a_unified_gateways_producer_turn_question_is_forwarded_and_alerts_once(early, folder, app, monkeypatch):
+    """The logs: ``not sent to the app (no_note:not_a_gateway_turn)`` then ``(serving)``: the process runs the listener
+    thread, and Hermes refuses a producer turn's question (no viewer holds ``session:respond``) all the same."""
+    addon, sent = _addon(monkeypatch)
+    logins = addon.gateway_logins
+    logins._serving = lambda: True
+    monkeypatch.setattr(addon.push, "data_dir", lambda: folder)
+    assert logins.install_job_asks(folder) == "installed"
+    held_by_hermes(monkeypatch, early.adapter)
+    with listening(logins, folder):   # the listener, in this very process
+        asked_from_a_producer_turn(addon, early.adapter, app, sent, monkeypatch)
+
+
+def test_a_unified_gateway_that_marks_itself_interactive_alerts_once_as_well(early, folder, app, monkeypatch):
+    addon, sent = _addon(monkeypatch)
+    monkeypatch.setattr(addon, "_serves_app_sessions", lambda: True)
+    logins = addon.gateway_logins
+    logins._serving = lambda: True
+    monkeypatch.setattr(addon.push, "data_dir", lambda: folder)
+    assert logins.install_job_asks(folder) == "installed"
+    held_by_hermes(monkeypatch, early.adapter)
+    with listening(logins, folder):
+        asked_from_a_producer_turn(addon, early.adapter, app, sent, monkeypatch)
+
+
+def test_a_unified_gateways_approval_in_a_producer_turn_is_forwarded(logins, gateway, hooked, app, listener, monkeypatch):
+    logins._serving = lambda: True
+    app.open_chat()
+    with job_turn(monkeypatch):
+        thread, box = in_background(wait_for_approval, lambda data: None)
+        frame = app.frame("approval")
+        assert frame is not None, "the serving process still shows a producer turn's approval in the app"
+        app.answer(frame, {"choice": "once"})
+        thread.join(10)
+    assert box["value"]["resolved"] and box["value"]["choice"] == "once"
+
+
+def test_a_unified_gateway_leaves_a_question_a_viewer_can_answer_to_hermes(early, folder, app, monkeypatch):
+    addon, sent = _addon(monkeypatch)
+    logins = addon.gateway_logins
+    logins._serving = lambda: True
+    monkeypatch.setattr(addon.push, "data_dir", lambda: folder)
+    assert logins.install_job_asks(folder) == "installed"
+    held_by_hermes(monkeypatch, early.adapter)
+    early.live.watch("session:respond")
+    app.open_chat()
+    with listening(logins, folder), job_turn(monkeypatch):
+        assert logins.job_turn(BOT_CHAT, "session:respond") is None
+        assert not logins.would_forward_clarify(early.path, BOT_CHAT)
+        assert logins.clarify_unreachable(early.path, BOT_CHAT) is None
+        from tools.human_input_hooks import _identity
+        assert addon.pre_tool_call(tool_name="clarify", args={"question": "Which one?"}) is None
+        addon.on_human_input_request(kind="clarify", request_id="q1", prompt="Which one?", **_identity())
+        _, result = ask(early.adapter)
+    assert result.success and app.frame("clarify", timeout=1) is None, "Hermes asks the viewer itself: no second card"
+    assert not sent, "and the phone isn't alerted for a question the chat's viewer sees"
 
 
 @pytest.mark.parametrize("wrapped_first", ["plain", "plugin"])
