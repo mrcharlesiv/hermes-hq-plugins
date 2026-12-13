@@ -9,10 +9,10 @@ import importlib.util
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 router = APIRouter()
 _LOAD_LOCK = threading.Lock()
@@ -63,11 +63,11 @@ def _client(settings: Optional[Dict[str, Any]] = None):
 
 
 class SettingsPatch(BaseModel):
+    # The executable and database location are operator settings only.
+    model_config = ConfigDict(extra="forbid")
     enabled: Optional[bool] = None
     allow_writes: Optional[bool] = None
     auto_recall: Optional[bool] = None
-    gbrain_bin: Optional[str] = None
-    brain_dir: Optional[str] = None
     max_results: Optional[int] = Field(default=None, ge=1, le=30)
 
 
@@ -76,41 +76,39 @@ class RememberRequest(BaseModel):
     entity: str = Field(default="", max_length=160)
     kind: str = Field(default="fact", max_length=60)
     provenance: str = Field(default="Hermes HQ", max_length=300)
+    visibility: Literal["private", "world"] = "private"
 
 
 class PutPageRequest(BaseModel):
-    content: str
+    content: str = Field(..., min_length=1, max_length=512000)
     reason: str = Field(default="Updated from Hermes HQ", max_length=300)
     expected_revision: Optional[str] = None
 
 
-@router.get("/status")
-def get_status() -> Dict[str, Any]:
+def _public_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     smod = _store_mod()
-    settings = _store().get_settings()
-    snap = _client(settings).status_snapshot()
     return {
         "plugin": smod.PLUGIN_ID,
         "version": smod.PLUGIN_VERSION,
         "beta": True,
-        "settings": settings,
-        **snap,
+        "supports_private_facts": True,
+        "settings": {k: settings[k] for k in ("enabled", "allow_writes", "auto_recall", "max_results")},
     }
+
+
+@router.get("/status")
+def get_status() -> Dict[str, Any]:
+    settings = _store().get_settings()
+    return {**_public_settings(settings), **_client(settings).status_snapshot()}
 
 
 @router.patch("/settings")
 def patch_settings(body: SettingsPatch) -> Dict[str, Any]:
-    smod = _store_mod()
-    patch = body.model_dump(exclude_none=True)
-    updated = _store().update_settings(patch)
-    snap = _client(updated).status_snapshot()
-    return {
-        "plugin": smod.PLUGIN_ID,
-        "version": smod.PLUGIN_VERSION,
-        "beta": True,
-        "settings": updated,
-        **snap,
-    }
+    try:
+        updated = _store().update_settings(body.model_dump(exclude_none=True))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Your gateway administrator manages this setting.") from exc
+    return _public_settings(updated)
 
 
 @router.get("/search")
@@ -134,10 +132,10 @@ def list_pages(
 
 
 @router.get("/pages/{slug:path}")
-def get_page(slug: str) -> Dict[str, Any]:
-    res = _client().get_page(slug)
+def get_page(slug: str, source_id: str = "") -> Dict[str, Any]:
+    res = _client().get_page(slug, source_id=source_id)
     if not res.get("ok"):
-        status = 400 if res.get("error") == "Invalid page slug." else 404
+        status = 400 if res.get("error", "").startswith("Invalid ") else 404
         raise HTTPException(status_code=status, detail=res.get("error") or "Page not found.")
     return res
 
@@ -171,6 +169,7 @@ def create_fact(body: RememberRequest) -> Dict[str, Any]:
         entity=body.entity,
         provenance=body.provenance,
         kind=body.kind,
+        visibility=body.visibility,
     )
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error") or "Could not save fact.")
@@ -181,7 +180,7 @@ def create_fact(body: RememberRequest) -> Dict[str, Any]:
 def run_sync() -> Dict[str, Any]:
     res = _client().sync()
     if not res.get("ok"):
-        raise HTTPException(status_code=500, detail=res.get("error") or "GBrain sync failed.")
+        raise HTTPException(status_code=409, detail=res.get("error") or "GBrain sync failed.")
     return res
 
 

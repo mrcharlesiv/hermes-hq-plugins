@@ -94,11 +94,12 @@ PRESETS: Dict[str, Dict[str, Any]] = {
             ("recall",),
             ("stats",),
             ("health",),
-            ("profile",),
-            ("salience",),
-            ("propose",),
             ("version",),
         ),
+        "read_flags": frozenset({
+            "--json", "--limit", "--match", "--question", "--entity", "--type", "--types",
+            "--tag", "--depth", "--include-content", "--snippet-chars", "--by",
+        }),
         "deny_flags": frozenset({
             "--fix", "--apply", "--yes", "--remediate", "--write", "--delete",
             "--remove", "--install", "--output", "-o", "--save", "--execute", "--eval",
@@ -124,6 +125,8 @@ _SAFE_ENV_PASSTHROUGH = (
     "GOOGLE_WORKSPACE_CLI_CONFIG_DIR",
     "GBRAIN_DIR",
     "GBRAIN_HOME",
+    "GBRAIN_SOURCE",
+    "GBRAIN_ENFORCED_MEMBER",
     "GBRAIN_BRAIN_ID",
     "GBRAIN_CONFIG",
 )
@@ -252,7 +255,7 @@ def validate_invocation(
         head = _flag_head(arg)
         if not head:
             continue
-        if head in deny_flags:
+        if head in deny_flags or ("read_flags" in preset and head not in preset["read_flags"]):
             return False, f"Flag '{head}' is not allowed in read-only '{prog}' mode.", []
         if head.startswith("-") and not head.startswith("--") and len(head) > 2:
             # Combined short flags such as -wX: deny if any short char is in deny_flags.

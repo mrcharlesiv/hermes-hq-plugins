@@ -3557,6 +3557,7 @@
         h(Switch, {
           label: label,
           checked: checked,
+          disabled: !!more.disabled,
           busy: app.isPending("setting:" + key),
           onChange: function (on) { app.set(key, !!on, group); },
         })
@@ -3812,15 +3813,16 @@
           }),
           toggle(
             "gbrain_enabled",
-            "GBrain knowledge base",
+            "GBrain Knowledge Base",
             st.gbrain_available
-              ? "Read-only background on people, companies and projects from your local GBrain."
-              : "Install GBrain on this computer to pull read-only background into check-ins.",
+              ? "Use GBrain for read-only background on people, companies and projects during check-ins."
+              : "Install GBrain on the computer running Hermes. Open GBrain in HQ for setup instructions.",
             "read",
             {
               icon: "doc",
               tone: "tint",
               checked: !!cfg.gbrain_enabled,
+              disabled: !st.gbrain_available && !cfg.gbrain_enabled,
             }
           ),
           overview.is_main_bot

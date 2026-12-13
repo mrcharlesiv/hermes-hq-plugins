@@ -70,6 +70,10 @@ def test_read_guard_refuses_mutating_commands_and_flags():
 def test_slug_validation():
     assert gbrain_cli.is_valid_slug("people/alice-example")
     assert gbrain_cli.is_valid_slug("projects/launch_2026.md")
+    assert gbrain_cli.is_valid_slug("pages/東京/_résumé")
+    assert gbrain_cli.is_valid_slug("calendar:event-1")
+    assert not gbrain_cli.is_valid_slug("calendar:../notes")
+    assert not gbrain_cli.is_valid_slug("notes/%2f")
     assert not gbrain_cli.is_valid_slug("../etc/passwd")
     assert not gbrain_cli.is_valid_slug("people/../secret")
     assert not gbrain_cli.is_valid_slug("-flag-injection")
@@ -151,7 +155,7 @@ def _fake_runner_factory(calls: List[List[str]]):
             data = {"entries": [{"date": "2026-03-01", "text": "Kickoff call"}]}
             return gbrain_cli.CommandResult(True, 0, json.dumps(data), "", data=data)
         if sub == "recall":
-            data = {"facts": [{"id": "f-1", "fact": "Alice prefers morning calls.", "entity": "people/alice-example", "kind": "preference"}]}
+            data = {"facts": [{"id": "f-1", "fact": "Alice prefers morning calls.", "entity": "people/alice-example", "kind": "preference", "visibility": "world"}]}
             return gbrain_cli.CommandResult(True, 0, json.dumps(data), "", data=data)
         if sub == "remember":
             return gbrain_cli.CommandResult(True, 0, '{"id":"f-2"}', "", data={"id": "f-2"})
@@ -185,11 +189,19 @@ def test_client_and_fastapi_routes(monkeypatch, tmp_path):
     assert body["installed"] is True
     assert body["ready"] is True
     assert body["stats"]["total_pages"] == 42
+    assert body["supports_private_facts"] is True
+    assert "gbrain_bin" not in body["settings"]
     assert body["settings"]["allow_writes"] is False
+    assert http.patch("/api/plugins/hermes-hq-gbrain/settings", json={"gbrain_bin": "/bin/other"}).status_code == 422
 
+    calls.clear()
     r_patch = http.patch("/api/plugins/hermes-hq-gbrain/settings", json={"allow_writes": True, "auto_recall": True})
     assert r_patch.status_code == 200
     assert r_patch.json()["settings"]["allow_writes"] is True
+    assert not calls  # No new database connections for a change in permissions.
+    for enabled in (False, True):
+        result = http.patch("/api/plugins/hermes-hq-gbrain/settings", json={"enabled": enabled}).json()
+        assert not result["settings"]["allow_writes"] and not result["settings"]["auto_recall"]
 
     r_search = http.get("/api/plugins/hermes-hq-gbrain/search", params={"q": "Alice"})
     assert r_search.status_code == 200
@@ -209,6 +221,9 @@ def test_client_and_fastapi_routes(monkeypatch, tmp_path):
     r_fact = http.post("/api/plugins/hermes-hq-gbrain/facts", json={"fact": "Prefers concise updates", "entity": "user"})
     assert r_fact.status_code == 200
     assert r_fact.json()["ok"] is True
+    assert calls[-1][calls[-1].index("--visibility") + 1] == "private"
+    assert http.post("/api/plugins/hermes-hq-gbrain/facts", json={"fact": "Shared fact", "visibility": "world"}).status_code == 200
+    assert calls[-1][calls[-1].index("--visibility") + 1] == "world"
 
     r_sync = http.post("/api/plugins/hermes-hq-gbrain/sync")
     assert r_sync.status_code == 200
@@ -234,12 +249,102 @@ def test_write_tools_refused_when_allow_writes_off(monkeypatch, tmp_path):
 
     # Turn auto-recall on -> injects bounded context in 1:1 chats, never in group chats
     st.update_settings({"auto_recall": True})
-    ctx = gbrain_init.on_pre_llm_call(messages=[{"role": "user", "content": "Tell me about Alice at Acme"}])
+    ctx = gbrain_init.on_pre_llm_call(platform="tui", user_message="Tell me about Alice at Acme")
     assert ctx is not None and "Alice prefers morning calls" in ctx["context"]
+    assert "Tell me about Alice at Acme" in calls[-1]
     assert gbrain_init.on_pre_llm_call(
         messages=[{"role": "user", "content": "Tell me about Alice at Acme"}],
         is_group=True,
     ) is None
+    calls.clear()
+    for hints in ({"platform": "telegram"}, {"platform": "tui", "chat_type": "channel"},
+                  {"platform": "cron"}, {"platform": "app", "parent_session_id": "example"}, {}):
+        assert gbrain_init.on_pre_llm_call(user_message="Tell me about Alice at Acme", **hints) is None
+    assert gbrain_init.on_pre_llm_call(platform="tui", user_message='[Cronjob "Proactivity" output]\nCheck-in') is None
+    assert "off" in gbrain_init.handle_slash_command("sync")
+    assert calls == []
+
+
+def test_actual_cli_arrays_and_private_facts():
+    calls = []
+    table = "## Facts\n\n<!--- gbrain:facts:begin -->\n| # | claim | kind | visibility |\n|---|---|---|---|\n| 1 | Local note | fact | private |\n<!--- gbrain:facts:end -->"
+    data = {
+        "query": [{"slug": "projects/demo", "title": "Demo", "chunk_text": "Body\n" + table},
+                  {"result_type": "fact", "page_slug": "projects/demo", "fact_id": 1, "chunk_text": "Local note"}],
+        "get": {"compiled_truth": "Body\n" + table, "timeline": "## Timeline", "content": "Body\n" + table,
+                "timeline_entries": [{"date": "2026-01-01", "summary": "First review"}]},
+        "graph": [{"slug": "projects/demo", "depth": 0}, {"slug": "people/otto", "depth": 1}],
+        "backlinks": [{"from_slug": "notes/demo", "from_source_id": "other"}],
+        "recall": {"facts": [{"fact": "Private", "visibility": "private"}, {"fact": "Unknown"},
+                             {"fact": "Shared", "visibility": "world", "source": "Example"}]},
+        "remember": {"state": "queued", "status": "write_pending"},
+        "doctor": {"health_score": 97, "checks": [{"name": "connection", "status": "ok", "details": {"host": "sensitive"}}]},
+    }
+
+    def runner(args, stdin_text, timeout):
+        calls.append(args)
+        return gbrain_cli.CommandResult(True, 0, "", "", data[args[0]])
+
+    client = gbrain_cli.GBrainClient(runner=runner)
+    page = client.get_page("projects/demo", source_id="team")
+    assert page["neighbors"][0]["slug"] == "people/otto"
+    assert page["backlinks"][0]["source_id"] == "other"
+    assert page["timeline"][0]["text"] == "First review"
+    assert page["compiled_truth"] == "Body"
+    assert page["facts"][0]["fact"] == "Local note"
+    assert all(argv[-2:] == ["--source-id", "team"] for argv in calls)
+    assert "Local note" not in str(client.get_page("projects/demo", for_bot=True))
+    results = client.search("demo")
+    assert len(results["results"]) == len(results["facts"]) == 1
+    assert not results["facts"][0]["visibility"]
+    assert "Local note" not in str(client.search("demo", for_bot=True))
+    assert [f["fact"] for f in client.recall(for_bot=True)["facts"]] == ["Shared"]
+    assert len(client.recall()["facts"]) == 3
+    assert not client.remember("Test")["ok"]
+    report = client.doctor()
+    assert report["score"] == 97 and "sensitive" not in str(report)
+
+
+def test_bot_results_exclude_restricted_metadata_and_partial_ledgers():
+    data = {
+        "query": [
+            {"slug": "notes/one", "snippet": "Private note", "frontmatter": {"readable_by": ["owner"]}},
+            {"slug": "notes/two", "chunk_text": "Private note | fact | private |"},
+            {"slug": "notes/three", "chunk_text": "Private note\n<!-- gbrain:facts:end -->"},
+            {"page_slug": "notes/four", "fact_id": 4, "chunk_text": "Private note"},
+        ],
+        "get": {"visibility": "private", "compiled_truth": "Private note"},
+    }
+    client = gbrain_cli.GBrainClient(runner=lambda args, *_: gbrain_cli.CommandResult(True, 0, "", "", data[args[0]]))
+    results = client.search("notes", for_bot=True)
+    assert [page["slug"] for page in results["results"]] == ["notes/two", "notes/three"]
+    assert "Private note" not in str(results)
+    assert not client.get_page("notes/one", for_bot=True)["ok"]
+
+
+def test_user_text_cannot_select_flags_or_sources():
+    calls = []
+    client = gbrain_cli.GBrainClient(runner=_fake_runner_factory(calls))
+    assert not client.search("--source-id=other")["ok"]
+    assert not client.recall(entity="--since-last-run")["ok"]
+    assert not client.get_page("notes/demo", source_id="__all__")["ok"]
+    assert not client.remember("--force")["ok"]
+    assert not client.put_page("notes/demo", "", reason="--force")["ok"]
+    assert not calls
+
+
+def test_hermes_profile_override_and_server_settings(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, "hermes_constants", SimpleNamespace(get_hermes_home=lambda: tmp_path))
+    settings = {"enabled": False, "allow_writes": True}
+    config = {"plugins": {"entries": {gbrain_store.PLUGIN_ID: {"settings": settings}}}}
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", SimpleNamespace(load_config_readonly=lambda: config))
+    st = gbrain_store.GBrainStore()
+    assert st.base_dir.parent == tmp_path
+    assert st.get_settings()["enabled"] is False
+    assert st.get_settings()["allow_writes"] is False
+    settings["enabled"] = True
+    assert st.get_settings()["enabled"] is True
 
 
 def test_real_subprocess_execution_with_stub_binary(tmp_path):

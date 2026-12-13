@@ -3,6 +3,10 @@
 Plugins that connect a [Hermes](https://github.com/NousResearch/hermes-agent) gateway to **Hermes HQ**, the iPhone
 app for Hermes.
 
+## GBrain
+
+[hermes-hq-gbrain](hermes-hq-gbrain/README.md) brings your GBrain pages and saved facts into **More → GBrain** in Hermes HQ. Install the plugin on the bot and connect the GBrain CLI on its host. Bot reads start on. Bot writes, automatic recall and the optional Proactivity source start off.
+
 ## hermes-hq-push: lock-screen notifications
 
 When a bot finishes a reply, or needs your approval to run a command, Hermes HQ shows it on your lock screen, even
@@ -485,6 +489,17 @@ on, without waking the phone, and a summary names types by their HealthKit ident
 older Hermes HQ still shares only the four it had. Every bot needs its own copy of this version, and it works after
 Hermes restarts.
 
+From version 0.9.104 it also lets Hermes HQ on an **Apple Watch without its iPhone** (on the watch's own LTE or
+Wi-Fi) send into a chat, queued or steered into the running reply, and follow the reply as it comes. It uses plain
+HTTP behind the dashboard's own sign-in, with no new key. It lists your bots with their pictures, and only the chat's
+owner gets in. It works for the bot Hermes was started for, while Hermes's gateway runs. The routes and their contract
+are in [`hermes-hq-push/docs/watch-api.md`](hermes-hq-push/docs/watch-api.md).
+
+From version 0.9.105 the watch also shows the **bot's questions and command approvals** waiting in a chat, and you
+answer or approve them on the watch. The answer goes through Hermes's own answer path, the one the iPhone's socket
+uses, so the card goes from the iPhone too. This works for every bot the gateway runs. A command too long to show
+whole on the watch can only be denied there.
+
 This plugin was called `dispatch-push` before version 0.5. It takes over the old plugin's registered phones on its
 first start, and reads the old `DISPATCH_*` settings when the new names aren't set.
 
@@ -563,6 +578,10 @@ the Mac and Linux runner and through the Windows one on a stand-in for Windows' 
 `test_tasks.py` (the Tasks store, its permission rules, the prep job and the routes) covers the store and tools with
 plain Python, but the "Task prep" job tests drive Hermes's own `cron.jobs` and the route tests need `fastapi`, so run
 the whole file the same way: `~/.hermes/hermes-agent/venv/bin/python -m pytest -q test_tasks.py`.
+
+`test_watch_api.py` (the Apple Watch's HTTP routes, one test on Hermes's own session authority) and
+`test_watch_asks.py` (the watch's questions and approvals, answered through Hermes's own `respond`) run the same way:
+`~/.hermes/hermes-agent/venv/bin/python -m pytest -q test_watch_api.py test_watch_asks.py`.
 
 Tests that need `cryptography` or `fastapi` skip without them.
 

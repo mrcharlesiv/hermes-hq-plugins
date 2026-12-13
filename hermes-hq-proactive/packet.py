@@ -307,6 +307,8 @@ def _detect_sources(home: Optional[Path], settings: Mapping[str, Any]) -> Tuple[
 
     def _add(label: str) -> None:
         key = label.lower()
+        if "gbrain" in key and not settings.get("gbrain_enabled", False):
+            return
         if key not in seen:
             seen.add(key)
             found.append(label)
