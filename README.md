@@ -495,6 +495,11 @@ HTTP behind the dashboard's own sign-in, with no new key. It lists your bots wit
 owner gets in. It works for the bot Hermes was started for, while Hermes's gateway runs. The routes and their contract
 are in [`hermes-hq-push/docs/watch-api.md`](hermes-hq-push/docs/watch-api.md).
 
+From version 0.9.105 the watch also shows the **bot's questions and command approvals** waiting in a chat, and you
+answer or approve them on the watch. The answer goes through Hermes's own answer path, the one the iPhone's socket
+uses, so the card goes from the iPhone too. This works for every bot the gateway runs. A command too long to show
+whole on the watch can only be denied there.
+
 This plugin was called `dispatch-push` before version 0.5. It takes over the old plugin's registered phones on its
 first start, and reads the old `DISPATCH_*` settings when the new names aren't set.
 
@@ -574,8 +579,9 @@ the Mac and Linux runner and through the Windows one on a stand-in for Windows' 
 plain Python, but the "Task prep" job tests drive Hermes's own `cron.jobs` and the route tests need `fastapi`, so run
 the whole file the same way: `~/.hermes/hermes-agent/venv/bin/python -m pytest -q test_tasks.py`.
 
-`test_watch_api.py` (the Apple Watch's HTTP routes, one test on Hermes's own session authority) runs the same way:
-`~/.hermes/hermes-agent/venv/bin/python -m pytest -q test_watch_api.py`.
+`test_watch_api.py` (the Apple Watch's HTTP routes, one test on Hermes's own session authority) and
+`test_watch_asks.py` (the watch's questions and approvals, answered through Hermes's own `respond`) run the same way:
+`~/.hermes/hermes-agent/venv/bin/python -m pytest -q test_watch_api.py test_watch_asks.py`.
 
 Tests that need `cryptography` or `fastapi` skip without them.
 

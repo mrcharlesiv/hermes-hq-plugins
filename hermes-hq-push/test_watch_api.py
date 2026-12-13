@@ -165,7 +165,7 @@ def test_capabilities_on_this_hermes(watch, monkeypatch):
     body = client.get(f"{PREFIX}/capabilities?profile=default", headers=ALICE).json()
     assert body["api"] == 1 and body["authority"] is True
     assert body["features"] == {"send": True, "steer": True, "events_poll": True, "events_sse": True, "bots": True,
-                                "avatars": True, "approvals": False, "questions": False, "model": False,
+                                "avatars": True, "approvals": True, "questions": True, "model": False,
                                 "reasoning": False, "favorites": False}
     version = next(line.split(":", 1)[1].strip().strip('"') for line in
                    (HERE / "plugin.yaml").read_text().splitlines() if line.startswith("version:"))
@@ -173,7 +173,8 @@ def test_capabilities_on_this_hermes(watch, monkeypatch):
     assert body["limits"]["text_max"] == watch.TEXT_MAX and body["limits"]["wait_max"] == watch.WAIT_MAX
     assert all(body["probe_failed"] if False else True for _ in [0])
     assert watch.probe()["checks"] == {name: True for name in
-                                       ("context", "contract", "authority", "submit", "steer", "events", "profiles")}
+                                       ("context", "contract", "authority", "submit", "steer", "events", "profiles",
+                                        "prompts")}
 
 
 def test_capabilities_without_an_authority_offers_bots_only(watch, monkeypatch):

@@ -286,7 +286,9 @@ def status():
             "sessionPRMarks": session_pr_status.supported(), "sessionPRRepos": session_pr_status.supported(),
             "sessionUnread": session_unread.supported(),
             # 0.9.104: the watch's own HTTP routes; what this gateway offers there is GET watch/v1/capabilities.
-            "watchAPI": watch_api.API_VERSION if watch_api is not None else 0}
+            "watchAPI": watch_api.API_VERSION if watch_api is not None else 0,
+            # 0.9.105: GET/POST watch/asks, the questions and approvals a chat waits on, answered from the watch.
+            "watchAsks": bool(watch_api is not None and watch_api.probe()["features"].get("questions"))}
 
 
 @router.get("/sessions/unread")
@@ -1545,8 +1547,9 @@ def grok_live_session(profile: str = ""):
 
 # ---------------------------------------------------------------------------
 # The Apple Watch without its iPhone (0.9.104, hermes-hq-app#1149): /watch/v1/... (watch_api.py), behind the same
-# sign-in as every route here.
+# sign-in as every route here. 0.9.105: /watch/asks, the bot's questions and approvals a chat waits on.
 # ---------------------------------------------------------------------------
 
 if watch_api is not None:
     router.include_router(watch_api.router)
+    router.include_router(watch_api.asks_router)

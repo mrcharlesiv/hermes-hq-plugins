@@ -6,8 +6,10 @@ A watch on LTE can't open a WebSocket, and Hermes takes a typed message and send
 own sign-in (cookie, bearer, Cloudflare Access): no new secret, no new login.
 
 Phase 1 is the chat: ``capabilities``, ``bots`` and a bot's ``avatar``, sending a message (queued, or steered into the
-running turn), a chat's ``state`` and its turn ``events`` (long-poll JSON, or SSE). Approvals, questions, model and
-favourites come later; their flags are false.
+running turn), a chat's ``state`` and its turn ``events`` (long-poll JSON, or SSE). Phase 2 (0.9.105) is the bot's
+questions (``clarify``) and command approvals waiting in a chat: ``GET /watch/asks`` lists them and
+``POST /watch/asks/{id}`` answers one through Hermes's own ``SessionAuthority.respond``, as the iPhone's
+``clarify.respond`` / ``approval.respond`` do. Model and favourites come later; their flags are false.
 
 Every chat verb goes through the ``SessionAuthority`` the socket uses (``gateway/session_authority.py``), as an actor
 WITHOUT ``session:operator``: Hermes's own ``authorize`` then lets only the chat's owner in (``same_owner``), checks the
@@ -63,7 +65,8 @@ MEMO_MAX = 512
 SEND_TIMEOUT = 20.0          # seconds a send waits for Hermes's admission (it still commits after; retry the client_id)
 
 PHASE_1 = ("send", "steer", "events_poll", "events_sse", "bots", "avatars")
-LATER = ("approvals", "questions", "model", "reasoning", "favorites")
+PHASE_2 = ("approvals", "questions")
+LATER = ("model", "reasoning", "favorites")
 _CAPABILITIES = frozenset({"session:read", "session:submit", "session:control"})   # never session:operator
 _CLIENT_ID = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,255}$")
@@ -84,6 +87,8 @@ _STATUS = {
     "body_too_large": 413, "runtime_draining": 409, "admission_conflict": 409, "stale_generation": 409,
     "too_many_streams": 429, "internal_error": 500, "feature_unavailable": 501, "authority_unavailable": 503,
     "storage_unavailable": 503, "runtime_retired": 503, "send_timeout": 504,
+    # phase 2: a question or approval no longer waiting, or answered with something it doesn't take
+    "ask_gone": 410, "already_answered": 409, "invalid_choice": 400, "wrong_kind": 400, "command_too_long": 422,
 }
 
 router = APIRouter(prefix="/watch/v1")
@@ -107,7 +112,9 @@ def _refusal(exc):
 
 
 def _is_store_error(exc):
-    return type(exc).__name__ == "RuntimeStoreError" and hasattr(exc, "reason")
+    # ``RuntimeStoreError`` (Hermes 0.23) was renamed ``AuthorityRefusal`` (``persistence.core.errors``) later; both
+    # carry the short wire code in ``reason``.
+    return type(exc).__name__ in ("RuntimeStoreError", "AuthorityRefusal") and hasattr(exc, "reason")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -186,8 +193,25 @@ def _checks():
         return all(callable(getattr(p, name, None)) for name in
                    ("list_profiles", "get_profile_dir", "validate_profile_name", "profile_exists"))
 
+    def prompts():
+        # Phase 2: the waiting questions and approvals (``PendingControls``, what ``attach`` snapshots) and the
+        # socket's own answer (``SessionAuthority.respond``), reached as Hermes's ``/v1/runs`` answers them.
+        from gateway.session_authority import SessionAuthority
+        from gateway.session_contract import SubscriptionSnapshot
+        from gateway.session_pending_controls import PendingControls
+        return (_params(SessionAuthority.respond)[:6] == ["self", "actor", "ref", "generation", "prompt_id", "response"]
+                and "kind" in _kwonly(SessionAuthority.respond)
+                and inspect.iscoroutinefunction(SessionAuthority.respond)
+                and _params(SessionAuthority.attach)[:3] == ["self", "actor", "ref"]
+                and "history" in _kwonly(SessionAuthority.attach)
+                and inspect.iscoroutinefunction(SessionAuthority.attach)
+                and _params(SessionAuthority.detach)[:3] == ["self", "actor", "subscription_id"]
+                and inspect.iscoroutinefunction(SessionAuthority.detach)
+                and {"subscription_id", "prompts"} <= set(_fields(SubscriptionSnapshot))
+                and _params(PendingControls.snapshot)[:3] == ["self", "session_id", "generation"])
+
     for name, test in (("context", context), ("contract", contract), ("authority", authority), ("submit", submit),
-                       ("steer", steer), ("events", events), ("profiles", profiles)):
+                       ("steer", steer), ("events", events), ("profiles", profiles), ("prompts", prompts)):
         check(name, test)
     return found
 
@@ -202,7 +226,8 @@ def probe(refresh=False):
             send = chat and c["submit"]
             events = chat and c["events"]
             features = {"send": send, "steer": send and c["steer"], "events_poll": events, "events_sse": events,
-                        "bots": c["profiles"], "avatars": c["profiles"]}
+                        "bots": c["profiles"], "avatars": c["profiles"],
+                        "approvals": chat and c["prompts"], "questions": chat and c["prompts"]}
             features.update({name: False for name in LATER})
             failed = sorted(name for name, ok in c.items() if not ok)
             if failed:
@@ -381,7 +406,7 @@ async def capabilities(request: Request, profile: str = ""):
     authority, _ = _caller(request, profile, need_authority=False)
     found = probe()["features"]
     live = authority is not None
-    features = {name: bool(found.get(name)) and (live or name in ("bots", "avatars")) for name in PHASE_1}
+    features = {name: bool(found.get(name)) and (live or name in ("bots", "avatars")) for name in PHASE_1 + PHASE_2}
     features.update({name: False for name in LATER})
     return {"ok": True, "api": API_VERSION, "plugin": _plugin_version(),
             "hermes": await asyncio.to_thread(_hermes_version),
@@ -1122,5 +1147,202 @@ async def session_events(sid: str, request: Request, profile: str = "", after: s
     return await _poll(authority, actor, live, sid, cursor, wait)
 
 
-# Phase 2/3 (approvals, questions, prompts, model, reasoning, favorites) are not routes yet: they answer 404, and
-# their capability flags are false.
+# ---------------------------------------------------------------------------------------------------------------------
+# Phase 2: the bot's questions (clarify) and command approvals waiting in a chat
+# ---------------------------------------------------------------------------------------------------------------------
+#
+# Hermes keeps every question and approval a turn waits on in the chat's ``PendingControls`` (``live.controls``,
+# gateway/session_pending_controls.py): ``register`` / ``register_clarify`` put it there and publish
+# ``approval.request`` / ``clarify.request`` to the chat's socket viewers; ``snapshot(session_id, generation)`` is what
+# a viewer's ``attach`` reads back. The iPhone answers over its socket with ``approval.respond`` / ``clarify.respond``
+# (gateway/session_controls.py), which is ``SessionAuthority.respond(actor, ref, generation, prompt_id, {choice|answer},
+# kind=...)``: it lets in only a subscriber holding ``session:approve`` / ``session:respond``, then
+# ``PendingControls.respond`` wakes the waiting agent thread (``resolve_gateway_approval`` with the exact request id, or
+# ``resolve_gateway_clarify``) and publishes ``approval.settled`` / ``clarify.settled``, which takes the card off the
+# iPhone. The watch's answer goes the same way, as Hermes's own ``/v1/runs`` answers one over HTTP
+# (gateway/platforms/api_server_authority_runs.py ``respond_run``): attach without history, check the prompt is still
+# there, ``respond``, detach. Listing reads the same ``snapshot`` without attaching (a poll every few seconds must not
+# join and leave the chat).
+#
+# ``?bot=<profile>`` names the chat's bot. ``?profile=`` works too for the bot Hermes was started for, but Hermes
+# forwards a plugin request with ``?profile=<another bot>`` to that bot's own plugin host, where no session authority
+# runs; ``bot`` keeps the request in the gateway's own process, which serves every bot's chats
+# (``_session_mutation_context`` picks that bot's authority, as for ``/api/sessions?profile=``).
+
+ASK_TEXT_MAX = 16_000         # characters of an answer in the person's own words (Hermes takes 16384)
+ASK_COMMAND_MAX = 8_000       # characters of a command the watch shows; a longer one may only be denied there
+ASK_QUESTION_MAX = 4_000
+ASK_CHOICE_MAX = 400
+ASK_SUMMARY_MAX = 140
+_ASK_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_APPROVAL_CHOICES = ("once", "session", "always", "deny")        # Hermes's own, in the order the watch offers them
+_DECISIONS = {"approve": "once", "deny": "deny"}                   # the short form of ``choice``
+_ASK_CAPABILITIES = frozenset({"session:read", "session:approve", "session:respond"})   # never submit, control, operator
+
+asks_router = APIRouter(prefix="/watch")
+
+_answered = OrderedDict()     # (subject, profile_id, sid, ask_id) -> (digest, answer, monotonic time)
+_answered_lock = threading.Lock()
+
+
+def _summary(text):
+    first = next((line.strip() for line in str(text or "").splitlines() if line.strip()), "")
+    first = " ".join(first.split())
+    return first if len(first) <= ASK_SUMMARY_MAX else first[:ASK_SUMMARY_MAX - 1].rstrip() + "\u2026"
+
+
+def ask_view(prompt):
+    """One of Hermes's waiting prompts (``PendingControls.snapshot``) as the watch reads it, or None for one it doesn't
+    show. Only what the card needs: the question and its choices; the command, why it needs approval and the choices
+    Hermes offers for it. A command longer than ``ASK_COMMAND_MAX`` is cut and may only be denied from the watch."""
+    if not isinstance(prompt, dict):
+        return None
+    ask_id, kind = prompt.get("prompt_id"), prompt.get("kind")
+    if not isinstance(ask_id, str) or not _ASK_ID.match(ask_id):
+        return None
+    if kind == "clarify":
+        choices = [_text(choice, ASK_CHOICE_MAX) for choice in prompt.get("choices") or []
+                   if isinstance(choice, str) and choice.strip()]
+        view = {"id": ask_id, "kind": "question", "question": _text(prompt.get("question"), ASK_QUESTION_MAX),
+                "choices": choices, "multi_select": bool(prompt.get("multi_select")) and bool(choices),
+                "allows_text": True}
+    elif kind == "approval":
+        offered = prompt.get("choices") or []
+        command = prompt.get("command") if isinstance(prompt.get("command"), str) else ""
+        description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""
+        whole = len(command) <= ASK_COMMAND_MAX
+        choices = [choice for choice in _APPROVAL_CHOICES if choice in offered and (whole or choice == "deny")]
+        if not choices:
+            return None
+        view = {"id": ask_id, "kind": "approval", "command": _text(command, ASK_COMMAND_MAX), "whole_command": whole,
+                "description": _text(description, 1000), "summary": _summary(command or description),
+                "choices": choices, "edit": "edit" in prompt}
+    else:
+        return None
+    timeout = prompt.get("timeout_s")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+        view["timeout_s"] = timeout
+    return view
+
+
+def _ask_answer_in(body):
+    """``("approval", {"choice": ...})`` or ``("clarify", {"answer": ...})`` from the watch's body: exactly one of
+    ``choice`` (once, session, always, deny), ``decision`` (approve, deny) or ``answer`` (a choice's words or the
+    person's own; ``""`` skips the question)."""
+    if len(body) != 1 or not set(body) <= {"choice", "decision", "answer"}:
+        raise WatchError("invalid_params")
+    if "answer" in body:
+        answer = body["answer"]
+        if not isinstance(answer, str):
+            raise WatchError("invalid_params")
+        if len(answer) > ASK_TEXT_MAX:
+            raise WatchError("text_too_long")
+        return "clarify", {"answer": answer}
+    choice = body.get("choice") if "choice" in body else _DECISIONS.get(body.get("decision"))
+    if choice not in _APPROVAL_CHOICES:
+        raise WatchError("invalid_choice")
+    return "approval", {"choice": choice}
+
+
+def _answered_get(key):
+    with _answered_lock:
+        found = _answered.get(key)
+        if found is not None and time.monotonic() - found[2] > MEMO_TTL:
+            del _answered[key]
+            found = None
+        return found
+
+
+def _answered_put(key, digest, answer):
+    with _answered_lock:
+        _answered[key] = (digest, answer, time.monotonic())
+        _answered.move_to_end(key)
+        while len(_answered) > MEMO_MAX:
+            _answered.popitem(last=False)
+
+
+def _settled(key, digest):
+    """The prompt is no longer waiting: this watch's own answer again (an exact retry), or 409/410."""
+    found = _answered_get(key)
+    if found is None:
+        raise WatchError("ask_gone")
+    if found[0] != digest:
+        raise WatchError("already_answered")
+    return {**found[1], "replayed": True}
+
+
+async def _leave(authority, actor, snapshot):
+    try:
+        await authority.detach(actor, snapshot.subscription_id)
+    except Exception as exc:   # the answer stands; a subscription left behind ends with the chat
+        log.warning("hermes-hq-push: watch ask detach failed: %s", type(exc).__name__)
+
+
+@asks_router.get("/asks")
+@_route
+async def asks(request: Request, session: str = "", bot: str = "", profile: str = ""):
+    """The questions and approvals waiting in one chat: ``{"ok", "session_id", "working", "asks": [...]}``, an empty
+    list when nothing waits (or no turn runs). Read-only: Hermes's own ``snapshot`` of the chat's waiting prompts."""
+    _require("questions")
+    sid = _session_id(session)
+    authority, http_actor = _caller(request, bot or profile)
+    actor = _actor(authority, http_actor)
+    async with _owner_scope(authority):
+        ref = await _authorize(authority, actor, sid, "session:read")
+        handle = await authority.resolve(actor, ref)
+        working = handle.execution_state == "running"
+        prompts = authority.sessions[sid].controls.snapshot(sid, handle.execution_generation) if working else ()
+    return {"ok": True, "session_id": sid, "working": working,
+            "asks": [view for view in map(ask_view, prompts) if view is not None]}
+
+
+@asks_router.post("/asks/{ask_id}")
+@_route
+async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str = "", profile: str = ""):
+    """Answer one waiting question or approval, as the iPhone's ``clarify.respond`` / ``approval.respond`` would.
+    200 ``{"ok", "status": "resolved", "id", "kind"}``; an exact retry of an answer this watch gave answers the same
+    with ``replayed``. 409 ``already_answered`` (answered meanwhile, or this watch answered it otherwise), 410
+    ``ask_gone`` (answered elsewhere, timed out, or the turn ended)."""
+    _require("approvals")
+    sid = _session_id(session)
+    if not isinstance(ask_id, str) or not _ASK_ID.match(ask_id):
+        raise WatchError("invalid_params")
+    kind, response = _ask_answer_in(await _json_body(request))
+    authority, http_actor = _caller(request, bot or profile)
+    from gateway.session_contract import SessionActor
+    actor = SessionActor(http_actor.subject, authority.profile_id, _ASK_CAPABILITIES,
+                         "hq-watch-ask:" + uuid.uuid4().hex[:16])
+    key = (actor.subject, authority.profile_id, sid, ask_id)
+    digest = hashlib.sha256(json.dumps([kind, response], sort_keys=True).encode()).hexdigest()
+    async with _owner_scope(authority):
+        ref = await _authorize(authority, actor, sid, "session:read")
+        snapshot = await authority.attach(actor, ref, history=False)   # the prompts only, as /v1/runs does
+        try:
+            prompt = next((p for p in snapshot.prompts if isinstance(p, dict) and p.get("prompt_id") == ask_id), None)
+            if prompt is None:
+                return _settled(key, digest)
+            if prompt.get("kind") != kind:
+                raise WatchError("wrong_kind")
+            if kind == "approval":
+                if response["choice"] not in (prompt.get("choices") or ()):
+                    raise WatchError("invalid_choice")
+                command = prompt.get("command") if isinstance(prompt.get("command"), str) else ""
+                if response["choice"] != "deny" and len(command) > ASK_COMMAND_MAX:
+                    raise WatchError("command_too_long")   # the watch never showed all of it
+            try:
+                result = await authority.respond(actor, ref, prompt.get("execution_generation"), ask_id, response,
+                                                 kind=kind)
+            except Exception as exc:
+                if _is_store_error(exc) and getattr(exc, "reason", "") in ("stale_generation", "approval_not_pending"):
+                    raise WatchError("ask_gone") from None   # the turn moved on while we looked
+                raise
+        finally:
+            await _leave(authority, actor, snapshot)
+    if not isinstance(result, dict) or result.get("status") != "resolved":
+        raise WatchError("already_answered")
+    answer = {"ok": True, "status": "resolved", "id": ask_id, "kind": "question" if kind == "clarify" else "approval"}
+    _answered_put(key, digest, answer)
+    return answer
+
+
+# Phase 3 (model, reasoning, favorites) is not a route yet: its capability flags are false.

@@ -41,7 +41,9 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
   `bots` and `avatars` still work.
 - A flag is also `false` when this Hermes's internals don't match what the plugin checked at start (Hermes's internals
   aren't a public API). Its routes then answer 501 `feature_unavailable`.
-- `approvals`, `questions`, `model`, `reasoning` and `favorites` are always `false` in v1; their routes don't exist yet.
+- `approvals` and `questions` (0.9.105) are `true` where a session authority runs and this Hermes answers prompts the
+  way the plugin checked; their routes are below, outside `/watch/v1`. `model`, `reasoning` and `favorites` are always
+  `false`; their routes don't exist yet.
 
 ## Bots: `GET /bots` and `GET /bots/{name}/avatar`
 
@@ -177,7 +179,7 @@ replayed.
 | `tool` | `phase` (`start`/`done`), `name`, `tool_id`, and `is_error` on `done` | A tool call. No arguments or results are sent. |
 | `status` | `kind`, `text` | Hermes's status line. |
 | `turn.done` | `admission_id`, `status`, `text`, and optionally `outcome`, `warning`, `truncated`, `error` {`reason`,`title`,`message`,`layer`} | The turn ended. `text` is the whole reply when Hermes sends it, empty when it already went out as deltas (at most 32,000 characters; `truncated: true` beyond that). `status` is `complete`, `cancelled` and so on. |
-| `approval.request` / `approval.settled` / `question.request` / `question.settled` | `execution_generation` | An approval or a question is waiting or was answered. In v1 it is answered on the phone. |
+| `approval.request` / `approval.settled` / `question.request` / `question.settled` | `execution_generation` | An approval or a question is waiting or was answered. Read and answer it with `/watch/asks` (below). |
 | `error` | `message` | Hermes reported an error. |
 | `gap` | `snapshot_required: true`, `cursor` | The watch missed frames: the cursor is from another epoch (for example Hermes restarted), too old, or the chat was replaced. Reload the chat (its messages and `state`), then poll from this `cursor`. |
 
@@ -194,17 +196,71 @@ restart. A malformed cursor is 400 `invalid_cursor`; an unknown or old one answe
 - Listening never slows a turn down. The listener only appends to its own bounded queue, and a closed request stops
   listening at once.
 
+## Questions and approvals: `GET /watch/asks` and `POST /watch/asks/{id}` (0.9.105)
+
+The bot's questions (`clarify`) and command approvals a chat waits on, answered from the watch. Base path
+`/api/plugins/hermes-hq-push/watch` (no `/v1`). Both take `?session=<chat id>` and `?bot=<profile>`:
+
+- `bot` names the chat's bot. Use it rather than `profile`: Hermes sends a plugin request whose `?profile=` is another
+  bot to that bot's own plugin host, where no session authority runs. `bot` keeps the request in the gateway's own
+  process, which runs every bot's chats. `?profile=` still works for the bot Hermes was started for.
+- Sign-in, ownership and refusals are as for `/watch/v1`: the dashboard's own sign-in, and only the chat's owner.
+
+`GET /watch/asks?session=<sid>&bot=<profile>` reads Hermes's own list of what the running turn waits on (the same list
+an iPhone gets when it opens the chat). It never joins the chat, so polling it every few seconds is fine. Nothing
+waiting, or no turn running, is an empty list.
+
+```json
+{"ok": true, "session_id": "<sid>", "working": true, "asks": [
+  {"id": "c-1a2b3c", "kind": "question", "question": "Which trail should I plan for?",
+   "choices": ["The shorter loop", "The ridge path"], "multi_select": false, "allows_text": true, "timeout_s": 600},
+  {"id": "9f8e7d", "kind": "approval", "command": "rm -rf ./build", "whole_command": true,
+   "description": "recursive delete", "summary": "rm -rf ./build", "choices": ["once", "session", "always", "deny"],
+   "edit": false}]}
+```
+
+- A question's `choices` may be empty (an open question). `allows_text` is always `true`: the person may answer in
+  their own words. With `multi_select`, send the picked choices joined with `", "`, as the iPhone does.
+- An approval's `choices` are the ones Hermes offers for it, in this order. `session` and `always` are missing where
+  Hermes doesn't offer them (for example for a file edit, `edit: true`, which offers only `once` and `deny`).
+- `summary` is the command's first line, at most 140 characters, for a card's title.
+- A command longer than 8,000 characters is cut, `whole_command` is `false`, and `choices` is only `["deny"]`: the
+  watch never approves something it couldn't show.
+- `timeout_s`, when there, is how long Hermes waits in all before it gives up on the prompt.
+
+`POST /watch/asks/{id}?session=<sid>&bot=<profile>` with a JSON body of exactly one of:
+
+| Body | For | Meaning |
+|---|---|---|
+| `{"answer": "<text>"}` | a question | A choice's words, or the person's own (at most 16,000 characters). `""` skips the question. |
+| `{"choice": "once" \| "session" \| "always" \| "deny"}` | an approval | One of the approval's `choices`. |
+| `{"decision": "approve" \| "deny"}` | an approval | Short for `once` / `deny`. |
+
+It answers exactly as the iPhone's `clarify.respond` / `approval.respond` do: through Hermes's own
+`SessionAuthority.respond` as a subscriber of the chat that may answer but not send, steer or stop. Hermes wakes the
+waiting turn and publishes `approval.settled` / `clarify.settled`, so the card goes from the iPhone too.
+
+- 200 `{"ok": true, "status": "resolved", "id": "<id>", "kind": "question" | "approval"}`.
+- The same answer again (a retry after a lost reply) is 200 with `"replayed": true` for 15 minutes.
+- 409 `already_answered`: the watch answered it otherwise just before.
+- 410 `ask_gone`: it isn't waiting any more (answered on the iPhone, timed out, or the turn ended). Drop the card.
+- 400 `wrong_kind` (an `answer` for an approval or a `choice` for a question), `invalid_choice` (not one Hermes
+  offers), `invalid_params`; 413 `text_too_long`; 422 `command_too_long` (approving a cut command).
+- A plugin older than 0.9.105 answers 404 (no such route): show no cards, as before.
+
 ## Errors
 
 | Status | `error` |
 |---|---|
-| 400 | `invalid_params`, `invalid_profile`, `profile_required`, `invalid_cursor`, `invalid_name` |
+| 400 | `invalid_params`, `invalid_profile`, `profile_required`, `invalid_cursor`, `invalid_name`, `wrong_kind`, `invalid_choice` |
 | 401 | `unauthorized` (also Hermes's own `{"detail": "Unauthorized"}`) |
 | 403 | `permission_denied` (another person's chat), `profile_mismatch` |
 | 404 | `not_found`, `profile_not_found` |
-| 409 | `admission_conflict`, `stale_generation`, `runtime_draining`, and other refusals Hermes's store names |
+| 409 | `admission_conflict`, `stale_generation`, `runtime_draining`, `already_answered`, and other refusals Hermes's store names |
+| 410 | `ask_gone` |
 | 413 | `text_too_long`, `body_too_large` |
 | 415 | `unsupported_media_type` |
+| 422 | `command_too_long` |
 | 429 | `too_many_streams` |
 | 500 | `internal_error` (logged with the route and the exception type only) |
 | 501 | `feature_unavailable` |
