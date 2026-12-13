@@ -18,6 +18,14 @@ borrows the main bot's Grok sign-in (0.9.27; Hermes's credential pool already do
 probe now says so too): the person signs in to Grok once (``hermes auth add xai-oauth``) and every bot on the
 computer can talk with it, each still with its own name, voice and instructions. Status says ``"shared": true`` then.
 
+Retired on Hermes 1.0 and newer (0.9.103): Hermes then runs Grok Voice (and ElevenLabs Realtime) itself, through
+``POST /api/audio/voice-live/session`` with ``{"engine": "grok-live"}`` and ``GET /api/audio/voice-live/status``,
+with its own persona, ``ask_hermes`` / ``steer_hermes`` / ``cancel_hermes`` hand-off tools and ``session_update``.
+``tools.xai_http`` is gone there, so this route used to answer ``unsupported_hermes`` and the app fell back to
+Standard without saying why. It now answers ``reason: "use_core_route"`` (status) and ``410 use_core_route``
+(session), which the app reads as "ask Hermes's own route". The mint below stays for Hermes 0.9.x, which has no
+core route.
+
 Hermes imports are wrapped in ``try/except``: an older Hermes without ``tools.xai_http`` (or without xAI OAuth at
 all, e.g. a Windows build that predates it) answers ``available: false, reason: "unsupported_hermes"`` rather than
 500ing — the add-on has to load on every Hermes version. The session route's one HTTP call runs behind a plain
@@ -27,6 +35,10 @@ xAI request never blocks this server's event loop for every other bot.
 import logging
 
 log = logging.getLogger("hermes-hq-push")
+
+USE_CORE_ROUTE = "use_core_route"
+CORE_ROUTE = "/api/audio/voice-live"
+CORE_MODULE = "speech.voice.live_engines"
 
 DEFAULT_MODEL = "grok-voice-latest"
 DEFAULT_VOICE = "eve"
@@ -94,6 +106,29 @@ def body_snippet(text) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Hermes 1.0+: the core route replaces this one
+# ---------------------------------------------------------------------------
+
+def core_route_present() -> bool:
+    """True when this Hermes carries its own live voice engines (``speech.voice.live_engines``, Hermes 1.0+).
+    Looked up without importing it: the module pulls the whole voice stack, and this answer must stay cheap."""
+    import importlib.util
+    import sys
+    if sys.modules.get(CORE_MODULE) is not None:
+        return True
+    try:
+        return importlib.util.find_spec(CORE_MODULE) is not None
+    except Exception:  # a parent package that is missing or broken: no core route
+        return False
+
+
+def core_route_answer(model: str = DEFAULT_MODEL, voice: str = DEFAULT_VOICE) -> dict:
+    """The status the app reads as "use Hermes's own route": never available here, and says where to go."""
+    return {"ok": True, "available": False, "auth": None, "model": model, "voice": voice,
+            "reason": USE_CORE_ROUTE, "core_route": CORE_ROUTE, "engine": "grok-live"}
+
+
+# ---------------------------------------------------------------------------
 # Hermes's own pieces, under the bot's profile
 # ---------------------------------------------------------------------------
 
@@ -147,6 +182,8 @@ def _fallback_bot_name() -> str:
 
 def status(profile: str = "") -> dict:
     """``{"ok": True, "available", "auth", "model", "voice", "reason"?}``. Never touches the network."""
+    if core_route_present():
+        return core_route_answer()
     with _scope(profile):
         section = _config_section()
         model, voice = model_of(section), voice_of(section)
@@ -213,7 +250,11 @@ def mint_session(profile: str = "") -> dict:
     """Mint an xAI Realtime ephemeral token for this bot's profile, or raise ``GrokLiveError``.
 
     ``{"ok": True, "client_secret", "expires_at", "auth", "url", "model", "voice", "instructions"}``. Runs the
-    blocking HTTP itself — callers (the route) must not run this on the event loop."""
+    blocking HTTP itself — callers (the route) must not run this on the event loop.
+
+    Hermes 1.0+ has its own route for this: ``GrokLiveError(410, "use_core_route")``, nothing minted here."""
+    if core_route_present():
+        raise GrokLiveError(410, USE_CORE_ROUTE)
     with _scope(profile):
         try:
             from tools.xai_http import hermes_xai_default_headers, resolve_xai_http_credentials

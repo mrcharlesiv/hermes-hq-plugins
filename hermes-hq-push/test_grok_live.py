@@ -13,13 +13,21 @@ import pytest
 sys.path.insert(0, os.environ.get("HERMES_AGENT", os.path.expanduser("~/.hermes/hermes-agent")))
 
 import httpx  # noqa: E402
-import tools.xai_http as xai_http  # noqa: E402
+# Hermes 1.0 removed tools.xai_http: the route is retired there (test_grok_live_core.py covers that answer), and
+# these tests of the Hermes 0.9.x mint have nothing to run against.
+xai_http = pytest.importorskip("tools.xai_http", reason="Hermes 1.0+ has no tools.xai_http: see test_grok_live_core.py")
 from hermes_constants import get_default_hermes_root  # noqa: E402
 
 HERE = Path(__file__).parent
 _spec = importlib.util.spec_from_file_location("grok_live_under_test", HERE / "grok_live.py")
 grok_live = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(grok_live)
+
+@pytest.fixture(autouse=True)
+def _no_core_route(monkeypatch):
+    """These tests are the Hermes 0.9.x mint: the 1.0 core route (and so the retirement) is off."""
+    monkeypatch.setattr(grok_live, "core_route_present", lambda: False)
+
 
 ROOT = get_default_hermes_root()
 assert ROOT.resolve() != (Path.home() / ".hermes").resolve()
@@ -375,6 +383,7 @@ def client(tmp_path, monkeypatch):
                                                    HERE / "dashboard" / "plugin_api.py")
     api = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(api)
+    monkeypatch.setattr(api.grok_live, "core_route_present", lambda: False)   # the route module's own copy
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/hermes-hq-push")
     return TestClient(app)
