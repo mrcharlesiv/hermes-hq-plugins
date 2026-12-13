@@ -17,8 +17,11 @@ in the turn's thread under the stream's lock, so it never blocks), the cursor an
 
 Hermes's internals are not a public API. ``probe()`` checks, once per process, the signatures this module calls; a
 feature whose check fails is off in ``capabilities`` and its routes answer 501 ``feature_unavailable``, and the watch
-keeps the relay through the iPhone. Without a session authority in this process (``hermes dashboard`` alone, or a
-plugin host with ``plugins.isolation: host``) the chat routes answer 503 ``authority_unavailable``.
+keeps the relay through the iPhone. Without a session authority in this process (``hermes dashboard`` alone, a plugin
+host with ``plugins.isolation: host``, or another bot's profile, which Hermes serves from that profile's own plugin
+host and forwards without ``?profile=``) the chat routes answer 503 ``authority_unavailable``.
+
+The contract for the watch client: ``docs/watch-api.md``.
 
 Never logged: message text, tokens, cookies.
 """
