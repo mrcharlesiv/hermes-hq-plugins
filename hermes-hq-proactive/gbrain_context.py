@@ -6,6 +6,7 @@ is true in settings and ``gbrain`` is installed on the host.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence
 
@@ -51,7 +52,8 @@ def _candidate_topics(
 
     def _add(raw: Any) -> None:
         text = " ".join(str(raw or "").split()).strip()
-        if len(text) < 3:
+        text = policy.mask_secrets(text)
+        if len(text) < 3 or text.startswith("-"):
             return
         key = text.lower()
         if key in seen:
@@ -89,23 +91,36 @@ def _parse_json(raw: str) -> Any:
 
 def _extract_lines(data: Any) -> List[str]:
     lines: List[str] = []
+    if isinstance(data, list):
+        data = {"results": data}
     if not isinstance(data, dict):
         return lines
     for fact in (data.get("facts") or data.get("memories") or [])[:3]:
-        if not isinstance(fact, dict):
+        if not isinstance(fact, dict) or fact.get("visibility") != "world":
             continue
         text = policy.mask_secrets(str(fact.get("fact") or fact.get("text") or "").strip())
-        ent = str(fact.get("entity") or "").strip()
+        ent = policy.mask_secrets(str(fact.get("entity") or fact.get("entity_slug") or "").strip())
         if text:
             lines.append(f"- {text[:160]}" + (f" ({ent})" if ent else ""))
     for hit in (data.get("results") or data.get("pages") or [])[:2]:
         if not isinstance(hit, dict):
             continue
+        # CLI query interleaves fact rows (including personal facts with
+        # no visibility metadata) and pages. Only use page snippets here.
+        if hit.get("result_type") == "fact" or hit.get("fact_id") is not None:
+            continue
+        if any(isinstance(meta, Mapping) and (meta.get("visibility") == "private" or meta.get("readable_by"))
+               for meta in (hit, hit.get("frontmatter"))):
+            continue
         title = policy.mask_secrets(str(hit.get("title") or hit.get("slug") or "").strip())
-        snippet = policy.mask_secrets(" ".join(str(hit.get("snippet") or hit.get("summary") or "").split()).strip())
+        raw = str(hit.get("snippet") or hit.get("summary") or hit.get("chunk_text") or "")
+        prose = re.split(r"<!---?\s*gbrain:facts:begin", raw, maxsplit=1)[0].rstrip().removesuffix("## Facts")
+        if "gbrain:facts:end" in prose or re.search(r"\|\s*private\s*\|", prose):
+            continue
+        snippet = policy.mask_secrets(" ".join(prose.split()))
         if title and snippet:
             lines.append(f"- {title}: {snippet[:150]}")
-        elif title:
+        elif title and not raw.strip():
             lines.append(f"- {title}")
     return lines
 
@@ -138,7 +153,9 @@ def collect_context(
     seen_lines: set[str] = set()
     for topic in topics:
         try:
-            res = exec_fn("gbrain", ["query", topic, "--limit", "2", "--json"])
+            # Check-in topics come from private tasks and events. Use keyword
+            # lookup so an automatic lookup never asks for embeddings.
+            res = exec_fn("gbrain", ["search", "--match", "keyword", topic, "--limit", "2", "--snippet-chars", "240", "--json"])
         except Exception:
             continue
         if not isinstance(res, Mapping) or not res.get("ok"):

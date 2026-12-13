@@ -3,6 +3,10 @@
 Plugins that connect a [Hermes](https://github.com/NousResearch/hermes-agent) gateway to **Hermes HQ**, the iPhone
 app for Hermes.
 
+## GBrain
+
+[hermes-hq-gbrain](hermes-hq-gbrain/README.md) brings your GBrain pages and saved facts into **More → GBrain** in Hermes HQ. Install the plugin on the bot and connect the GBrain CLI on its host. Bot reads start on. Bot writes, automatic recall and the optional Proactivity source start off.
+
 ## hermes-hq-push: lock-screen notifications
 
 When a bot finishes a reply, or needs your approval to run a command, Hermes HQ shows it on your lock screen, even
