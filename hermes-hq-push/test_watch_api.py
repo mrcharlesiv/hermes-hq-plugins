@@ -190,7 +190,8 @@ def test_capabilities_without_an_authority_offers_bots_only(watch, monkeypatch):
 
 
 def test_a_plugin_host_has_no_authority(watch, monkeypatch):
-    """``plugins.isolation: host``: Hermes judged the sign-in and sent no principal; chats answer 503."""
+    """A secondary profile's plugin host (or ``plugins.isolation: host``): Hermes judged the sign-in, sent no
+    principal, and dropped ``profile`` from the query (the host is that profile); chats answer 503."""
     from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
     app = FastAPI()
@@ -201,10 +202,13 @@ def test_a_plugin_host_has_no_authority(watch, monkeypatch):
         return await call_next(request)
     app.include_router(watch.router)
     client = TestClient(app)
-    assert client.get("/watch/v1/capabilities?profile=default").json()["authority"] is False
-    response = client.post("/watch/v1/sessions/s1/messages?profile=default",
-                           json={"client_id": "watch-msg-0001", "text": "hi"})
-    assert response.status_code == 503 and response.json()["error"] == "authority_unavailable"
+    for query in ("?profile=default", ""):
+        caps = client.get("/watch/v1/capabilities" + query).json()
+        assert caps["authority"] is False and not any(caps["features"][name] for name in
+                                                      ("send", "steer", "events_poll", "events_sse"))
+        response = client.post("/watch/v1/sessions/s1/messages" + query,
+                               json={"client_id": "watch-msg-0001", "text": "hi"})
+        assert response.status_code == 503 and response.json()["error"] == "authority_unavailable"
 
 
 @pytest.mark.parametrize("target,changed,off", [
@@ -837,6 +841,13 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
     from hermes_cli import web_server_sessions
     from hermes_state_runtime import find_session_admission
 
+    # Hermetic against an earlier test in the same run that left Hermes in profile-multiplexing mode (its secret
+    # reads then fail closed outside a profile scope) or pinned the process home: this test is a single-profile
+    # gateway, as on a Mac running Hermes for one person.
+    import hermes_constants
+    from agent import secret_scope
+    monkeypatch.setattr(secret_scope, "_MULTIPLEX_ACTIVE", False)
+    monkeypatch.setattr(hermes_constants, "_PINNED_PROCESS_HERMES_HOME", None, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(run, "_load_gateway_config", lambda: {"platform_toolsets": {"cli": []}})
     store = SessionStore(tmp_path / "sessions", GatewayConfig())

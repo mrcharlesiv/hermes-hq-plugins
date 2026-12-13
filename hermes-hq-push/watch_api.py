@@ -257,16 +257,17 @@ def _caller(request, profile, *, need_authority=True):
     principal from the dashboard's cookie or bearer, a native grant, or the loopback token; the profile's own authority).
 
     ``need_authority=False`` (capabilities, bots, avatars): signed in is enough, ``authority`` may be None."""
-    if not isinstance(profile, str) or not profile.strip():
-        raise WatchError("profile_required")
     state = request.state
     if (getattr(state, "hosted_http_authenticated", None) is True
             and getattr(state, "native_http_principal", None) is None and getattr(state, "session", None) is None):
-        # A plugin host (``plugins.isolation: host``): Hermes judged the sign-in on its own side; there is no live
-        # authority in this process.
+        # A secondary profile's own plugin host (or ``plugins.isolation: host``): Hermes judged the sign-in on its own
+        # side and forwarded the request without ``profile`` (the host is that profile). There is no live authority in
+        # this process.
         if need_authority:
             raise WatchError("authority_unavailable")
         return None, None
+    if not isinstance(profile, str) or not profile.strip():
+        raise WatchError("profile_required")
     try:
         from hermes_cli.web_server_sessions import _session_mutation_context
     except Exception:
