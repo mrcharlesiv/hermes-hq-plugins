@@ -489,6 +489,12 @@ on, without waking the phone, and a summary names types by their HealthKit ident
 older Hermes HQ still shares only the four it had. Every bot needs its own copy of this version, and it works after
 Hermes restarts.
 
+From version 0.9.104 it also lets Hermes HQ on an **Apple Watch without its iPhone** (on the watch's own LTE or
+Wi-Fi) send into a chat, queued or steered into the running reply, and follow the reply as it comes. It uses plain
+HTTP behind the dashboard's own sign-in, with no new key. It lists your bots with their pictures, and only the chat's
+owner gets in. It works for the bot Hermes was started for, while Hermes's gateway runs. The routes and their contract
+are in [`hermes-hq-push/docs/watch-api.md`](hermes-hq-push/docs/watch-api.md).
+
 This plugin was called `dispatch-push` before version 0.5. It takes over the old plugin's registered phones on its
 first start, and reads the old `DISPATCH_*` settings when the new names aren't set.
 
@@ -567,6 +573,9 @@ the Mac and Linux runner and through the Windows one on a stand-in for Windows' 
 `test_tasks.py` (the Tasks store, its permission rules, the prep job and the routes) covers the store and tools with
 plain Python, but the "Task prep" job tests drive Hermes's own `cron.jobs` and the route tests need `fastapi`, so run
 the whole file the same way: `~/.hermes/hermes-agent/venv/bin/python -m pytest -q test_tasks.py`.
+
+`test_watch_api.py` (the Apple Watch's HTTP routes, one test on Hermes's own session authority) runs the same way:
+`~/.hermes/hermes-agent/venv/bin/python -m pytest -q test_watch_api.py`.
 
 Tests that need `cryptography` or `fastapi` skip without them.
 
