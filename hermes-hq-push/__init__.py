@@ -77,6 +77,10 @@ loaded, so a bot's clarify in a Bot Chat turn nobody typed (another bot's messag
 once, with a short reason code, why a question wasn't sent. In a unified gateway (the messaging gateway and the app's
 listener in one process) the same holds: a process that serves the app no longer steps aside for a producer turn's
 question or approval, since Hermes refuses those there too when no viewer holds session:respond / session:approve.
+0.9.98: finishing a task through the app PATCH or a bot's tasks_update sends a silent settled push with its task id,
+so supporting apps withdraw that task's delivered alerts on every device (push.settle_task).
+0.9.107: every task revision (add, edit, done, delete, from the app or a bot) sends a coalesced silent tasks.changed push to
+all registered devices, so task lists and due reminders refresh everywhere (tasks-sync.md).
 """
 import importlib.util
 import logging
@@ -1127,3 +1131,4 @@ def register(ctx):
     _onepassword_allow()
     _serve_warmup()
     _tasks_prep_job()
+    push.watch_tasks(push.data_dir(), submit=_dispatcher_for().submit)
