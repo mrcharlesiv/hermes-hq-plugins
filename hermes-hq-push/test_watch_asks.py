@@ -573,3 +573,103 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
             for waiter in entry:
                 waiter.event.set()
         store.close_all_db_handles()
+
+
+def test_a_compressed_chat_by_the_id_the_iphone_hands_the_watch(watch, tmp_path, monkeypatch):
+    """A long Bot Chat Hermes compressed goes on in a new segment. The iPhone's roster hands the watch that segment's id
+    (the lineage tip, ``resolved_id``: the id its history opens), while Hermes runs the chat's turns and keeps its
+    questions under the chat's first id. Asked by the tip, the watch still lists the question and answers it, and the
+    chat's state reads; before, Hermes's ``authorize`` refused the tip and every poll was a 500 the watch drops."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from gateway import run
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+    from hermes_cli import web_server_sessions
+    import hermes_constants
+    from agent import secret_scope
+    monkeypatch.setattr(secret_scope, "_MULTIPLEX_ACTIVE", False)
+    monkeypatch.setattr(hermes_constants, "_PINNED_PROCESS_HERMES_HOME", None, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(run, "_load_gateway_config", lambda: {"platform_toolsets": {"cli": []}})
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    holder, got = {}, {}
+    clarify = _clarify()
+
+    async def turn(event):
+        authority, sid = holder["authority"], holder["sid"]
+        live = authority.sessions[sid]
+        kwargs = {"authority": {}} if "authority" in inspect.signature(clarify.register).parameters else {}
+        entry = clarify.register("c-tip-1", live.route, "Which trail?", ["Short", "Long"], False, **kwargs)
+        authority.register_clarify(sid, authority.executing.get(sid), entry)
+        got["answer"] = await asyncio.to_thread(clarify.wait_for_response, "c-tip-1", 15)
+        return "done"
+
+    runner = SimpleNamespace(_session_db=store._db, session_store=store, adapters={}, _draining=False,
+                             _handle_message=turn, _cached_agent_for=lambda route: None,
+                             _adapter_for_source=lambda source: None)
+
+    def context(request, profile):
+        authority = holder["authority"]
+        return authority, SessionActor(request.headers.get("authorization", "")[len("Bearer "):],
+                                       authority.profile_id, OPERATOR, "http")
+    monkeypatch.setattr(web_server_sessions, "_session_mutation_context", context)
+    app = FastAPI()
+    app.include_router(watch.router, prefix="/api/plugins/hermes-hq-push")
+    app.include_router(watch.asks_router, prefix="/api/plugins/hermes-hq-push")
+    try:
+        with TestClient(app) as client:
+            async def build():
+                authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id="owner")
+                maker = SessionActor("alice", authority.profile_id, frozenset({"session:create", "session:read"}),
+                                     "fixture")
+                ref = create_local_session(authority, maker, {"request_id": "make-chat", "source": "tui",
+                                                              "cwd": str(tmp_path), "model": "m", "toolsets": []})
+                live = authority.sessions[ref.session_id]
+                history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "answer"}]
+                for parent, child in ((ref.session_id, "segment-1"), ("segment-1", "segment-2")):
+                    store._record_gateway_session_peer(parent, live.route, live.source)
+                    assert authority.db.try_acquire_compression_lock(parent, "fixture")
+                    try:
+                        authority.db.publish_compression_child(
+                            parent_session_id=parent, child_session_id=child, messages=history,
+                            source=authority.db.get_session(parent)["source"], compression_lock_holder="fixture")
+                    finally:
+                        authority.db.release_compression_lock(parent, "fixture")
+                    store._record_gateway_session_peer(child, live.route, live.source)
+                return authority, ref.session_id
+            authority, sid = client.portal.call(build)
+            holder["authority"], holder["sid"] = authority, sid
+            tip = authority.db.get_compression_tip(sid)
+            assert tip == "segment-2" and tip != sid
+            by_tip = f"session={tip}&bot=default"
+            assert _list(client, by_tip).json()["asks"] == []
+            sent = client.post(f"{PREFIX}/sessions/{sid}/messages?profile=default", headers=ALICE,
+                               json={"client_id": "watch-msg-0001", "text": "plan a walk"})
+            assert sent.status_code == 202, sent.text
+            deadline, found = time.monotonic() + 15, []
+            while not found and time.monotonic() < deadline:
+                listed = _list(client, by_tip)
+                assert listed.status_code == 200, listed.text
+                found = listed.json()["asks"]
+                time.sleep(0.05)
+            assert [ask["id"] for ask in found] == ["c-tip-1"] and listed.json()["working"] is True
+            state = client.get(f"{PREFIX}/sessions/{tip}/state?profile=default", headers=ALICE)
+            assert state.status_code == 200 and state.json()["working"] is True, state.text
+            answered = _answer(client, "c-tip-1", {"answer": "Long"}, by_tip)
+            assert answered.status_code == 200, answered.text
+            deadline = time.monotonic() + 15
+            while "answer" not in got and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert got == {"answer": "Long"}
+
+            async def settle():
+                task = getattr(authority.sessions[sid], "task", None)
+                if task is not None:
+                    await asyncio.wait_for(asyncio.shield(task), 10)
+            client.portal.call(settle)
+    finally:
+        store.close_all_db_handles()

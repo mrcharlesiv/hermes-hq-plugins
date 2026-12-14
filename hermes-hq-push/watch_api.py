@@ -334,10 +334,34 @@ def _session_id(sid):
     return sid
 
 
+def _chat_owner(authority, sid):
+    """The id Hermes keeps a chat live under, for any id of the chat. A long chat Hermes compressed goes on in a new
+    segment, and the iPhone's roster hands the watch that segment's id (the lineage tip, ``resolved_id``: the id its
+    history opens). Hermes runs the chat's turns, events, questions and approvals under the chat's own id: a local
+    chat's ``chat_id``, else the root of its compression lineage (gateway/run_turn_runner.py ``_approval_owner``), and its
+    socket maps a tip the same way on resume (``resolve_local_target`` / ``messaging_owner_ref``). Without this,
+    ``authorize`` on the tip refuses (``_ReceiptRefused``) and nothing waiting in the chat reaches the watch. Any other
+    id is kept; ``authorize`` still checks the caller owns the chat it maps to."""
+    try:
+        row = authority.db.get_session(sid)
+    except Exception:
+        row = None
+    chat_id = row.get("chat_id") if isinstance(row, dict) else getattr(row, "chat_id", None)
+    if isinstance(chat_id, str) and chat_id.startswith("local-") and _SESSION_ID.match(chat_id):
+        return chat_id
+    try:
+        owner = authority.logical_owner(sid)
+    except Exception:
+        return sid
+    return owner if isinstance(owner, str) and _SESSION_ID.match(owner) else sid
+
+
 async def _authorize(authority, actor, sid, capability):
-    """Hermes's ``authorize`` (owner, profile, capability; restores a chat that isn't live). The socket first commits a
-    pending compression catch-up off the loop for a chat it hasn't restored; so does this."""
+    """Hermes's ``authorize`` (owner, profile, capability; restores a chat that isn't live) on the chat's own id
+    (``_chat_owner``): the ref it returns is the one to use from here. The socket first commits a pending compression
+    catch-up off the loop for a chat it hasn't restored; so does this."""
     from gateway.session_contract import SessionRef
+    sid = _chat_owner(authority, sid)
     ref = SessionRef(authority.profile_id, sid)
     if not getattr(authority, "retiring", False) and sid not in getattr(authority, "sessions", {sid: None}):
         try:
@@ -749,6 +773,7 @@ async def send_message(sid: str, request: Request, profile: str = ""):
     try:
         async with entry[0], _owner_scope(authority):
             ref = await _authorize(authority, actor, sid, "session:submit")
+            sid = ref.session_id
             answer = _memo_get(memo_key, digest)
             if answer is not None:
                 return JSONResponse(answer, status_code=202)
@@ -797,6 +822,7 @@ async def session_state(sid: str, request: Request, profile: str = ""):
     async with _owner_scope(authority):
         ref = await _authorize(authority, actor, sid, "session:read")
         handle = await authority.resolve(actor, ref)
+    sid = ref.session_id
     stream = authority.sessions[sid].event_stream
     epoch, seq = stream.watermark()
     working = handle.execution_state == "running"
@@ -1037,9 +1063,9 @@ async def _listen(request, profile, sid):
     authority, http_actor = _caller(request, profile)
     actor = _actor(authority, http_actor)
     async with _owner_scope(authority):
-        await _authorize(authority, actor, sid, "session:read")
+        sid = (await _authorize(authority, actor, sid, "session:read")).session_id
     live = authority.sessions[sid]
-    return authority, actor, live
+    return authority, actor, live, sid
 
 
 async def _poll(authority, actor, live, sid, cursor, wait):
@@ -1139,7 +1165,7 @@ async def session_events(sid: str, request: Request, profile: str = "", after: s
     if not isinstance(wait, (int, float)) or wait != wait:
         raise WatchError("invalid_params")
     wait = min(max(float(wait), 0.0), WAIT_MAX)
-    authority, actor, live = await _listen(request, profile, sid)
+    authority, actor, live, sid = await _listen(request, profile, sid)
     if sse:
         return StreamingResponse(sse_stream(request, authority, actor, live, sid, cursor),
                                  media_type="text/event-stream",
@@ -1289,6 +1315,7 @@ async def asks(request: Request, session: str = "", bot: str = "", profile: str 
     actor = _actor(authority, http_actor)
     async with _owner_scope(authority):
         ref = await _authorize(authority, actor, sid, "session:read")
+        sid = ref.session_id
         handle = await authority.resolve(actor, ref)
         working = handle.execution_state == "running"
         prompts = authority.sessions[sid].controls.snapshot(sid, handle.execution_generation) if working else ()
