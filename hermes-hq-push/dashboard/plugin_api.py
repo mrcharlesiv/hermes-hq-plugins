@@ -62,6 +62,14 @@ else:
     sys.modules["hermes_hq_reply_back"] = reply_back
     _reply_spec.loader.exec_module(reply_back)
 
+if "hermes_hq_push_card_stamping" in sys.modules:
+    card_stamping = sys.modules["hermes_hq_push_card_stamping"]
+else:
+    _stamp_spec = importlib.util.spec_from_file_location("hermes_hq_push_card_stamping", Path(__file__).parents[1] / "card_stamping.py")
+    card_stamping = importlib.util.module_from_spec(_stamp_spec)
+    sys.modules["hermes_hq_push_card_stamping"] = card_stamping
+    _stamp_spec.loader.exec_module(card_stamping)
+
 if "hermes_hq_device_access" in sys.modules:
     device_access = sys.modules["hermes_hq_device_access"]
 else:
@@ -264,7 +272,9 @@ def status():
             **plugin_updates.status(),
             **onepassword_allow.status(), "sessionPRStatus": session_pr_status.supported(),
             # 0.9.70: the owner's "closed" mark on a chat, and repositories linked per project from the app.
-            "sessionPRMarks": session_pr_status.supported(), "sessionPRRepos": session_pr_status.supported()}
+            "sessionPRMarks": session_pr_status.supported(), "sessionPRRepos": session_pr_status.supported(),
+            # 0.9.105: who gives a CLI-made Kanban card its chat: "native" (Hermes), "plugin" (card_stamping.py), "none".
+            "chatCardStamping": card_stamping.mode()}
 
 
 class ScanFindingIn(BaseModel):
