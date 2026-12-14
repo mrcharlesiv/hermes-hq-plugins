@@ -11,6 +11,12 @@ The chat is picked by the tool's own rule: the card that is making it (``$HERMES
 is a session stored in this profile's state.db. A card that already has a chat (made by the tool, given
 ``--session-id``, or stamped by a Hermes that does it itself) is never touched.
 
+The same call also makes the card report back (0.9.106): the tool subscribes the chat to its card's finish and block
+events (``kanban_create`` -> ``_maybe_auto_subscribe``), and the CLI never did, so a CLI card finished in silence. The hook
+calls that same function while the chat's context is bound (so platform, topic, profile and delivery mode come out exactly
+as for a tool card, and ``kanban.auto_subscribe_on_create`` is honoured). A card whose chat came from the card making it
+(a worker's child) is not subscribed: it inherits its creator's subscriptions and the parent reports.
+
 When Hermes's ``kanban create`` already takes ``--session-id`` (fixed upstream, or patched on this computer), Hermes
 stamps its own cards and this steps aside ("not needed"). Without Kanban, or on a reworked Hermes, it does nothing
 ("absent"). ``mode()`` says which for /status (``chatCardStamping``): "native", "plugin" or "none".
@@ -102,6 +108,19 @@ def stored(session_id: str) -> str | None:
         return None
 
 
+def subscribe(conn, task_id: str) -> bool:
+    """Subscribe the calling chat to ``task_id`` with the tool's own code path. False when this Hermes has none."""
+    try:
+        from tools.kanban_tools import _maybe_auto_subscribe
+    except Exception:
+        return False
+    try:
+        return bool(_maybe_auto_subscribe(conn, task_id))
+    except Exception:
+        log.debug("hermes-hq-push: CLI card not subscribed", exc_info=True)
+        return False
+
+
 def _command(args) -> str:
     if not isinstance(args, dict):
         return ""
@@ -127,6 +146,7 @@ def stamp(tool_name: str, args, result, session_id: str, duration_ms: int = 0, n
     kb, kbc = found
     since = (time.time() if now is None else now) - max(int(duration_ms or 0), 0) / 1000 - SLACK_SECONDS
     chat = None   # resolved once, only when a card needs it
+    reports_itself = False
     stamped = []
     marks = ",".join("?" * len(ids))
     for board in kb.list_boards(include_archived=False):
@@ -141,19 +161,22 @@ def stamp(tool_name: str, args, result, session_id: str, duration_ms: int = 0, n
             if not rows:
                 continue
             if chat is None:
-                chat = _creator_chat(conn) or stored(session_id) or ""
-            if not chat:
-                return stamped
+                creator = _creator_chat(conn)
+                chat = creator or stored(session_id) or ""
+                reports_itself = bool(creator)   # a worker's child: the parent reports
             for row in rows:
                 task_id = row[0]
-                with kb.write_txn(conn):
-                    changed = conn.execute(
-                        "UPDATE tasks SET session_id=? WHERE id=? AND session_id IS NULL", (chat, task_id)).rowcount
-                if changed:
-                    stamped.append(task_id)
-                    notify = getattr(kb, "notify_task_updated", None)
-                    if callable(notify):
-                        notify(conn, task_id, ["session_id"], board=slug)
+                if chat:
+                    with kb.write_txn(conn):
+                        changed = conn.execute(
+                            "UPDATE tasks SET session_id=? WHERE id=? AND session_id IS NULL", (chat, task_id)).rowcount
+                    if changed:
+                        stamped.append(task_id)
+                        notify = getattr(kb, "notify_task_updated", None)
+                        if callable(notify):
+                            notify(conn, task_id, ["session_id"], board=slug)
+                if not reports_itself:
+                    subscribe(conn, task_id)
     return stamped
 
 

@@ -155,6 +155,88 @@ def test_a_worker_gives_its_cards_its_own_cards_chat(monkeypatch):
     assert _session(child) == CHAT
 
 
+def _subs(task_id: str, board: str | None = None):
+    from hermes_cli import kanban_db_notify as kbn
+    with kbc.connect_closing(board=board) as conn:
+        return kbn.list_notify_subs(conn, task_id)
+
+
+@pytest.fixture
+def bound_chat():
+    """A chat's context as the gateway binds it for a turn: a Telegram topic served by the ``workout`` profile."""
+    from gateway import session_context as sc
+    tokens = sc.set_session_vars(platform="telegram", chat_id="-100123", chat_type="group", thread_id="9",
+                                 profile="workout", session_id=CHAT)
+    yield
+    sc.clear_session_vars(tokens)
+
+
+def test_a_cli_card_reports_back_to_the_chat_that_made_it(bound_chat):
+    """The tool subscribes the chat to its card (kanban_create -> _maybe_auto_subscribe); the CLI never did."""
+    out = _cli("create 'Report back' --assignee otto")
+    (task_id,) = _ids(out)
+    assert _subs(task_id) == []   # stock Hermes: the CLI subscribes nobody
+    assert _terminal("hermes kanban create 'Report back' --assignee otto", out) == [task_id]
+    (sub,) = _subs(task_id)
+    assert (sub["platform"], sub["chat_id"], sub["thread_id"]) == ("telegram", "-100123", "9")
+    assert sub["notifier_profile"] == "workout" and sub["delivery_mode"] == "notify+wake"
+
+
+def test_the_subscription_is_the_tools_own(bound_chat):
+    """Same row as a kanban_create card from the same chat (platform, chat, topic, profile, mode, metadata)."""
+    from tools import kanban_tools
+    with kbc.connect_closing() as conn:
+        by_tool = kb.create_task(conn, title="By the tool", assignee="otto", session_id=CHAT)
+        assert kanban_tools._maybe_auto_subscribe(conn, by_tool) is True
+    out = _cli("create 'By the CLI' --assignee otto")
+    (by_cli,) = _ids(out)
+    _terminal("hermes kanban create 'By the CLI' --assignee otto", out)
+    key = ("platform", "chat_id", "thread_id", "chat_type", "notifier_profile", "delivery_mode", "delivery_metadata")
+    assert [{k: s[k] for k in key} for s in _subs(by_cli)] == [{k: s[k] for k in key} for s in _subs(by_tool)]
+
+
+def test_every_card_of_a_swarm_reports_back(bound_chat):
+    out = _cli("swarm 'Ship it' --worker otto:Research --verifier wren --synthesizer juno")
+    ids = list(dict.fromkeys(_ids(out)))
+    _terminal("hermes kanban swarm 'Ship it' --worker otto:Research --verifier wren --synthesizer juno", out)
+    assert all(len(_subs(t)) == 1 for t in ids)
+
+
+def test_a_worker_child_is_not_subscribed(bound_chat, monkeypatch):
+    """A card made while working on a card inherits its creator's subscriptions: the parent reports."""
+    with kbc.connect_closing() as conn:
+        parent = kb.create_task(conn, title="Parent", assignee="otto", session_id=CHAT)
+        child = kb.create_task(conn, title="Child", assignee="ivy")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", parent)
+    _terminal("hermes kanban create 'Child' --assignee ivy", f"Created {child}  (ready, assignee=ivy)")
+    assert _subs(child) == []
+
+
+def test_no_chat_context_means_no_subscription():
+    """A cron or script has no channel to report to (the tool's rule): the card is stamped, nobody subscribed."""
+    out = _cli("create 'No channel' --assignee otto")
+    (task_id,) = _ids(out)
+    assert _terminal("hermes kanban create 'No channel'", out) == [task_id]
+    assert _subs(task_id) == []
+
+
+def test_a_chat_that_was_never_stored_still_reports_back(bound_chat):
+    """Like the tool: the subscription does not wait for the chat to be in state.db."""
+    out = _cli("create 'Unsaved chat' --assignee otto")
+    (task_id,) = _ids(out)
+    assert _terminal("hermes kanban create 'Unsaved chat'", out, session_id="local-not-stored") == []
+    assert _session(task_id) is None and len(_subs(task_id)) == 1
+
+
+def test_auto_subscribe_switch_is_honoured(bound_chat, monkeypatch):
+    from tools import kanban_tools
+    monkeypatch.setattr(kanban_tools, "cfg_get", lambda *a, **k: False)
+    out = _cli("create 'Switched off' --assignee otto")
+    (task_id,) = _ids(out)
+    _terminal("hermes kanban create 'Switched off'", out)
+    assert _subs(task_id) == []
+
+
 def test_steps_aside_when_hermes_stamps_cli_cards(monkeypatch):
     monkeypatch.setattr(card_stamping, "native", lambda: True)
     out = _cli("create 'Native' --assignee otto")
