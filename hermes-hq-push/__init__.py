@@ -68,6 +68,10 @@ card, refuse SVGs, logos, share banners and broken/HTML photo links, and extract
 store or hotel page into the refusal when one is missing.
 0.9.94: onepassword_allow.py tells the app how many logins the Private vault holds when the vaults are picked, and
 moves them into the person's Main vault on their tick (``move_private``), so the bots' key reads every login.
+0.9.105: card_stamping.py gives a Kanban card a chat made with ``hermes kanban create`` or ``swarm`` the chat that made
+it (``tasks.session_id``, which Hermes fills only for the kanban_create tool), so the app's Cards strip shows it there:
+``post_tool_call`` reads the ids the command printed. It steps aside on a Hermes that stamps CLI cards itself.
+0.9.106: the same call subscribes the chat to the card (the tool's own _maybe_auto_subscribe), so the card reports back.
 0.9.95: show_first.py and ask_cards.py always require visible plain-text context in chat before any clarify card
 (cold step-1 questions, after any research/work tool such as web_search/web_extract/terminal/browser, and before
 follow-up clarify calls), ignoring hidden <think> blocks so the person always knows what they're agreeing to.
@@ -115,6 +119,9 @@ _media_spec.loader.exec_module(cron_media)
 _access_spec = importlib.util.spec_from_file_location("hermes_hq_device_access", Path(__file__).with_name("device_access.py"))
 device_access = importlib.util.module_from_spec(_access_spec)
 _access_spec.loader.exec_module(device_access)
+_stamp_spec = importlib.util.spec_from_file_location("hermes_hq_push_card_stamping", Path(__file__).with_name("card_stamping.py"))
+card_stamping = importlib.util.module_from_spec(_stamp_spec)
+_stamp_spec.loader.exec_module(card_stamping)
 _show_spec = importlib.util.spec_from_file_location("hermes_hq_push_show_first", Path(__file__).with_name("show_first.py"))
 show_first = importlib.util.module_from_spec(_show_spec)
 _show_spec.loader.exec_module(show_first)
@@ -1084,6 +1091,7 @@ def register(ctx):
     ctx.register_hook("post_llm_call", post_llm_call)
     ctx.register_hook("transform_llm_output", transform_llm_output)
     ctx.register_hook("transform_tool_result", transform_tool_result)
+    ctx.register_hook("post_tool_call", card_stamping.post_tool_call)   # [chat-cards] 0.9.105 (+ reports back 0.9.106)
     ctx.register_hook("on_session_end", on_session_end)
     _device_tools(ctx)
     _tasks_tools(ctx)
