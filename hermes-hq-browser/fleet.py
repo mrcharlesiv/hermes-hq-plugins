@@ -142,8 +142,9 @@ def refresh_age() -> float:
 
 
 def keep_session_cookies() -> bool:
-    """Keep session sign-ins across Chrome restarts unless explicitly switched off."""
-    return setting("KEEP_SESSION_COOKIES", "1").lower() in ("1", "true", "yes", "on")
+    """Keep session sign-ins across Chrome restarts (opt-in: ``HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES=1``). Off by
+    default because it changes how every bot's Chrome starts (native session restore); see README."""
+    return setting("KEEP_SESSION_COOKIES", "0").lower() in ("1", "true", "yes", "on")
 
 
 def state_home(root: Path) -> Path:

@@ -623,16 +623,17 @@ Restart the dashboard (`hermes serve` / `hermes dashboard`, or the Hermes app) a
 these settings. Longer intervals reduce interruptions, but an old headless Chrome can freeze on macOS, especially
 when typing; disabling age refresh gives up that preventive restart. Frozen-process recovery remains enabled.
 
-By default, the plugin keeps session cookies across its own Chrome restarts, using Chrome's native **Continue where
+With `HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES=1` (opt-in, off by default), the plugin keeps session cookies across its
+own Chrome restarts, using Chrome's native **Continue where
 you left off** preference (`session.restore_on_startup=1`) and `--restore-last-session` (needed in headless mode).
 The preference is applied before every launch, including existing bot profiles. Chrome can restore the previous tabs;
 the plugin gives native restore a short grace period before reopening tracked pages only if Chrome remains blank.
 There is no extra cookie export or copy. Sites can still expire or revoke a login, and Chrome must be able to access
 its normal OS cookie encryption key (for example, the macOS login Keychain).
 
-Set `HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES=0` and restart the dashboard/gateway to turn this off. At the next bot Chrome
+Set `HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES=0` (or remove it) and restart the dashboard/gateway to turn this off. At the next bot Chrome
 launch it uses the new-tab startup preference (`5`) and no restore switch, including profiles previously seeded with
-`1`. This does not erase persistent cookies, and it is not a sign-out command. The default is **ON**; accepted ON
+`1`. This does not erase persistent cookies, and it is not a sign-out command. The default is **OFF**; accepted ON
 values are `1`, `true`, `yes`, `on` (case-insensitive, surrounding whitespace ignored). Any other non-empty value
 turns it off; an unset/blank value uses the legacy prefix if set, otherwise the default. The supervisor logs the
 effective thresholds and cookie setting once on startup and again when their effective values change; it never logs

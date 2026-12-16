@@ -23,7 +23,7 @@ class SettingsTests(Base):
     def test_defaults(self):
         self.assertEqual(self.fleet.refresh_idle(), 1200)
         self.assertEqual(self.fleet.refresh_age(), 3600)
-        self.assertTrue(self.fleet.keep_session_cookies())
+        self.assertFalse(self.fleet.keep_session_cookies())
 
     def test_parsing_at_use_time(self):
         for suffix, helper, default, scale in (
@@ -59,6 +59,7 @@ class SettingsTests(Base):
         self.assertTrue(self.fleet.keep_session_cookies())
 
     def test_effective_settings_logged_once_then_on_change(self):
+        os.environ['HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES'] = '1'
         supervisor = self.fleet.Supervisor(self.root, self.source)
         with patch.object(self.fleet.log, 'info') as info:
             supervisor.log_settings()
@@ -96,6 +97,7 @@ class SettingsTests(Base):
                 self.assertTrue(supervisor.stale('bot', 1, 1, 100000))
 
     def test_seed_new_existing_and_kill_switch(self):
+        os.environ['HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES'] = '1'
         folder = self.root / 'chrome-debug'
         path = folder / 'Default' / 'Preferences'
         self.fleet.seed(folder)
@@ -128,6 +130,10 @@ class SettingsTests(Base):
             self.assertEqual(path.read_text(), raw)
 
     def test_launch_flags_do_not_override_restore(self):
+        args = self.fleet.launch_arguments('/fake/chrome', self.root, 12345)  # default: off, Chrome starts as before
+        self.assertNotIn('--restore-last-session', args)
+        self.assertIn('about:blank', args)
+        os.environ['HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES'] = '1'
         for window in ('hidden', 'normal'):
             args = self.fleet.launch_arguments('/fake/chrome', self.root, 12345, window)
             self.assertIn('--restore-last-session', args)
