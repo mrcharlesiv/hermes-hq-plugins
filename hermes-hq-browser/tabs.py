@@ -5,10 +5,10 @@ one the bot is using (its own tab order follows activation, which moving within 
 viewer itself changes), so the dashboard keeps one quiet DevTools connection per standing Chrome and notes when each
 tab opened or went to a new address. ``recent(url)`` lists tab ids, most recently used first.
 
-When a bot's Chrome is restarted (it froze or quit), its tabs are gone: headless Chrome keeps no session to restore.
-The tracker remembers each tab's address, and when it finds a new Chrome on that port holding only empty tabs, it
-opens the bot's pages again (the most recently used last, so the view lands on it). Sign-ins come back with the
-profile; what was typed into a page doesn't.
+When a bot's Chrome restarts, Chrome may restore its tabs natively. The tracker remembers addresses too, but gives
+native restore a short grace period before reopening pages in a Chrome that still holds only empty tabs. It checks
+again just before reopening, so a restored page or a bot's navigation suppresses the fallback. Sign-ins come back
+with the profile; fallback reopening cannot restore what was typed into a page.
 
 The same connection listens on every tab for the boxes Chrome draws outside the page (an alert box, a "Sign in with…"
 account chooser). Chrome tells only a connection that was listening when one opened, and a page with an alert box open
@@ -26,6 +26,7 @@ import urllib.request
 log = logging.getLogger("hermes-hq-browser")
 RETRY = 5.0
 REOPEN = 8  # at most this many of a restarted Chrome's pages come back
+RESTORE_GRACE = 5.0  # DevTools can answer before Chrome's native session restore has published its pages
 
 
 class Tracker:
@@ -117,7 +118,7 @@ class Tracker:
         start = time.time()
         pages = [t for t in listing if isinstance(t, dict) and t.get("type") == "page"]
         browser = endpoint.rsplit("/", 1)[-1]
-        lost = self._lost(key, browser, pages)
+        pages, lost = await self._restoring(key, browser, pages)
         with self.lock:
             known = self.used.setdefault(key, {})
             for rank, tab in enumerate(pages):
@@ -180,6 +181,10 @@ class Tracker:
                                                         "filter": [{"type": "page", "exclude": False}, {"exclude": True}]})
             except self.cdp_module.CdpError:
                 log.info("hermes-hq-browser: this Chrome at %s can't report alert boxes to a late viewer", key)
+            if lost:
+                current = (await cdp.call("Target.getTargets", {})).get("targetInfos", [])
+                if any(t.get("type") == "page" and not _blank(t.get("url")) for t in current):
+                    lost = []  # native restore (or a browser call) won the race during connection setup
             for url in lost:
                 await cdp.call("Target.createTarget", {"url": url, "background": True})
                 await asyncio.sleep(0.2)
@@ -193,6 +198,24 @@ class Tracker:
                     self.boxes.pop(key, None)
             await cdp.close()
 
+
+    async def _restoring(self, key: str, browser: str, pages: list) -> tuple[list, list[str]]:
+        """Keep the old addresses until native restore has had a chance to publish non-blank targets."""
+        lost = self._lost(key, browser, pages)
+        if not lost:  # no previous pages, same browser, or already restored: no delay
+            return pages, []
+        deadline = time.monotonic() + RESTORE_GRACE
+        while time.monotonic() < deadline:
+            await asyncio.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            listing = await asyncio.to_thread(_get, f"{key}/json/list")
+            pages = [t for t in listing if isinstance(t, dict) and t.get("type") == "page"]
+            # A second restart during the grace must not reopen in the wrong browser.
+            endpoint = (await asyncio.to_thread(_get, f"{key}/json/version")).get("webSocketDebuggerUrl", "")
+            if endpoint.rsplit("/", 1)[-1] != browser:
+                raise RuntimeError("Chrome restarted during session restore")
+            if not self._lost(key, browser, pages):
+                return pages, []
+        return pages, self._lost(key, browser, pages)
 
     def _lost(self, key: str, browser: str, pages: list) -> list[str]:
         """The pages to open again: this port now runs a different Chrome with nothing in it, and the last one had
