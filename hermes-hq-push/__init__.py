@@ -613,7 +613,8 @@ _sent_browser_asks: dict = {}
 def _browser_ask_alert(args, kwargs):
     """[0.9.89] Alert the phone when a bot hands its browser over with browser_ask_user so it doesn't time out unseen."""
     try:
-        if not _serves_app_sessions():
+        # Eligibility belongs to this turn, not the process: unified gateways host local Bot Chats too.
+        if not _in_app_chat():
             return
         reason = str((args or {}).get("reason") or "").strip()
         if not reason:
