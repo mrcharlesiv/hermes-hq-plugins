@@ -278,8 +278,10 @@ waiting turn and publishes `approval.settled` / `clarify.settled`, so the card g
 ## Where it works, and where it doesn't
 
 - **The bot Hermes was started for** (the launch profile, usually `default`): everything in v1.
-- **Another bot on the same Hermes:** Hermes 0.23 passes `?profile=<bot>` to that bot's own plugin host and drops
-  `profile` from the query. There, `capabilities` answers `authority: false`, `bots` and avatars work, and the chat
-  routes answer 503 `authority_unavailable`. If the plugin isn't enabled in that bot's profile, Hermes answers 404
-  `Plugin not found`. Chats with other bots need either their own gateway with the plugin, or a later phase.
+- **Another served bot on the same Hermes (1.0.2/1.0.5):** use `?bot=<bot>` on capabilities, send,
+  state, events and asks. The gateway selects that bot's own authority, requires the target profile's
+  plugin consent (403 `plugin_consent_withheld` if disabled/not enabled), and accepts only owned LOCAL
+  Bot Chat sessions (`same_owner`, never operator access to arbitrary routed sessions). Unknown or
+  unserved bots never fall back to the launch authority. `?profile=<bot>` still forwards to an isolated
+  plugin host without authority and is not an alternative for chat routes.
 - **`hermes dashboard` alone** (no gateway in that process): `authority: false`, so keep relaying through the iPhone.

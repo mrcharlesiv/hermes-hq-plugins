@@ -325,15 +325,35 @@ def _caller(request, profile, *, need_authority=True):
             raise WatchError("invalid_profile") from None
         if exc.status_code == 404:
             raise WatchError("profile_not_found") from None
-        if not need_authority and exc.status_code in (403, 503):
+        if (not need_authority and exc.status_code in (403, 503)
+                and getattr(request.state, "native_http_principal", None) is None):
             # Raised only after the caller was identified: signed in, just no authority for this profile here.
+            _require_plugin_consent(profile.strip())
             return None, None
         if exc.status_code == 403:
             raise WatchError("profile_mismatch" if detail == "profile_mismatch" else "permission_denied") from None
         raise WatchError("authority_unavailable") from None
     if authority is None and need_authority:
         raise WatchError("authority_unavailable")
+    _require_plugin_consent(profile.strip())
     return authority, actor
+
+
+def _require_plugin_consent(profile):
+    """Use core's target-profile discovery and consent gate, without forwarding to a plugin host.
+
+    Authentication/profile binding is checked first by _session_mutation_context. In particular a
+    native grant cannot use bot= to escape its profile. Missing consent never becomes a capability
+    downgrade or a fallback to the launch profile.
+    """
+    from hermes_cli.web_server import _get_dashboard_plugins
+    from hermes_cli.web_server_dashboard import _plugin_consent_withheld
+    from hermes_cli.web_server_profiles import _config_profile_scope
+    with _config_profile_scope(profile):
+        plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == "hermes-hq-push"),
+                      {"name": "hermes-hq-push", "source": "user"})
+        if _plugin_consent_withheld(plugin):
+            raise WatchError("plugin_consent_withheld", 403)
 
 
 def _actor(authority, http_actor):
@@ -358,7 +378,7 @@ def _chat_owner(authority, sid):
     ``authorize`` on the tip refuses (``_ReceiptRefused``) and nothing waiting in the chat reaches the watch. Any other
     id is kept; ``authorize`` still checks the caller owns the chat it maps to."""
     try:
-        row = authority.db.get_session(sid)
+        row = authority.persistence.sessions.get(sid)
     except Exception:
         row = None
     chat_id = row.get("chat_id") if isinstance(row, dict) else getattr(row, "chat_id", None)
@@ -391,6 +411,14 @@ async def _authorize(authority, actor, sid, capability):
                     raise
     try:
         authority.authorize(actor, ref, capability)
+        # Core only enforces same_owner for LOCAL; routed/history/API sessions are not
+        # Watch Bot Chats and must not inherit that permissive branch.
+        from gateway.config import Platform
+        from gateway.owner_identity import same_owner
+        source = getattr(authority.sessions.get(sid), "source", None)
+        if (source is None or source.platform != Platform.LOCAL
+                or not same_owner(source.user_id, actor.subject)):
+            raise WatchError("permission_denied")
     except Exception as exc:
         if _is_store_error(exc):
             raise _refusal(exc) from None
@@ -707,9 +735,8 @@ def _admitted_before(authority, actor, sid, request_id):
     """Whether Hermes already holds this exact send as an admission (an LTE retry of a send that fell back to the
     queue). Optional: an older store without the lookup just answers False."""
     try:
-        from hermes_state_runtime import find_session_admission
-        return find_session_admission(authority.db, principal_id=actor.subject, session_id=sid,
-                                      request_id=request_id) is not None
+        return authority.persistence.admissions.find(principal_id=actor.subject, session_id=sid,
+                                                     request_id=request_id) is not None
     except Exception:
         return False
 

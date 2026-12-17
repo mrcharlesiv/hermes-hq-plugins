@@ -28,8 +28,10 @@ QUERY = "session=s1&bot=default"
 
 
 @pytest.fixture
-def watch(request):
-    return _load("watch_asks_test_" + request.node.name.replace("[", "_").replace("]", "_").replace("-", "_"))
+def watch(request, monkeypatch):
+    module = _load("watch_asks_test_" + request.node.name.replace("[", "_").replace("]", "_").replace("-", "_"))
+    monkeypatch.setattr(module, "_require_plugin_consent", lambda profile: None)
+    return module
 
 
 def _controls_class():
@@ -360,7 +362,7 @@ def _refusal_class():
         from persistence.core.errors import AuthorityRefusal
         return AuthorityRefusal("x")
     except ImportError:
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
         return RuntimeStoreError("x")
 
 
@@ -632,18 +634,22 @@ def test_a_compressed_chat_by_the_id_the_iphone_hands_the_watch(watch, tmp_path,
                 history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "answer"}]
                 for parent, child in ((ref.session_id, "segment-1"), ("segment-1", "segment-2")):
                     store._record_gateway_session_peer(parent, live.route, live.source)
-                    assert authority.db.try_acquire_compression_lock(parent, "fixture")
+                    from persistence.conversation.lineage import CompressionChild
+                    from persistence.conversation.messages import NewMessage
+                    persistence = authority.persistence
+                    assert persistence.coordination.try_acquire_compression_lock(session_id=parent, holder="fixture")
                     try:
-                        authority.db.publish_compression_child(
-                            parent_session_id=parent, child_session_id=child, messages=history,
-                            source=authority.db.get_session(parent)["source"], compression_lock_holder="fixture")
+                        persistence.lineage.publish_compression_child(
+                            parent, CompressionChild(session_id=child, source=persistence.sessions.get(parent).source),
+                            [NewMessage(role=m["role"], content=m["content"]) for m in history],
+                            compression_lock_holder="fixture")
                     finally:
-                        authority.db.release_compression_lock(parent, "fixture")
+                        persistence.coordination.release_compression_lock(session_id=parent, holder="fixture")
                     store._record_gateway_session_peer(child, live.route, live.source)
                 return authority, ref.session_id
             authority, sid = client.portal.call(build)
             holder["authority"], holder["sid"] = authority, sid
-            tip = authority.db.get_compression_tip(sid)
+            tip = authority.persistence.lineage.tip(sid)
             assert tip == "segment-2" and tip != sid
             by_tip = f"session={tip}&bot=default"
             assert _list(client, by_tip).json()["asks"] == []

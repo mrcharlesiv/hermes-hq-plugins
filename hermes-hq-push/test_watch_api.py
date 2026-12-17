@@ -35,9 +35,11 @@ def _load(name):
 
 
 @pytest.fixture
-def watch(request):
-    """A fresh copy of the module per test: its probe, memo and stream registry start empty."""
-    return _load("watch_api_test_" + request.node.name.replace("[", "_").replace("]", "_").replace("-", "_"))
+def watch(request, monkeypatch):
+    """Fresh module; these unit tests replace admission/context together. Registry tests use the real gate."""
+    module = _load("watch_api_test_" + request.node.name.replace("[", "_").replace("]", "_").replace("-", "_"))
+    monkeypatch.setattr(module, "_require_plugin_consent", lambda profile: None)
+    return module
 
 
 class Authority:
@@ -48,7 +50,6 @@ class Authority:
         self.sessions = {}
         self.retiring = self.retired = False
         self.epoch = 7
-        self.db = SimpleNamespace(get_session=lambda sid: None)
         self.persistence = SimpleNamespace(
             scope=SimpleNamespace(profile_dir=Path(profile_id)), sessions=SimpleNamespace(get=lambda sid: None),
             # Hermes's steer asks for the chat's goal first (no goal here), from 0.23 of late December.
@@ -83,7 +84,7 @@ class Authority:
 
     async def submit(self, actor, request):
         from gateway.session_contract import AdmissionReceipt
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
         self.authorize(actor, request.ref, "session:submit")
         key = (actor.subject, request.ref.session_id, request.request_id)
         if key in self.receipts:
@@ -98,12 +99,17 @@ class Authority:
         return receipt
 
     def check_approval_generation(self, session_id, generation):
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
         current, state = self.state[session_id]
         if self.steer_reply == "stale" or current != generation or state != "running":
             raise RuntimeStoreError("stale_generation")
 
-    def steer_agent(self, ref, generation, text):
+    async def with_running_generation_async(self, session_id, generation, apply):
+        self.check_approval_generation(session_id, generation)
+        return apply()
+
+    def steer_agent(self, ref, generation, text, voice=None):
+        assert voice is None  # Watch submits typed text on both 1.0.2 and 1.0.5.
         self.steers.append(text)
         if self.steer_reply == "latch":
             return None, True
@@ -133,6 +139,7 @@ def _app(watch, monkeypatch, authority):
             return None, SessionActor(who, "/tmp/watch-test-home", OPERATOR, "http")
         return holder.authority, SessionActor(who, holder.authority.profile_id, OPERATOR, "http")
 
+    monkeypatch.setattr(watch, "_require_plugin_consent", lambda profile: None)
     monkeypatch.setattr(web_server_sessions, "_session_mutation_context", context)
     app = FastAPI()
     app.include_router(watch.router, prefix="/api/plugins/hermes-hq-push")
@@ -897,7 +904,7 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
     from gateway.session_contract import SessionActor
     from gateway.session_local import create_local_session
     from hermes_cli import web_server_sessions
-    from hermes_state_runtime import find_session_admission
+    # AdmissionRecord is the target cores' typed storage interface.
 
     # Hermetic against an earlier test in the same run that left Hermes in profile-multiplexing mode (its secret
     # reads then fail closed outside a profile scope) or pinned the process home: this test is a single-profile
@@ -936,6 +943,7 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
             raise HTTPException(status_code=401, detail="Unauthorized")
         authority = holder["authority"]
         return authority, SessionActor(who, authority.profile_id, OPERATOR, "http")
+    monkeypatch.setattr(watch, "_require_plugin_consent", lambda profile: None)
     monkeypatch.setattr(web_server_sessions, "_session_mutation_context", context)
     app = FastAPI()
     app.include_router(watch.router, prefix="/api/plugins/hermes-hq-push")
@@ -956,11 +964,11 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
             assert sent.status_code == 202, sent.text
             first = sent.json()
             assert first["status"] in ("queued", "started") and first["admission_id"]
-            row = find_session_admission(db, principal_id="alice", session_id=sid,
-                                         request_id="hq-watch:watch-msg-0001")
-            assert row is not None and row["admission_id"] == first["admission_id"]
-            assert row["payload"]["text"] == "hello from the wrist"
-            assert row["payload"]["cli_turn_v1"]["api_text"] == \
+            row = authority.persistence.admissions.find(principal_id="alice", session_id=sid,
+                                                        request_id="hq-watch:watch-msg-0001")
+            assert row is not None and row.admission_id == first["admission_id"]
+            assert row.payload["text"] == "hello from the wrist"
+            assert row.payload["cli_turn_v1"]["api_text"] == \
                 "hello from the wrist\n\n[Sent from HQ on Apple Watch \u201cWrist\u201d]"
 
             events, cursor = [], first["cursor"]
@@ -982,8 +990,8 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
             steer = _send(client, sid=sid, client_id="watch-msg-0002", text="and one more thing",
                           mode="steer").json()
             assert steer["status"] == "steered" and steer["execution_generation"] == started["execution_generation"]
-            assert find_session_admission(db, principal_id="alice", session_id=sid,
-                                          request_id="hq-watch:watch-msg-0002") is None
+            assert authority.persistence.admissions.find(principal_id="alice", session_id=sid,
+                                                        request_id="hq-watch:watch-msg-0002") is None
 
             gate.set()
             while not any(e["type"] == "turn.done" for e in events) and time.monotonic() < deadline:
