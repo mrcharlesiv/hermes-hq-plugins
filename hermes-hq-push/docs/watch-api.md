@@ -12,8 +12,16 @@ Cloudflare Access, or the loopback session token in `X-Hermes-Session-Token`).
 ## Basics
 
 - Base path: `/api/plugins/hermes-hq-push/watch/v1`.
-- Every route takes `?profile=<bot>` (the profile name Hermes uses, for example `default`). It is required on the
-  launch profile: without it the answer is 400 `profile_required`.
+- Authority-dependent routes (`capabilities`, session `messages`, `state`, `events`) take `?bot=<bot>`.
+  This selects the bot's own authority in the gateway process, exactly as `/watch/asks` does. Do not send `profile=`:
+  Hermes forwards secondary-profile plugin requests to an isolated host without session authority.
+  Legacy `profile=` remains accepted; when both are supplied, `bot` wins inside the plugin (but core can still forward
+  a request containing `profile`, so clients must omit it). Unknown/unserved bots never borrow the launch authority.
+  Bots and avatars, which do not need authority, retain `profile=`. Without either selector the answer is 400
+  `profile_required`.
+- Older plugins can ignore `bot` and return `profile_required`, or reject the parameter. Clients treat that as unknown,
+  not `authority: false`: keep the iPhone relay and independent `/watch/asks?bot=` discovery, without negative caching.
+  A successful capabilities body that omits `authority` is also unknown, not an explicit denial.
 - Answers are JSON. A refusal is `{"ok": false, "error": "<reason>"}` with the status in the table below. Hermes's own
   sign-in refusal is `401 {"detail": "Unauthorized"}`, and Hermes's own profile router can answer
   `404 {"detail": "Plugin not found"}` (the plugin is not enabled in that profile) or

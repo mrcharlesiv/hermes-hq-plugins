@@ -439,10 +439,12 @@ def _route(fn):
 
 @router.get("/capabilities")
 @_route
-async def capabilities(request: Request, profile: str = ""):
+async def capabilities(request: Request, profile: str = "", bot: str = ""):
     """What this gateway offers the watch. The watch asks at launch and every few hours, and turns on only what has
     a true flag; a 404 here (an older plugin) or a false flag keeps the relay through the iPhone."""
-    authority, _ = _caller(request, profile, need_authority=False)
+    # Keep owner lookup in the gateway process, as /watch/asks does. Core forwards
+    # ?profile= to an isolated plugin host without a session authority.
+    authority, _ = _caller(request, bot or profile, need_authority=False)
     found = probe()["features"]
     live = authority is not None
     features = {name: bool(found.get(name)) and (live or name in ("bots", "avatars")) for name in PHASE_1 + PHASE_2}
@@ -769,13 +771,13 @@ async def _bounded(coro):
 
 @router.post("/sessions/{sid}/messages", status_code=202)
 @_route
-async def send_message(sid: str, request: Request, profile: str = ""):
+async def send_message(sid: str, request: Request, profile: str = "", bot: str = ""):
     """Send the watch's message into a chat: ``queue`` (Hermes's durable FIFO, the default), ``steer`` (into the running
     turn, else queued) or ``auto`` (steer only when the chat's busy mode is ``steer``). Idempotent on ``client_id``."""
     _require("send")
     sid = _session_id(sid)
     client_id, text, mode, origin = _message_in(await _json_body(request))
-    authority, http_actor = _caller(request, profile)
+    authority, http_actor = _caller(request, bot or profile)
     actor = _actor(authority, http_actor)
     request_id = "hq-watch:" + client_id
     digest = hashlib.sha256(json.dumps([text, mode, origin], sort_keys=True).encode()).hexdigest()
@@ -828,11 +830,11 @@ async def send_message(sid: str, request: Request, profile: str = ""):
 
 @router.get("/sessions/{sid}/state")
 @_route
-async def session_state(sid: str, request: Request, profile: str = ""):
+async def session_state(sid: str, request: Request, profile: str = "", bot: str = ""):
     """Whether a turn runs, which one, its current tool, and the events cursor to poll from."""
     _require("events_poll")
     sid = _session_id(sid)
-    authority, http_actor = _caller(request, profile)
+    authority, http_actor = _caller(request, bot or profile)
     actor = _actor(authority, http_actor)
     async with _owner_scope(authority):
         ref = await _authorize(authority, actor, sid, "session:read")
@@ -1168,7 +1170,7 @@ async def sse_stream(request, authority, actor, live, sid, cursor):
 
 @router.get("/sessions/{sid}/events")
 @_route
-async def session_events(sid: str, request: Request, profile: str = "", after: str = "", wait: float = 20.0):
+async def session_events(sid: str, request: Request, profile: str = "", after: str = "", wait: float = 20.0, bot: str = ""):
     """A chat's turn events after ``after`` (``epoch:seq`` from ``state``, ``messages`` or the last answer).
 
     JSON long-poll by default: waits up to ``wait`` seconds (at most WAIT_MAX) for the first event, then answers
@@ -1180,7 +1182,7 @@ async def session_events(sid: str, request: Request, profile: str = "", after: s
     if not isinstance(wait, (int, float)) or wait != wait:
         raise WatchError("invalid_params")
     wait = min(max(float(wait), 0.0), WAIT_MAX)
-    authority, actor, live, sid = await _listen(request, profile, sid)
+    authority, actor, live, sid = await _listen(request, bot or profile, sid)
     if sse:
         return StreamingResponse(sse_stream(request, authority, actor, live, sid, cursor),
                                  media_type="text/event-stream",
