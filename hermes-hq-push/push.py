@@ -410,7 +410,7 @@ def check_activity_id(activity_id: str) -> None:
 
 VIEWING_TTL = (5.0, 120.0)   # the shortest and longest a device may ask its row to live, in seconds
 ALERTED_KEEP = 7 * 86400.0    # [read] how long a chat's unread alert is remembered for clearing elsewhere
-_readers: dict = {}           # [read] this process's Dispatcher per data folder, for the silent "read" pushes
+_readers: dict = sys.__dict__.setdefault("_hermes_hq_push_readers", {})  # [read] this process's Dispatcher per data folder, for the silent "read" pushes
 
 
 def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, now: float | None = None,
@@ -980,7 +980,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.106"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.107"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
@@ -1581,13 +1581,15 @@ class ReplyWatcher:
 
 
 _watcher_started = False
+_STOP = object()
 
 
 def start_reply_watcher(root: Path | None = None) -> bool:
     """In the server Hermes HQ talks to (dashboard/plugin_api.py). One watcher per machine: a lock file, released
     when its process exits, keeps a second server from alerting twice."""
     global _watcher_started
-    if _watcher_started:
+    if _watcher_started or any(t.name == f"{NAME}-replies" and t.is_alive() for t in threading.enumerate()):
+        _watcher_started = True
         return False
     try:
         if root is None:
@@ -1637,9 +1639,10 @@ class Dispatcher:
         self.thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._seq = itertools.count()
+        self._stop = threading.Event()
 
     def submit(self, push: Push | None) -> None:
-        if push is None:
+        if push is None or self._stop.is_set():
             return
         now = self.clock()
         if push.kind == "turnDone":
@@ -1658,9 +1661,21 @@ class Dispatcher:
             self.health.record("dropped:queue", f"Queue full; a {push.kind} alert was dropped")
             return
         with self._lock:
-            if self.thread is None or not self.thread.is_alive():
+            if not self._stop.is_set() and (self.thread is None or not self.thread.is_alive()):
                 self.thread = threading.Thread(target=self._run, name=NAME, daemon=True)
                 self.thread.start()
+
+    def close(self, timeout: float = 0.0) -> None:
+        """Stop the delivery thread cleanly (plugin unload / reload)."""
+        self._stop.set()
+        try:
+            self.queue.put_nowait((-1, next(self._seq), _STOP))
+        except queue.Full:
+            pass
+        with self._lock:
+            thread = self.thread
+        if timeout > 0 and thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
 
     def deliver(self, push: Push, attempt: int = 0, only: str = "") -> int:
         quiet_predecessor()  # one alert per event, even with dispatch-push still loaded beside this plugin
@@ -1760,13 +1775,15 @@ class Dispatcher:
         return sent
 
     def _run(self) -> None:
-        while True:
+        while not self._stop.is_set():
             try:
                 wait = max(0.0, self.retries[0][0] - self.clock()) if self.retries else None
                 try:
                     push = self.queue.get(timeout=wait)[2]
                 except queue.Empty:
                     push = None
+                if push is _STOP or self._stop.is_set():
+                    break
                 if push is not None:
                     self.deliver(push)
                 self.retry_due()
@@ -1889,6 +1906,7 @@ class LiveFeed:
         self.thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._seq = itertools.count()
+        self._stop = threading.Event()
         self._idle: tuple | None = None  # the store's file signature when it last held no live rows
 
     @property
@@ -1915,17 +1933,31 @@ class LiveFeed:
         self._put(("end", str(session or ""), str(profile or "default")))
 
     def _put(self, item: tuple) -> None:
+        if self._stop.is_set():
+            return
         try:
             self.inbox.put_nowait(item)
         except queue.Full:
             return
         with self._lock:
-            if self.thread is None or not self.thread.is_alive():
+            if not self._stop.is_set() and (self.thread is None or not self.thread.is_alive()):
                 self.thread = threading.Thread(target=self._run, name=f"{NAME}-live", daemon=True)
                 self.thread.start()
 
+    def close(self, timeout: float = 0.0) -> None:
+        """Stop the live-steps thread cleanly (plugin unload / reload)."""
+        self._stop.set()
+        try:
+            self.inbox.put_nowait(_STOP)
+        except queue.Full:
+            pass
+        with self._lock:
+            thread = self.thread
+        if timeout > 0 and thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+
     def _run(self) -> None:
-        while True:
+        while not self._stop.is_set():
             try:
                 due = self.next_due()
                 wait = None if due is None else max(0.0, due - self.clock())
@@ -1933,6 +1965,8 @@ class LiveFeed:
                     item = self.inbox.get(timeout=wait)
                 except queue.Empty:
                     item = None
+                if item is _STOP or self._stop.is_set():
+                    break
                 if item is not None:
                     self.handle(item)
                 self.flush()

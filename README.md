@@ -14,6 +14,8 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.107, `hermes-hq-push` tracks its background workers process-wide and tears them down on `ctx.on_unload`, so plugin reloads and multi-profile gateways do not leak duplicate `hermes-hq-restart-guard`, `hermes-hq-push-live`, or `hermes-hq-push` daemon threads.
+
 With version 0.9.106, HQ 2 shows running and waiting Kanban cards in the chat that started them.
 When a bot runs `hermes kanban create` or `hermes kanban swarm` from that chat, the plugin links
 the new cards on the local board and uses the same notification settings as `kanban_create`.
