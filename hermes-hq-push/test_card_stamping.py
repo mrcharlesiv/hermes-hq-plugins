@@ -34,6 +34,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
     # A runner inside a Kanban worker or helper would otherwise fence or redirect every board write.
     for name in ("HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_DB", "HERMES_KANBAN_WORKSPACES_ROOT"):
         monkeypatch.delenv(name, raising=False)
@@ -286,3 +287,155 @@ def test_the_hook_never_raises(monkeypatch):
 def test_registered_on_post_tool_call():
     source = Path(__file__).with_name("__init__.py").read_text()
     assert 'ctx.register_hook("post_tool_call", card_stamping.post_tool_call)' in source
+
+
+def test_listing_a_concurrent_card_does_not_subscribe_the_wrong_chat(bound_chat):
+    (other,) = _ids(_cli("create 'Unrelated' --assignee ivy"))
+    out = _cli("create 'This chat' --assignee otto")
+    (ours,) = _ids(out)
+    listing = _cli("list")
+    assert other in listing
+    assert _terminal("hermes kanban create 'This chat' --assignee otto && hermes kanban list",
+                     out + "\n" + listing) == [ours]
+    assert _session(other) is None and _subs(other) == []
+    assert len(_subs(ours)) == 1
+
+
+def test_json_body_is_not_a_creation_receipt(bound_chat):
+    (other,) = _ids(_cli("create 'Not ours' --assignee ivy"))
+    cmd = f"create 'New task' --body 'Depends on {other}' --assignee otto --json"
+    out = _cli(cmd)
+    assert _terminal("hermes kanban " + cmd, out) == [json.loads(out)["id"]]
+    assert _session(other) is None and _subs(other) == []
+
+
+def test_json_swarm_and_named_board_do_not_open_unrelated_boards(bound_chat, monkeypatch):
+    kb.create_board("print")
+    cmd = "--board print swarm 'Publish' --worker otto:Draft --verifier ivy --synthesizer wren --json"
+    out = _cli(cmd)
+    data = json.loads(out)
+    ids = [data["root_id"], *data["worker_ids"], data["verifier_id"], data["synthesizer_id"]]
+    opened = []
+    connect = kbc.connect_closing
+
+    def track(*args, **kw):
+        opened.append(kw.get("board"))
+        return connect(*args, **kw)
+
+    monkeypatch.setattr(kbc, "connect_closing", track)
+    assert _terminal("hermes kanban " + cmd, out) == ids
+    assert opened == ["print"]
+    assert all(_session(t, "print") == CHAT and len(_subs(t, "print")) == 1 for t in ids)
+
+
+def test_execute_code_printing_a_terminal_dictionary(bound_chat):
+    cmd = "create 'Page' --assignee otto"
+    out = _cli(cmd)
+    (task_id,) = _ids(out)
+    code = "print(terminal(%r))" % ("hermes kanban " + cmd)
+    result = json.dumps({"status": "success", "output": repr({"output": out, "exit_code": 0}) + "\n"})
+    card_stamping.post_tool_call(tool_name="execute_code", args={"code": code}, result=result,
+                                 status="ok", session_id=CHAT, duration_ms=1000)
+    assert _session(task_id) == CHAT and len(_subs(task_id)) == 1
+
+
+def test_failed_or_unrelated_commands_never_claim_a_card(bound_chat):
+    out = _cli("create 'Another chat' --assignee ivy")
+    (task_id,) = _ids(out)
+    args = {"command": "hermes kanban create x"}
+    card_stamping.post_tool_call(tool_name="terminal", args=args, result=out, session_id=CHAT, status="cancelled")
+    assert not card_stamping.stamp("terminal", args, {"output": out, "exit_code": 1}, CHAT)
+    assert not _terminal("echo 'hermes kanban create x'", out)
+    assert not _terminal("hermes kanban list | grep create", out)
+    assert not _terminal("hermes kanban --board missing create x", out)
+    assert not kb.kanban_db_path(board="missing").exists()
+    assert not _terminal("hermes kanban create x", f"See {task_id}")
+    assert _session(task_id) is None and _subs(task_id) == []
+
+
+def test_a_second_claim_does_not_subscribe_a_second_chat(bound_chat):
+    out = _cli("create 'First chat' --assignee ivy")
+    (task_id,) = _ids(out)
+    with kbc.connect_closing() as conn:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET session_id=? WHERE id=?", ("other", task_id))
+    assert not _terminal("hermes kanban create 'First chat' --assignee ivy", out)
+    assert _session(task_id) == "other" and _subs(task_id) == []
+
+
+def test_a_worker_with_no_parent_chat_does_not_subscribe_its_own_channel(bound_chat, monkeypatch):
+    (parent,) = _ids(_cli("create 'Parent' --assignee otto"))
+    out = _cli("create 'Child' --assignee ivy")
+    (child,) = _ids(out)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", parent)
+    assert not _terminal("hermes kanban create 'Child' --assignee ivy", out)
+    assert _session(child) is None and _subs(child) == []
+
+
+def test_api_chat_uses_the_request_origin_instead_of_a_transient_session():
+    from gateway import session_context as sc
+    tokens = sc.set_session_vars(platform="api_server", chat_id=CHAT, session_id="transient", profile="default")
+    try:
+        out = _cli("create 'API' --assignee otto")
+        (task_id,) = _ids(out)
+        assert _terminal("hermes kanban create 'API' --assignee otto", out, session_id="transient") == [task_id]
+        assert _session(task_id) == CHAT
+        (sub,) = _subs(task_id)
+        assert (sub["platform"], sub["chat_id"], sub["delivery_mode"]) == ("api_server", CHAT, "notify+wake")
+    finally:
+        sc.clear_session_vars(tokens)
+
+
+@pytest.mark.parametrize("kind", ["tool", "create", "swarm"])
+@pytest.mark.parametrize("event", ["done", "blocked"])
+def test_desktop_receives_results_once_in_the_originating_chat(kind, event):
+    from gateway import session_context as sc
+    from tools import kanban_tools
+    from tui_gateway.server import _collect_kanban_notifications
+    tokens = sc.set_session_vars(session_key=CHAT, session_id=CHAT, profile="default", source="desktop")
+    try:
+        if kind == "tool":
+            response = json.loads(kanban_tools._handle_create({"title": "Draft", "assignee": "otto"}))
+            task_id = response["task_id"]
+        else:
+            cmd = ("create 'Draft' --assignee otto" if kind == "create" else
+                   "swarm 'Publish' --worker otto:Draft --verifier ivy --synthesizer wren")
+            out = _cli(cmd)
+            task_id = _ids(out)[0 if kind == "create" else 1]
+            assert task_id in _terminal("hermes kanban " + cmd, out)
+            assert not _terminal("hermes kanban " + cmd, out)
+        assert _session(task_id) == CHAT
+        assert _collect_kanban_notifications({"session_key": CHAT}) == []
+        with kbc.connect_closing() as conn:
+            if event == "done":
+                assert kb.complete_task(conn, task_id, summary="Draft ready")
+            else:
+                assert kb.block_task(conn, task_id, reason="Choose a cover")
+        assert _collect_kanban_notifications({"session_key": "unrelated"}) == []
+        messages = _collect_kanban_notifications({"session_key": CHAT})
+        assert len(messages) == 1 and task_id in messages[0] and event in messages[0]
+        assert ("Draft ready" if event == "done" else "Choose a cover") in messages[0]
+        assert _collect_kanban_notifications({"session_key": CHAT}) == []
+    finally:
+        sc.clear_session_vars(tokens)
+
+
+@pytest.mark.parametrize("event", ["done", "blocked"])
+def test_a_result_before_the_terminal_returns_is_delivered_once(event):
+    from gateway import session_context as sc
+    from tui_gateway.server import _collect_kanban_notifications
+    tokens = sc.set_session_vars(session_key=CHAT, session_id=CHAT, profile="default", source="desktop")
+    try:
+        out = _cli("create 'Quick' --assignee otto")
+        (task_id,) = _ids(out)
+        with kbc.connect_closing() as conn:
+            if event == "done":
+                assert kb.complete_task(conn, task_id, summary="Ready")
+            else:
+                assert kb.block_task(conn, task_id, reason="Pick one")
+        assert _terminal("hermes kanban create 'Quick' --assignee otto", out) == [task_id]
+        messages = _collect_kanban_notifications({"session_key": CHAT})
+        assert len(messages) == 1 and task_id in messages[0] and event in messages[0]
+        assert _collect_kanban_notifications({"session_key": CHAT}) == []
+    finally:
+        sc.clear_session_vars(tokens)

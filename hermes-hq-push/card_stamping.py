@@ -21,21 +21,31 @@ When Hermes's ``kanban create`` already takes ``--session-id`` (fixed upstream, 
 stamps its own cards and this steps aside ("not needed"). Without Kanban, or on a reworked Hermes, it does nothing
 ("absent"). ``mode()`` says which for /status (``chatCardStamping``): "native", "plugin" or "none".
 """
+import ast
 import functools
+import json
 import logging
 import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 
 log = logging.getLogger("hermes-hq-push")
 
 TOOLS = ("terminal", "execute_code")
-# The command made cards: ``hermes kanban [--board b] create …`` or ``… swarm …`` (also inside execute_code's code).
-_MAKES_CARDS = re.compile(r"\bkanban\b.{0,200}?\b(?:create|swarm)\b", re.S)
+# Only associate output with a creation command. A list or a task's body may also
+# contain the ids of cards that another chat created in the very same second.
+_MAKES_CARDS = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:[\w./~-]+/)?hermes\s+(?:(?:-p|--profile)[ =]\S+\s+)?"
+    r"kanban\s+(?:--board[ =]['\"]?([\w-]+)['\"]?\s+)?(create|swarm)(?=\s|$)"
+)
 _CARD_ID = re.compile(r"\bt_[0-9a-f]{8,32}\b")
-# Clock and rounding between the CLI's created_at (whole seconds) and this hook.
-SLACK_SECONDS = 5
+_CREATED = re.compile(rf"^Created ({_CARD_ID.pattern})\s+\(\w+, assignee=[^)\n]*\)$", re.M)
+_SWARM = re.compile(
+    r"^Swarm root: (t_\w+)\nWorkers: (t_\w+(?:, t_\w+)*)\n"
+    r"Verifier: (t_\w+)\nSynthesizer: (t_\w+)$", re.M
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -64,7 +74,7 @@ def _kanban():
         import hermes_cli.kanban_db_connect as kbc
     except Exception:
         return None
-    if not all(callable(getattr(kb, name, None)) for name in ("list_boards", "write_txn")) \
+    if not all(callable(getattr(kb, name, None)) for name in ("get_current_board", "kanban_db_path", "write_txn")) \
             or not callable(getattr(kbc, "connect_closing", None)):
         return None
     return kb, kbc
@@ -101,97 +111,198 @@ def stored(session_id: str) -> str | None:
         db = get_hermes_home() / "state.db"
         if not db.exists():
             return None
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             row = conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone()
         return session_id if row else None
     except Exception:
         return None
 
 
-def subscribe(conn, task_id: str) -> bool:
+def subscribe(conn, task_id: str, *, swarm_root: bool = False) -> bool:
     """Subscribe the calling chat to ``task_id`` with the tool's own code path. False when this Hermes has none."""
     try:
         from tools.kanban_tools import _maybe_auto_subscribe
     except Exception:
         return False
     try:
-        return bool(_maybe_auto_subscribe(conn, task_id))
+        # Hermes starts a new subscription at the newest event. A short task can
+        # already have finished while the shell was returning its output. Preserve
+        # only that final event, never an existing subscriber's delivery history
+        # or the swarm root's automatic completion at construction.
+        pending = None
+        if not swarm_root:
+            pending = conn.execute(
+                """SELECT e.id FROM task_events e JOIN tasks t ON t.id=e.task_id
+                   WHERE e.task_id=? AND ((t.status='done' AND e.kind='completed')
+                                      OR (t.status='blocked' AND e.kind='blocked'))
+                     AND NOT EXISTS (SELECT 1 FROM kanban_notify_subs s WHERE s.task_id=t.id)
+                   ORDER BY e.id DESC LIMIT 1""", (task_id,)).fetchone()
+        if not _maybe_auto_subscribe(conn, task_id):
+            return False
+        if pending:
+            from hermes_cli import kanban_db_notify as kbn
+            subs = kbn.list_notify_subs(conn, task_id)
+            if len(subs) == 1:
+                sub = subs[0]
+                kbn.rewind_notify_cursor(conn, task_id=task_id, platform=sub["platform"], chat_id=sub["chat_id"],
+                                         thread_id=sub["thread_id"], claimed_cursor=pending[0], old_cursor=pending[0] - 1)
+        return True
     except Exception:
         log.debug("hermes-hq-push: CLI card not subscribed", exc_info=True)
         return False
 
 
-def _command(args) -> str:
-    if not isinstance(args, dict):
-        return ""
-    return str(args.get("command") or args.get("code") or "")
+def _commands(tool_name, args):
+    """Recognize literal CLI calls, including print(terminal(...)) in execute_code."""
+    if tool_name not in TOOLS or not isinstance(args, dict):
+        return
+    if tool_name == "terminal":
+        yield args.get("command") or ""
+        return
+    code = args.get("code") or ""
+    if "kanban" not in code:
+        return
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+        if name not in ("terminal", "run", "check_output", "system", "Popen"):
+            continue
+        arg = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "command"), None)
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            yield arg.value
+        elif isinstance(arg, (ast.Tuple, ast.List)) and all(isinstance(x, ast.Constant) for x in arg.elts):
+            yield " ".join(str(x.value) for x in arg.elts)
 
 
-def _text(result) -> str:
+def _output(result) -> str:
+    """Unwrap the actual terminal/execute_code result, never error text or other metadata."""
     if isinstance(result, (bytes, bytearray)):
-        return result.decode("utf-8", "replace")
-    return result if isinstance(result, str) else str(result or "")
+        result = result.decode("utf-8", "replace")
+    if isinstance(result, str):
+        try:
+            decoded = json.loads(result)
+        except ValueError:
+            return result
+        if not isinstance(decoded, dict) or "output" not in decoded:
+            return result
+        result = decoded
+    if not isinstance(result, dict) or result.get("error") or result.get("exit_code", 0) != 0:
+        return ""
+    if result.get("status") not in (None, "success", "ok"):
+        return ""
+    out = result.get("output")
+    return out if isinstance(out, str) else ""
+
+
+def _created_ids(output: str, action: str) -> list[str]:
+    """Read the CLI's creation receipts. Never search arbitrary JSON values for task ids."""
+    output = output.strip().replace("\r\n", "\n")
+    if output.startswith("{'output':") and len(output) < 65536:
+        # execute_code's print(terminal(...)) prints the Python dictionary representation.
+        try:
+            output = _output(ast.literal_eval(output)).strip()
+        except (SyntaxError, ValueError, RecursionError):
+            return []
+    if output.startswith("{"):
+        try:
+            data = json.loads(output)
+        except ValueError:
+            return []
+        if action == "create" and {"id", "title", "status", "created_at"} <= data.keys():
+            return [data["id"]]
+        if action == "swarm" and isinstance(data.get("worker_ids"), list):
+            return [data.get("root_id"), *data["worker_ids"], data.get("verifier_id"), data.get("synthesizer_id")]
+        return []
+    if action == "create":
+        return _CREATED.findall(output)
+    ids = []
+    for root, workers, verifier, synthesizer in _SWARM.findall(output):
+        ids.extend([root, *workers.split(", "), verifier, synthesizer])
+    return ids
+
+
+def _origin(conn, session_id):
+    """Return the persisted owner and whether a worker's parent handles delivery."""
+    creator = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    if creator:
+        try:
+            from tools.kanban_tools import _is_dispatcher_owned_worker
+        except ImportError:
+            owned = True
+        else:
+            owned = _is_dispatcher_owned_worker()
+        if owned:
+            row = conn.execute("SELECT session_id FROM tasks WHERE id=?", (creator,)).fetchone()
+            return (row[0] if row else None), True
+    try:
+        from agent.subagents.background import _current_origin_session_id
+    except ImportError:
+        origin = None
+    else:
+        origin = _current_origin_session_id()
+    return stored(origin) or stored(session_id), False
 
 
 def stamp(tool_name: str, args, result, session_id: str, duration_ms: int = 0, now: float | None = None) -> list[str]:
     """Give the cards this call's command made the chat that ran it. Returns the ids stamped."""
-    if tool_name not in TOOLS or not _MAKES_CARDS.search(_command(args)):
+    calls = [m.groups() for cmd in _commands(tool_name, args) for m in _MAKES_CARDS.finditer(cmd)]
+    if len(set(calls)) != 1:
+        # No creation or ambiguous output from different boards or commands.
         return []
-    ids = list(dict.fromkeys(_CARD_ID.findall(_text(result))))
-    if not ids:
+    board, action = calls[0]
+    ids = _created_ids(_output(result), action)
+    if not ids or not all(isinstance(t, str) and _CARD_ID.fullmatch(t) for t in ids):
+        return []
+    if action == "create" and len(ids) > len(calls):
         return []
     found = _kanban()
     if found is None or native():
         return []
     kb, kbc = found
-    since = (time.time() if now is None else now) - max(int(duration_ms or 0), 0) / 1000 - SLACK_SECONDS
-    chat = None   # resolved once, only when a card needs it
-    reports_itself = False
+    slug = board or kb.get_current_board()
+    path = kb.kanban_db_path(board=slug)
+    if not path.is_file() or path.is_symlink():
+        return []
+    end = time.time() if now is None else now
+    # Board timestamps are whole seconds. Allow one second for hook dispatch.
+    since = int(end - max(int(duration_ms or 0), 0) / 1000) - 1
     stamped = []
-    marks = ",".join("?" * len(ids))
-    for board in kb.list_boards(include_archived=False):
-        slug = board.get("slug") if isinstance(board, dict) else None
-        if not slug:
-            continue
-        with kbc.connect_closing(board=slug) as conn:
-            rows = conn.execute(
-                f"SELECT id FROM tasks WHERE id IN ({marks}) AND session_id IS NULL AND created_at >= ?",
-                (*ids, int(since)),
-            ).fetchall()
-            if not rows:
+    with kbc.connect_closing(board=slug) as conn:
+        chat, worker = _origin(conn, session_id)
+        if worker and not chat:
+            return []
+        for task_id in dict.fromkeys(ids):
+            if chat:
+                # Only the writer that won the claim may subscribe this chat.
+                with kb.write_txn(conn):
+                    changed = conn.execute(
+                        "UPDATE tasks SET session_id=? WHERE id=? AND session_id IS NULL AND created_at BETWEEN ? AND ?",
+                        (chat, task_id, since, int(end))).rowcount
+                if not changed:
+                    continue
+                stamped.append(task_id)
+            elif not conn.execute(
+                "SELECT 1 FROM tasks WHERE id=? AND session_id IS NULL AND created_at BETWEEN ? AND ?",
+                (task_id, since, int(end))).fetchone():
                 continue
-            if chat is None:
-                creator = _creator_chat(conn)
-                chat = creator or stored(session_id) or ""
-                reports_itself = bool(creator)   # a worker's child: the parent reports
-            for row in rows:
-                task_id = row[0]
-                if chat:
-                    with kb.write_txn(conn):
-                        changed = conn.execute(
-                            "UPDATE tasks SET session_id=? WHERE id=? AND session_id IS NULL", (chat, task_id)).rowcount
-                    if changed:
-                        stamped.append(task_id)
-                        notify = getattr(kb, "notify_task_updated", None)
-                        if callable(notify):
-                            notify(conn, task_id, ["session_id"], board=slug)
-                if not reports_itself:
-                    subscribe(conn, task_id)
+            if not worker:
+                subscribe(conn, task_id, swarm_root=action == "swarm" and task_id == ids[0])
+            notify = getattr(kb, "notify_task_updated", None)
+            if chat and callable(notify):
+                notify(conn, task_id, ["session_id"], board=slug)
     return stamped
 
 
-def _creator_chat(conn) -> str | None:
-    """A worker making cards: the chat its own card came from (Hermes's ``creator_task_id`` rule)."""
-    creator = os.environ.get("HERMES_KANBAN_TASK", "").strip()
-    if not creator:
-        return None
-    row = conn.execute("SELECT session_id FROM tasks WHERE id=?", (creator,)).fetchone()
-    return row[0] if row and row[0] else None
-
-
-def post_tool_call(tool_name="", args=None, result=None, session_id="", duration_ms=0, **_kwargs):
+def post_tool_call(tool_name="", args=None, result=None, session_id="", duration_ms=0, status=None, **_kwargs):
     """The hook: never raises, never slows a tool that made no card (a regex on the command first)."""
     try:
+        if status not in (None, "ok", "success"):
+            return
         made = stamp(tool_name, args, result, str(session_id or ""), duration_ms)
         if made:
             log.info("hermes-hq-push: %d CLI card(s) linked to their chat", len(made))
