@@ -40,12 +40,17 @@ def home(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     REAL_NATIVE.cache_clear()
     monkeypatch.setattr(card_stamping, "native", lambda: False)
+    from gateway import session_context as sc
+    # set_session_vars marks the whole process as a gateway. Restore that flag
+    # and the unbound context so later CLI tests still see their own environment.
+    monkeypatch.setattr(sc, "_session_context_engaged", False, raising=False)
     from hermes_state import SessionDB
     db = SessionDB(db_path=hermes / "state.db")
     db.create_session(CHAT, source="desktop")
     db.close()
     kb.init_db()
     yield hermes
+    sc.reset_session_vars()
     REAL_NATIVE.cache_clear()
 
 
