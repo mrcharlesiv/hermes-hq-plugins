@@ -300,15 +300,14 @@ def on_human_input_request(**kwargs):
     """A bot in an app chat waits for a password, login, code, secret or answer: alert the phone, as an approval does,
     so the prompt isn't missed while the app is in the background (its socket closed, nothing shows the card)."""
     try:
-        if not _serves_app_sessions():
-            # [gateway-logins] A vault prompt in a gateway turn that goes to the app's copy of the chat (0.9.17).
-            # [job-asks] So does a question in a job's Bot Chat turn (0.9.57).
-            kind = str(kwargs.get("kind") or "")
-            path = gateway_logins.socket_path(push.data_dir())
-            if kind.startswith("vault_"):
-                if not gateway_logins.would_ask(path):
-                    return
-            elif kind != "clarify" or not gateway_logins.would_forward_clarify(path, str(kwargs.get("session_key") or "")):
+        kind = str(kwargs.get("kind") or "")
+        path = gateway_logins.socket_path(push.data_dir())
+        # Classify native viewer controls and the producer bridge separately; both share one alert/settle hook.
+        if kind == "clarify" and gateway_logins.clarify_delivery(
+                path, str(kwargs.get("session_key") or "")) in ("viewer", "bridge"):
+            kwargs = {**kwargs, "platform": "desktop"}
+        elif not _serves_app_sessions():
+            if not kind.startswith("vault_") or not gateway_logins.would_ask(path):
                 return
             kwargs = {**kwargs, "platform": "desktop"}
         profile = _profile()
