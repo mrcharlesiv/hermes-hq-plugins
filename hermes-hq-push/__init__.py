@@ -71,6 +71,8 @@ moves them into the person's Main vault on their tick (``move_private``), so the
 0.9.95: show_first.py and ask_cards.py always require visible plain-text context in chat before any clarify card
 (cold step-1 questions, after any research/work tool such as web_search/web_extract/terminal/browser, and before
 follow-up clarify calls), ignoring hidden <think> blocks so the person always knows what they're agreeing to.
+0.9.106: card_stamping.py links cards created by a chat's Kanban CLI commands to that chat and subscribes it
+to completion and block events using the same delivery rules as kanban_create.
 """
 import importlib.util
 import logging
@@ -115,6 +117,10 @@ _media_spec.loader.exec_module(cron_media)
 _access_spec = importlib.util.spec_from_file_location("hermes_hq_device_access", Path(__file__).with_name("device_access.py"))
 device_access = importlib.util.module_from_spec(_access_spec)
 _access_spec.loader.exec_module(device_access)
+_stamp_spec = importlib.util.spec_from_file_location("hermes_hq_push_card_stamping", Path(__file__).with_name("card_stamping.py"))
+card_stamping = importlib.util.module_from_spec(_stamp_spec)
+sys.modules[_stamp_spec.name] = card_stamping
+_stamp_spec.loader.exec_module(card_stamping)
 _show_spec = importlib.util.spec_from_file_location("hermes_hq_push_show_first", Path(__file__).with_name("show_first.py"))
 show_first = importlib.util.module_from_spec(_show_spec)
 _show_spec.loader.exec_module(show_first)
@@ -1084,6 +1090,7 @@ def register(ctx):
     ctx.register_hook("post_llm_call", post_llm_call)
     ctx.register_hook("transform_llm_output", transform_llm_output)
     ctx.register_hook("transform_tool_result", transform_tool_result)
+    ctx.register_hook("post_tool_call", card_stamping.post_tool_call)
     ctx.register_hook("on_session_end", on_session_end)
     _device_tools(ctx)
     _tasks_tools(ctx)
