@@ -115,23 +115,90 @@ class Sweeper:
             pass
         return True
 
-    def loop(self):
-        while True:
+    def loop(self, stop: Optional[threading.Event] = None):
+        stop = stop or threading.Event()
+        while not stop.is_set():
             try:
                 if self.due(time.time()):
                     self.sweep()
             except Exception:
                 log.debug("hermes-hq-push: restart guard sweep failed", exc_info=True)
-            time.sleep(INTERVAL)
+            stop.wait(INTERVAL)
 
 
+THREAD = "hermes-hq-restart-guard"
+_STATE_ATTR = "_hermes_hq_restart_guard_state"
+_LEGACY_OWNER = "default"
 _started = False
 
 
-def start(hermes_root: Path, data_dir: Path):
+def _process_state() -> dict:
+    """Process-global guard state on ``sys`` so reloads and multi-profile loads share one thread."""
+    return sys.__dict__.setdefault(
+        _STATE_ATTR,
+        {"lock": threading.Lock(), "thread": None, "stop": None, "owners": set()},
+    )
+
+
+def _live_unstopped_guard() -> bool:
+    for thread in threading.enumerate():
+        if thread.name != THREAD or not thread.is_alive():
+            continue
+        stop_event = getattr(thread, "_hermes_hq_restart_guard_stop", None)
+        if stop_event is None or not stop_event.is_set():
+            return True
+    return False
+
+
+def stop(owner: object = None, *, timeout: float = 0.0) -> bool:
+    """Release ``owner`` (or stop unconditionally when None); stops the thread once no owner remains."""
     global _started
-    if _started or sys.platform != "darwin":
-        return
-    _started = True
-    sweeper = Sweeper(hermes_root, Path(data_dir) / "restart-guard.stamp")
-    threading.Thread(target=sweeper.loop, name="hermes-hq-restart-guard", daemon=True).start()
+    state = _process_state()
+    to_stop = None
+    thread = None
+    with state["lock"]:
+        if owner is None:
+            state["owners"].clear()
+        else:
+            if owner not in state["owners"]:
+                return False
+            state["owners"].discard(owner)
+            if state["owners"]:
+                return False
+        to_stop = state["stop"]
+        thread = state["thread"]
+        state["stop"] = None
+        state["thread"] = None
+        _started = False
+    if to_stop is not None:
+        to_stop.set()
+    if timeout > 0 and thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout)
+    return to_stop is not None
+
+
+def start(hermes_root: Path, data_dir: Path, *, owner: object = None):
+    global _started
+    if sys.platform != "darwin":
+        return lambda: False
+    state = _process_state()
+    token = _LEGACY_OWNER if owner is None else owner
+    with state["lock"]:
+        state["owners"].add(token)
+        thread = state["thread"]
+        if thread is not None and not thread.is_alive():
+            state["thread"] = None
+            state["stop"] = None
+            thread = None
+        if thread is None and not _live_unstopped_guard():
+            stop_event = threading.Event()
+            sweeper = Sweeper(hermes_root, Path(data_dir) / "restart-guard.stamp")
+            thread = threading.Thread(target=sweeper.loop, args=(stop_event,), name=THREAD, daemon=True)
+            thread._hermes_hq_restart_guard_stop = stop_event
+            state["stop"] = stop_event
+            state["thread"] = thread
+            _started = True
+            thread.start()
+        else:
+            _started = True
+    return lambda: stop(token)

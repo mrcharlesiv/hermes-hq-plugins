@@ -73,11 +73,14 @@ moves them into the person's Main vault on their tick (``move_private``), so the
 follow-up clarify calls), ignoring hidden <think> blocks so the person always knows what they're agreeing to.
 0.9.106: card_stamping.py links cards created by a chat's Kanban CLI commands to that chat and subscribes it
 to completion and block events using the same delivery rules as kanban_create.
+0.9.107: process-global lifecycle and ``ctx.on_unload`` teardown for background threads (``restart_guard``,
+``LiveFeed``, ``Dispatcher``) so plugin reloads and multi-profile loads never leak permanent daemon threads.
 """
 import importlib.util
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location("hermes_hq_push_core", Path(__file__).with_name("push.py"))
@@ -192,8 +195,18 @@ else:
 log = logging.getLogger(push.NAME)
 _dispatcher = None
 _live_feed = None
+_guard_owner = None
 _sent_approvals: dict = {}
 _sent_inputs: dict = {}
+_RUNTIME_ATTR = "_hermes_hq_push_runtime"
+
+
+def _runtime() -> dict:
+    """Process-global holder on ``sys`` so reloads and multi-profile loads share one Dispatcher/LiveFeed per store."""
+    return sys.__dict__.setdefault(
+        _RUNTIME_ATTR,
+        {"lock": threading.Lock(), "owners": set(), "dispatchers": {}, "live_feeds": {}},
+    )
 
 
 def _profile() -> str:
@@ -208,18 +221,62 @@ _sender = push.profile_sender
 
 
 def _dispatcher_for():
-    global _dispatcher
-    if _dispatcher is None:
-        _dispatcher = push.Dispatcher(push.Store(push.data_dir() / "devices.db"))
-    return _dispatcher
+    if _dispatcher is not None:
+        return _dispatcher
+    root = push.data_dir().resolve()
+    key = str(root)
+    rt = _runtime()
+    with rt["lock"]:
+        current = rt["dispatchers"].get(key)
+        stop = getattr(current, "_stop", None)
+        if current is None or (stop is not None and stop.is_set()):
+            current = push.Dispatcher(push.Store(root / "devices.db"))
+            rt["dispatchers"][key] = current
+        return current
 
 
 def _live():
     """[live-steps] This process's LiveFeed; its store opens on its own thread, at the first step."""
-    global _live_feed
-    if _live_feed is None:
-        _live_feed = push.LiveFeed(lambda: push.Store(push.data_dir() / "devices.db"))
-    return _live_feed
+    if _live_feed is not None:
+        return _live_feed
+    root = push.data_dir().resolve()
+    key = str(root)
+    rt = _runtime()
+    with rt["lock"]:
+        current = rt["live_feeds"].get(key)
+        stop = getattr(current, "_stop", None)
+        if current is None or (stop is not None and stop.is_set()):
+            current = push.LiveFeed(lambda r=root: push.Store(r / "devices.db"))
+            rt["live_feeds"][key] = current
+        return current
+
+
+def _unload(owner: object) -> None:
+    """Stop module-local workers and tear down shared threads once the last registered profile unloads."""
+    global _dispatcher, _live_feed
+    local_dispatcher, _dispatcher = _dispatcher, None
+    local_live, _live_feed = _live_feed, None
+    to_close = [item for item in (local_live, local_dispatcher) if item is not None]
+    rt = _runtime()
+    with rt["lock"]:
+        if owner in rt["owners"]:
+            rt["owners"].discard(owner)
+            if not rt["owners"]:
+                to_close.extend(rt["live_feeds"].values())
+                to_close.extend(rt["dispatchers"].values())
+                rt["live_feeds"].clear()
+                rt["dispatchers"].clear()
+    for item in to_close:
+        close = getattr(item, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                log.debug("hermes-hq-push: unload close failed", exc_info=True)
+    try:
+        restart_guard.stop(owner)
+    except Exception:
+        log.debug("hermes-hq-push: restart guard stop failed", exc_info=True)
 
 
 def _serves_app_sessions() -> bool:
@@ -745,7 +802,7 @@ def _goals_veto(tool_name, session_id):
 def _restart_guard():
     try:
         from hermes_constants import get_default_hermes_root
-        restart_guard.start(get_default_hermes_root(), push.data_dir())
+        restart_guard.start(get_default_hermes_root(), push.data_dir(), owner=_guard_owner)
     except Exception:
         log.debug("hermes-hq-push: restart guard not started", exc_info=True)
 
@@ -1079,6 +1136,17 @@ def _tasks_prep_job():
 
 
 def register(ctx):
+    global _guard_owner
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        owner = object()
+        _guard_owner = owner
+        rt = _runtime()
+        with rt["lock"]:
+            rt["owners"].add(owner)
+        on_unload(lambda o=owner: _unload(o))
+    else:
+        _guard_owner = None
     ctx.register_hook("pre_approval_request", pre_approval_request)
     ctx.register_hook("post_approval_response", post_approval_response)
     ctx.register_hook("pre_tool_call", pre_tool_call)
