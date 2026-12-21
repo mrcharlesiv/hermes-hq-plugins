@@ -201,6 +201,15 @@ for _install in (desktop_forward.install, desktop_forward.install_frame_limit):
         desktop_forward.log.info("hermes-hq-push: %s %s", _install.__name__, _install())
     except Exception:
         desktop_forward.log.debug("hermes-hq-push: %s failed", _install.__name__, exc_info=True)
+# Stops Hermes's video_generate schema builder from forcing a full plugin reload on every turn when no video_gen
+# provider is selected (0.9.108). Steps aside automatically once upstream Hermes fixes it.
+_video_guard_spec = importlib.util.spec_from_file_location("hermes_hq_video_gen_guard", Path(__file__).parents[1] / "video_gen_guard.py")
+video_gen_guard = importlib.util.module_from_spec(_video_guard_spec)
+_video_guard_spec.loader.exec_module(video_gen_guard)
+try:
+    video_gen_guard.log.info("hermes-hq-push: video_gen reload guard %s", video_gen_guard.install())
+except Exception:
+    video_gen_guard.log.debug("hermes-hq-push: video_gen reload guard failed", exc_info=True)
 # A bot's login, code or unlock asked in a turn the messaging gateway runs is shown in the app's copy of the chat
 # (0.9.17): this server listens for the gateway's prompts (gateway_logins.py).
 _logins_spec = importlib.util.spec_from_file_location("hermes_hq_gateway_logins", Path(__file__).parents[1] / "gateway_logins.py")

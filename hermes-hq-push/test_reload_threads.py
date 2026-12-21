@@ -151,11 +151,13 @@ def _load_plugin_fresh(tag: str, tmp_path: Path, monkeypatch):
     for stub in (
         "_device_tools", "_tasks_tools", "_draft_tool", "_shopping_tools", "_travel_tools",
         "_ask_tool", "_alert_tool", "_dashboard_skill", "_task_page_skill", "_goal_page_skill",
-        "_html_page_skill", "_job_names_note", "_desktop_theme", "_own_chats", "_page_previews",
+        "_html_page_skill", "_job_names_note", "_desktop_theme", "_video_gen_guard", "_own_chats", "_page_previews",
         "_short_titles", "_desktop_forward", "_gateway_logins", "_onepassword_allow",
         "_serve_warmup", "_tasks_prep_job",
     ):
         monkeypatch.setattr(plugin, stub, lambda *a, **kw: None)
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    plugin.push.Store(tmp_path / "data" / "devices.db")
     return plugin
 
 
