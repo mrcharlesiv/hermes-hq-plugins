@@ -75,6 +75,9 @@ follow-up clarify calls), ignoring hidden <think> blocks so the person always kn
 to completion and block events using the same delivery rules as kanban_create.
 0.9.107: process-global lifecycle and ``ctx.on_unload`` teardown for background threads (``restart_guard``,
 ``LiveFeed``, ``Dispatcher``) so plugin reloads and multi-profile loads never leak permanent daemon threads.
+0.9.108: video_gen_guard.py stops Hermes's ``video_generate`` dynamic schema builder from forcing a full
+plugin unload/reload on every turn when no ``video_gen`` provider is configured or multiple are available;
+steps aside automatically once upstream Hermes fixes it.
 """
 import importlib.util
 import logging
@@ -90,6 +93,9 @@ _spec.loader.exec_module(push)
 _guard_spec = importlib.util.spec_from_file_location("hermes_hq_push_restart_guard", Path(__file__).with_name("restart_guard.py"))
 restart_guard = importlib.util.module_from_spec(_guard_spec)
 _guard_spec.loader.exec_module(restart_guard)
+_video_guard_spec = importlib.util.spec_from_file_location("hermes_hq_push_video_gen_guard", Path(__file__).with_name("video_gen_guard.py"))
+video_gen_guard = importlib.util.module_from_spec(_video_guard_spec)
+_video_guard_spec.loader.exec_module(video_gen_guard)
 _own_spec = importlib.util.spec_from_file_location("hermes_hq_push_own_chats", Path(__file__).with_name("own_chats.py"))
 own_chats = importlib.util.module_from_spec(_own_spec)
 _own_spec.loader.exec_module(own_chats)
@@ -807,6 +813,13 @@ def _restart_guard():
         log.debug("hermes-hq-push: restart guard not started", exc_info=True)
 
 
+def _video_gen_guard():
+    try:
+        log.info("hermes-hq-push: video_gen reload guard %s", video_gen_guard.install())
+    except Exception:
+        log.debug("hermes-hq-push: video_gen reload guard not installed", exc_info=True)
+
+
 def _own_chats():
     try:
         log.info("hermes-hq-push: own chats %s", own_chats.install())
@@ -1174,6 +1187,7 @@ def register(ctx):
     _job_names_note(ctx)
     _desktop_theme()
     _restart_guard()
+    _video_gen_guard()
     _own_chats()
     _page_previews()
     _short_titles()
