@@ -18,8 +18,9 @@ With version 0.9.110, sealed replies carry the gateway send time and, where avai
 Silent reads include the viewing time and last alerted row so a late read doesn't hide a newer reply in updated
 apps. Direct APNs reads opt out of offline storage. If a silent update never wakes another device, the next
 sealed alert can clear older replies for up to eight recently read chats. The add-on retains recent read
-markers (up to 128, used for one week). Older apps ignore the new fields and still clear by chat; update
-the phone first for the protection against delayed reads. No additional notification is sent.
+markers (up to 128, used for one week). Replies still replace the previous banner for the same chat.
+Upgrade the plugin first or together with the app: older apps ignore the additional fields and still clear by
+chat, while updated apps leave unstamped replies in place until a local visit. No extra notification is sent.
 
 With version 0.9.109, reading a chat on one device clears its reply notifications on the others even after
 context compression changes the chat's session id. Each silent read receipt names the session id of the original

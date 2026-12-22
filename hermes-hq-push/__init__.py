@@ -80,7 +80,7 @@ plugin unload/reload on every turn when no ``video_gen`` provider is configured 
 steps aside automatically once upstream Hermes fixes it.
 0.9.109: reading a chat clears outstanding reply alerts across its compression lineage, preserving each alert's
 session id in the silent read receipt. Exact matches need no state.db read; heartbeats do not repeat receipts.
-0.9.110: include recent reply read cutoffs in sealed alerts, for devices that missed the silent update.
+0.9.110: include recent read cutoffs in sealed alerts without changing the per-chat collapse id.
 """
 import importlib.util
 import logging

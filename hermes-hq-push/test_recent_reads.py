@@ -18,7 +18,7 @@ def opened(event, device):
     return push.unseal(payload, push.seal_key(device.seal))["dispatch"], collapse
 
 
-def test_read_survives_restart_and_a_new_reply_has_a_different_identity(tmp_path):
+def test_read_survives_restart_and_replies_keep_one_banner_per_chat(tmp_path):
     device = phone()
     store = push.Store(tmp_path / "devices.db")
     store.upsert(device)
@@ -41,7 +41,11 @@ def test_read_survives_restart_and_a_new_reply_has_a_different_identity(tmp_path
     later, later_id = reply()
     assert "reads" not in first
     assert first["sentUs"] <= receipt["readUs"] <= later["sentUs"]
-    assert first_id != later_id
+    legacy = push.Push("turnDone", session="sample", profile="otto")
+    assert first_id == later_id == legacy.for_device(device)[1]
+    assert first_id != push.Push("turnDone", session="another", profile="otto").for_device(device)[1]
+    device.seal = ""
+    assert legacy.for_device(device)[1] == "turnDone:sample"
     assert later["reads"] == [{"session": "sample", "profile": "otto", "readUs": receipt["readUs"]}]
     assert "reads" not in reads[0].payload()["dispatch"]
 

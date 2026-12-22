@@ -744,10 +744,8 @@ class Push:
         if not device.seal:
             return payload, self.collapse_id
         key = seal_key(device.seal)
-        # APNs may use the collapse id as the delivered request identifier. A delayed removal of an old
-        # reply must not race a newer one under the same identifier. Retries keep the original stamp.
-        identity = self.collapse_id if not self.sent_us else f"reply:{self.message_id}:{self.sent_us}:{self.profile}:{self.session}"
-        collapse = hmac.new(hashlib.sha256(b"dispatch-push collapse\n" + key).digest(), identity.encode(),
+        # Preserve one banner per chat, including on older apps. Delivery identity belongs inside the seal.
+        collapse = hmac.new(hashlib.sha256(b"dispatch-push collapse\n" + key).digest(), self.collapse_id.encode(),
                             hashlib.sha256).hexdigest()[:32]
         if device.account and (self.sent_us or self.read_us or self.reads):
             dispatch = dict(payload["dispatch"])
