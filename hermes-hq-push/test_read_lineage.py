@@ -50,6 +50,7 @@ def test_read_clears_the_alerted_segment_in_either_direction(chat, alerted, view
     assert [(p.kind, p.session, p.profile, p.settled, p.skip) for p in reads] == [
         ("read", alerted, "demo", True, "desktop-01")]
     assert reads[0].payload()["dispatch"]["session"] == alerted
+    assert store.recent_reads("demo") == [{"session": alerted, "profile": "demo", "readUs": reads[0].read_us}]
     assert not store.take_alerted(alerted, "demo")
 
 

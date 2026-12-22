@@ -38,7 +38,7 @@ import threading
 import time
 import unicodedata
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
@@ -193,6 +193,15 @@ class Store:
             # from the other devices; app issue 784).
             db.execute("""create table if not exists alerted (
                 session text not null, profile text not null, at real not null, primary key (session, profile))""")
+            if not any(row[1] == "message_id" for row in db.execute("pragma table_info(alerted)")):
+                try:
+                    db.execute("alter table alerted add column message_id integer not null default 0")
+                except sqlite3.OperationalError:  # another worker may have migrated concurrently
+                    if not any(row[1] == "message_id" for row in db.execute("pragma table_info(alerted)")):
+                        raise
+            db.execute("""create table if not exists reply_reads (
+                session text not null, profile text not null, at real not null, through_id integer not null,
+                primary key (session, profile))""")
             db.execute("create index if not exists live_session on live (session)")
             db.execute("create index if not exists live_profile on live (profile)")
 
@@ -233,23 +242,48 @@ class Store:
     # [read] A reply alert went out for this chat (note_alerted); the first device to show it afterwards takes the
     # mark (take_alerted), and the others are told to clear it. Marks older than ALERTED_KEEP no longer matter.
 
-    def note_alerted(self, session: str, profile: str, now: float | None = None) -> None:
+    def note_alerted(self, session: str, profile: str, now: float | None = None, message_id: int = 0) -> None:
         now = time.time() if now is None else now
         with closing(self._db()) as db, db:
             db.execute("delete from alerted where at <= ?", (now - ALERTED_KEEP,))
-            db.execute("insert or replace into alerted (session, profile, at) values (?,?,?)", (session, profile, now))
+            db.execute("insert into alerted (session, profile, at, message_id) values (?,?,?,?) "
+                       "on conflict(session,profile) do update set at=max(at,excluded.at), "
+                       "message_id=max(message_id,excluded.message_id)", (session, profile, now, message_id))
 
     def take_alerted(self, session: str, profile: str, now: float | None = None) -> bool:
-        now = time.time() if now is None else now
-        with closing(self._db()) as db, db:
-            return db.execute("delete from alerted where session = ? and profile = ? and at > ?",
-                              (session, profile, now - ALERTED_KEEP)).rowcount > 0
+        return self._claim(session, profile, time.time() if now is None else now) is not None
 
-    def take_alerted_chat(self, session: str, profile: str, now: float) -> Iterable[str]:
+    def _claim(self, session: str, profile: str, now: float) -> int | None:
+        # Claim exactly the last alerted row, not MAX(messages.id) observed later. A reply that raced this report
+        # must remain available for the next read. Zero means the old marker had no message id.
+        with closing(self._db()) as db, db:
+            db.execute("begin immediate")
+            row = db.execute("select message_id from alerted where session=? and profile=? and at>? and at<=?",
+                             (session, profile, now - ALERTED_KEEP, now)).fetchone()
+            if row is None:
+                return None
+            db.execute("delete from alerted where session=? and profile=?", (session, profile))
+            db.execute("insert or replace into reply_reads values (?,?,?,?)", (session, profile, now, row[0]))
+            db.execute("delete from reply_reads where at <= ? or rowid in "
+                       "(select rowid from reply_reads order by at desc, rowid desc limit -1 offset 128)",
+                       (now - ALERTED_KEEP,))
+            return row[0]
+
+    def recent_reads(self, profile: str, now: float | None = None) -> list[dict]:
+        now = time.time() if now is None else now
+        # Optional enrichment: never wait on a writer or disclose other bots to a scoped registration.
+        with closing(sqlite3.connect(self.path, timeout=0)) as db:
+            rows = db.execute("select session, profile, at, through_id from reply_reads "
+                              "where (? = '*' or profile = ?) and at > ? and at <= ? "
+                              "order by at desc, rowid desc limit 8", (profile, profile, now - ALERTED_KEEP, now))
+            return [{"session": s, "profile": p, "readUs": int(t * 1_000_000), **({"throughId": i} if i else {})}
+                    for s, p, t, i in rows]
+
+    def take_alerted_chat(self, session: str, profile: str, now: float) -> Iterable[tuple[str, int]]:
         """Claim each alerted segment of this chat, preserving the id its phone alert carried."""
         # Yield the exact match before even looking at state.db: unavailable lineage must not cost this receipt.
-        if self.take_alerted(session, profile, now=now):
-            yield session
+        if (through := self._claim(session, profile, now)) is not None:
+            yield session, through
         with closing(self._db()) as db:
             candidates = [r[0] for r in db.execute(
                 "select session from alerted where profile = ? and at > ?", (profile, now - ALERTED_KEEP))]
@@ -266,8 +300,8 @@ class Store:
             if not related:
                 source, parents = lineage.info(profile, candidate)
                 related = source != "subagent" and session in parents
-            if related and self.take_alerted(candidate, profile, now=now):
-                yield candidate
+            if related and (through := self._claim(candidate, profile, now)) is not None:
+                yield candidate, through
 
     def clear_viewing(self, device_id: str) -> bool:
         with closing(self._db()) as db, db:
@@ -452,21 +486,22 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
             or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl)):
         raise RouteError(400, "Invalid viewing report.")
     ttl = min(max(float(ttl), VIEWING_TTL[0]), VIEWING_TTL[1])
-    store = Store(root / "devices.db")
     at = time.time() if now is None else now
+    store = Store(root / "devices.db")
     before = store.set_viewing(device_id, session, profile, at + ttl, now=at)
     # [read] The chat just came on this screen (not a heartbeat of one already there) and a reply alert for it went
     # out unread: every other device takes that alert out of its Notification Center (app issue 784). Silent, sealed
     # like a settled approval; a device that doesn't know "read" only wakes for a moment.
     if session != "*" and profile != "*" and before != (session, profile):
         try:
-            for alerted_session in store.take_alerted_chat(session, profile, now=at):
+            for alerted_session, through in store.take_alerted_chat(session, profile, now=at):
                 if submit is None:
                     reader = _readers.get(str(root))
                     if reader is None:
                         reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
                     submit = reader.submit
-                submit(Push("read", session=alerted_session, profile=profile, settled=True, skip=device_id))
+                submit(Push("read", session=alerted_session, profile=profile, settled=True, skip=device_id,
+                            read_us=int(at * 1_000_000), through_id=through))
         except Exception as error:  # clearing elsewhere is a nicety: the report itself still counts
             log.info(f"{NAME} read push failed (%s)", type(error).__name__)
     return {"ok": True, "ttl": ttl}
@@ -666,6 +701,12 @@ class Push:
     skip: str = ""     # [read] every device but this one (the one the chat was read on)
     queued: float = 0.0  # when the Dispatcher took it (its clock): a reply alert too late to matter isn't retried
 
+    sent_us: int = 0  # gateway wall clock, fixed across retries; never compare against the device clock
+    read_us: int = 0
+    message_id: int = 0  # messages.id from ReplyWatcher, scoped to this bot and segment
+    through_id: int = 0  # highest alerted row at viewing time
+    reads: list[dict] | None = None
+
     def payload(self, previews: bool = True, account: str = "") -> dict:
         dispatch = {k: v for k, v in {
             "kind": self.kind, "session": self.session, "request": self.request,
@@ -703,8 +744,32 @@ class Push:
         if not device.seal:
             return payload, self.collapse_id
         key = seal_key(device.seal)
-        collapse = hmac.new(hashlib.sha256(b"dispatch-push collapse\n" + key).digest(), self.collapse_id.encode(),
+        # APNs may use the collapse id as the delivered request identifier. A delayed removal of an old
+        # reply must not race a newer one under the same identifier. Retries keep the original stamp.
+        identity = self.collapse_id if not self.sent_us else f"reply:{self.message_id}:{self.sent_us}:{self.profile}:{self.session}"
+        collapse = hmac.new(hashlib.sha256(b"dispatch-push collapse\n" + key).digest(), identity.encode(),
                             hashlib.sha256).hexdigest()[:32]
+        if device.account and (self.sent_us or self.read_us or self.reads):
+            dispatch = dict(payload["dispatch"])
+            if self.sent_us:
+                dispatch["sentUs"] = self.sent_us
+                if self.message_id:
+                    dispatch["messageId"] = self.message_id
+            if self.read_us:
+                dispatch["readUs"] = self.read_us
+                if self.through_id:
+                    dispatch["throughId"] = self.through_id
+            marks = (self.reads or [])[:8] if not self.settled else []
+            # Measure the actual outer box (including base64 and JSON overhead). Shed the oldest hints first,
+            # never the new alert or its actions. Leave headroom for relay reserialization.
+            while True:
+                candidate = {**dispatch, "reads": marks} if marks else dispatch
+                outer = sealed({**payload, "dispatch": candidate}, key)
+                if len(outer["seal"]["box"]) <= 3072 and len(json.dumps(outer).encode()) <= 3500:
+                    return outer, collapse
+                if not marks:
+                    break
+                marks = marks[:-1]
         return sealed(payload, key), collapse
 
 
@@ -946,9 +1011,12 @@ class DirectAPNs:
 
     def send(self, device: Device, push: Push) -> None:
         payload, collapse = push.for_device(device)
-        status, reason, stderr = self._post(device.environment, device.token, [
-            f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.settled else 'alert'}",
-            f"apns-priority: {5 if push.settled else 10}", f"apns-collapse-id: {collapse}"], payload)
+        headers = [f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.settled else 'alert'}",
+                   f"apns-priority: {5 if push.settled else 10}", f"apns-collapse-id: {collapse}"]
+        if push.kind == "read" and push.settled:
+            # Don't queue an offline wake. iOS may still delay an accepted push; the sealed cutoff is authoritative.
+            headers.append("apns-expiration: 0")
+        status, reason, stderr = self._post(device.environment, device.token, headers, payload)
         if status == "200":
             return
         if status == "410" or reason in ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"):
@@ -1004,7 +1072,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.109"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.110"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
@@ -1579,16 +1647,16 @@ class ReplyWatcher:
                         self.turn_ended(profile, session)
                     except Exception:
                         log.debug(f"{NAME} live end skipped", exc_info=True)
-            last: dict[str, tuple[str, str]] = {}
+            last: dict[str, tuple[int, str, str]] = {}
             for row_id, session, content, source in sorted(rows):
                 card = cards.get(row_id, "")
                 if not card and (silent_reply(content) or (session in rooms and room_pass(content))):
                     continue
                 if row_id in to_bots:
                     continue  # for another bot: nothing new for the owner (a reply to them in the same burst alerts)
-                last[session] = (card or without_closing_marker(str(content)), source)  # a burst: its last reply
-            for session, (content, source) in last.items():
-                self.submit(Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
+                last[session] = (row_id, card or without_closing_marker(str(content)), source)  # a burst: its last reply
+            for session, (row_id, content, source) in last.items():
+                self.submit(Push("turnDone", session=session, profile=profile, sender=self.sender(profile), message_id=row_id,
                                  text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else ""))
                 sent += 1
         return sent
@@ -1729,10 +1797,19 @@ class Dispatcher:
             # Registered before relay mode, without a key: the relay takes only sealed alerts.
             if isinstance(sender, Relay) and not device.seal:
                 continue
-            sent += self._send(sender, device, push, attempt)
+            if push.kind == "turnDone" and not push.settled and not push.sent_us:
+                push.sent_us = time.time_ns() // 1_000
+            reads = None
+            if device.account and device.seal and not push.settled:
+                try:
+                    reads = self.store.recent_reads(device.profile) or None
+                except Exception as error:
+                    log.info(f"{NAME} recent reads unavailable (%s)", type(error).__name__)
+            event = replace(push, reads=reads) if reads or push.reads else push
+            sent += self._send(sender, device, event, attempt)
         if sent and push.kind == "turnDone" and push.session and not push.settled:
             try:  # [read] so the first device to show the chat can clear this alert from the others
-                self.store.note_alerted(push.session, push.profile)
+                self.store.note_alerted(push.session, push.profile, message_id=push.message_id)
             except Exception as error:
                 log.info(f"{NAME} alerted mark failed (%s)", type(error).__name__)
         return sent

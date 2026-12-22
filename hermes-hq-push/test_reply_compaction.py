@@ -50,6 +50,7 @@ class ReplyCompaction(unittest.TestCase):
     def test_compaction_reinserts_an_already_alerted_reply(self):
         original = self.reply()
         self.assertEqual(self.watcher.poll(), 1)
+        self.assertEqual(self.sent[0].message_id, original)
         self.reset_events()
         with self.db() as db:
             db.execute("UPDATE messages SET active = 0, compacted = 0 WHERE id = ?", (original,))
