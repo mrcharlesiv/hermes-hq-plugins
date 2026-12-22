@@ -1096,6 +1096,12 @@ def clarify_unreachable(path: Path, key: str) -> str | None:
     return CLARIFY_BLOCK
 
 
+def attached_responder(key: str) -> bool:
+    """Only a known local chat with an attached responder; never create a second card."""
+    chat = chat_of(key)
+    return bool(chat) and _viewer_can(chat, "session:respond") is True
+
+
 def would_forward_clarify(path: Path, key: str) -> bool:
     """``on_human_input_request`` for clarify: this question goes to the app (its "input" alert goes out)."""
     return job_turn(key, "session:respond") is not None and "clarify" in bridge_kinds(path)

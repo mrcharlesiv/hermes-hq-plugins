@@ -363,21 +363,22 @@ def on_human_input_request(**kwargs):
     """A bot in an app chat waits for a password, login, code, secret or answer: alert the phone, as an approval does,
     so the prompt isn't missed while the app is in the background (its socket closed, nothing shows the card)."""
     try:
-        if not _serves_app_sessions():
-            # [gateway-logins] A vault prompt in a gateway turn that goes to the app's copy of the chat (0.9.17).
-            # [job-asks] So does a question in a job's Bot Chat turn (0.9.57).
-            kind = str(kwargs.get("kind") or "")
+        kind = str(kwargs.get("kind") or "")
+        key = str(kwargs.get("session_key") or "")
+        if kind == "clarify" and gateway_logins.attached_responder(key):
+            # Hermes owns the card. Subscription alone says nothing about which chat is visible.
+            kwargs = {**kwargs, "platform": "desktop"}
+        elif not _serves_app_sessions():
             path = gateway_logins.socket_path(push.data_dir())
             if kind.startswith("vault_"):
                 if not gateway_logins.would_ask(path):
                     return
-            elif kind != "clarify" or not gateway_logins.would_forward_clarify(path, str(kwargs.get("session_key") or "")):
+            elif kind != "clarify" or not gateway_logins.would_forward_clarify(path, key):
                 return
             kwargs = {**kwargs, "platform": "desktop"}
         profile = _profile()
         item = push.input_push(_in_its_chat(kwargs, profile), profile, _sender(profile))
-        if item is not None:
-            push.remember_input(_sent_inputs, item)
+        if item is not None and push.remember_input(_sent_inputs, item):
             _dispatcher_for().submit(item)
     except Exception:
         log.debug("hermes-hq-push input hook failed", exc_info=True)
