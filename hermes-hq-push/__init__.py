@@ -78,6 +78,8 @@ to completion and block events using the same delivery rules as kanban_create.
 0.9.108: video_gen_guard.py stops Hermes's ``video_generate`` dynamic schema builder from forcing a full
 plugin unload/reload on every turn when no ``video_gen`` provider is configured or multiple are available;
 steps aside automatically once upstream Hermes fixes it.
+0.9.109: reading a chat clears outstanding reply alerts across its compression lineage, preserving each alert's
+session id in the silent read receipt. Exact matches need no state.db read; heartbeats do not repeat receipts.
 """
 import importlib.util
 import logging

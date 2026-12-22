@@ -14,6 +14,11 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.109, reading a chat on one device clears its reply notifications on the others even after
+context compression changes the chat's session id. Each silent read receipt names the session id of the original
+alert, and all outstanding segments of that compression lineage are cleared. Exact-id clearing still works when
+the session database is unavailable; ordinary viewing heartbeats do not repeat the receipts.
+
 With version 0.9.108, `hermes-hq-push` also installs a runtime guard (`video_gen_guard.py`) that stops Hermes's `video_generate` tool schema builder from forcing a full plugin unload/reload on every turn when no `video_gen` provider is selected (0 or 2+ available backends, or an unregistered provider name); it steps aside automatically once upstream Hermes fixes it.
 
 With version 0.9.107, `hermes-hq-push` tracks its background workers process-wide and tears them down on `ctx.on_unload`, so plugin reloads and multi-profile gateways do not leak duplicate `hermes-hq-restart-guard`, `hermes-hq-push-live`, or `hermes-hq-push` daemon threads.
