@@ -86,6 +86,9 @@ loaded, so a bot's clarify in a Bot Chat turn nobody typed (another bot's messag
 once, with a short reason code, why a question wasn't sent. In a unified gateway (the messaging gateway and the app's
 listener in one process) the same holds: a process that serves the app no longer steps aside for a producer turn's
 question or approval, since Hermes refuses those there too when no viewer holds session:respond / session:approve.
+0.9.109: the clarify guard says which rule held a card (no visible text this turn / tools ran since the explanation)
+and what to do; clarify_context.py adds an optional ``context`` to clarify through ``register_tool(override=True)``
+(operator consent: allow_tool_override), which the guard counts as shown and gateway_logins puts above the question.
 """
 import importlib.util
 import logging
@@ -141,6 +144,9 @@ _stamp_spec.loader.exec_module(card_stamping)
 _show_spec = importlib.util.spec_from_file_location("hermes_hq_push_show_first", Path(__file__).with_name("show_first.py"))
 show_first = importlib.util.module_from_spec(_show_spec)
 _show_spec.loader.exec_module(show_first)
+_context_spec = importlib.util.spec_from_file_location("hermes_hq_clarify_context", Path(__file__).with_name("clarify_context.py"))
+clarify_context = importlib.util.module_from_spec(_context_spec)
+_context_spec.loader.exec_module(clarify_context)
 if "hermes_hq_drafts" in sys.modules:   # one copy for this process: the tool, the guard and the route share it
     drafts = sys.modules["hermes_hq_drafts"]
 else:
@@ -873,7 +879,7 @@ def _gateway_logins():
     except Exception:
         log.debug("hermes-hq-push: moved logins not installed", exc_info=True)
     try:  # [job-asks] the gateway's local chats; in a standalone server no adapter holds the app's chats, so it steps aside at each call (gateway_logins.job_turn)
-        gateway_logins.set_context_reader(show_first.take_gateway_context)
+        gateway_logins.set_context_reader(show_first.take_gateway_context, show_first.take_clarify_context)
         log.info("hermes-hq-push: questions in job turns %s", gateway_logins.install_job_asks(push.data_dir()))
     except Exception:
         log.debug("hermes-hq-push: questions in job turns not installed", exc_info=True)
@@ -1177,6 +1183,10 @@ def register(ctx):
         on_unload(lambda o=owner: _unload(o))
     else:
         _guard_owner = None
+    try:
+        clarify_context.register(ctx, show_first)
+    except Exception:
+        log.debug("hermes-hq-push: clarify context not set up", exc_info=True)
     ctx.register_hook("pre_approval_request", pre_approval_request)
     ctx.register_hook("post_approval_response", post_approval_response)
     ctx.register_hook("pre_tool_call", pre_tool_call)

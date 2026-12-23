@@ -867,7 +867,8 @@ DECLINE_KEPT = 256
 def _new_state() -> dict:
     return {"adapters": weakref.WeakSet(),   # Hermes's LocalSessionAdapter(s) seen in this process
             "noted": {},                      # session key → (where, kinds, when): the turn's own context
-            "lock": threading.Lock(), "forwarded": set(), "declined": {}, "reader": None}
+            "lock": threading.Lock(), "forwarded": set(), "declined": {}, "reader": None,
+            "clarify_reader": None}
 
 
 # What the wrappers on Hermes's adapter and the pre_tool_call hook share. Hermes can load this file twice in one
@@ -880,6 +881,7 @@ _noted_lock = _state["lock"]
 _forwarded: set[str] = _state["forwarded"]
 _declined: dict = _state["declined"]
 _context_reader = None
+_clarify_context_reader = None
 
 
 def _local_class():
@@ -897,6 +899,8 @@ def _adopt_state(state) -> None:
     _forwarded, _declined = state["forwarded"], state["declined"]
     if state.get("reader") is None and _context_reader is not None:
         state["reader"] = _context_reader
+    if state.get("clarify_reader") is None and _clarify_context_reader is not None:
+        state["clarify_reader"] = _clarify_context_reader
 
 
 def _adopt() -> None:
@@ -907,12 +911,17 @@ def _adopt() -> None:
         _adopt_state(getattr(cls.__dict__.get("send_clarify"), STATE_ATTR, None))
 
 
-def set_context_reader(reader) -> None:
+def set_context_reader(reader, clarify_context_reader=None) -> None:
     """Register ``show_first.take_gateway_context`` so a clarify forwarded from a gateway producer turn (which never
-    streams interim assistant bubbles to the app) includes the explanation the bot wrote just before calling clarify."""
-    global _context_reader
+    streams interim assistant bubbles to the app) includes the explanation the bot wrote just before calling clarify.
+    ``clarify_context_reader`` (``show_first.take_clarify_context``) hands over the ``context`` argument of the bot's
+    clarify call, which then goes above the question instead of that prose."""
+    global _context_reader, _clarify_context_reader
     _context_reader = reader
     _adopt()
+    _clarify_context_reader = clarify_context_reader
+    if _state.get("clarify_reader") is None:
+        _state["clarify_reader"] = clarify_context_reader
     if _state.get("reader") is None:
         _state["reader"] = reader
 
@@ -1352,14 +1361,22 @@ def _forward_clarify(adapter, path, chat_id, question, choices, clarify_id, sess
     timeout = LONGEST if timeout <= 0 else min(timeout, LONGEST)
     where = kept[0]
     qtext = str(question or "")
-    reader = _state.get("reader") or _context_reader
-    if callable(reader):
+    # The card's wire params are Hermes's own contract (tui_gateway/contracts: no extra fields), so the bot's words go
+    # in the question text, above the question. Its clarify `context` argument wins over its earlier prose.
+    extra = ""
+    for reader, explicit in ((_state.get("clarify_reader") or _clarify_context_reader, True),
+                             (_state.get("reader") or _context_reader, False)):
+        if not callable(reader) or extra:
+            continue
         try:
             extra = str(reader(where["session_id"]) or "").strip()
-            if extra and extra not in qtext and len(extra) + 2 + len(qtext) <= 15500:
-                qtext = f"{extra}\n\n{qtext}" if qtext else extra
         except Exception:
-            pass
+            extra = ""
+        if extra and explicit:
+            extra = extra[:max(0, 15500 - len(qtext) - 2)].rstrip()
+    if extra and extra not in qtext and len(extra) + 2 + len(qtext) <= 15500:
+        qtext = f"{extra}\n\n{qtext}" if qtext else extra
+
     params = {"clarify_id": str(clarify_id), "question": qtext,
               "choices": [str(c) for c in choices] if choices else None,
               "multi_select": bool(getattr(pending, "multi_select", False))}
