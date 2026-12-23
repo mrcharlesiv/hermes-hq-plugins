@@ -255,6 +255,30 @@ class Store:
             return db.execute("delete from alerted where session = ? and profile = ? and at > ?",
                               (session, profile, now - ALERTED_KEEP)).rowcount > 0
 
+    def take_alerted_chat(self, session: str, profile: str, now: float) -> Iterable[str]:
+        """Claim each alerted segment of this chat, preserving the id its phone alert carried."""
+        # Yield the exact match before even looking at state.db: unavailable lineage must not cost this receipt.
+        if self.take_alerted(session, profile, now=now):
+            yield session
+        with closing(self._db()) as db:
+            candidates = [r[0] for r in db.execute(
+                "select session from alerted where profile = ? and at > ?", (profile, now - ALERTED_KEEP))]
+        if not candidates:
+            return
+        # Only on screen entry, only outstanding marks in this profile. No state-table scan, no lock wait, and
+        # no long-lived cache of a lineage that may still be growing. Live Activities keep their shorter walk.
+        lineage = Lineage(hops=Lineage.LIMIT, timeout=0)
+        source, ancestors = lineage.info(profile, session)
+        if source == "subagent":
+            return
+        for candidate in candidates:
+            related = candidate in ancestors
+            if not related:
+                source, parents = lineage.info(profile, candidate)
+                related = source != "subagent" and session in parents
+            if related and self.take_alerted(candidate, profile, now=now):
+                yield candidate
+
     def clear_viewing(self, device_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         with closing(self._db()) as db, db:
@@ -476,13 +500,13 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
     # like a settled approval; a device that doesn't know "read" only wakes for a moment.
     if session != "*" and profile != "*" and before != (session, profile):
         try:
-            if store.take_alerted(session, profile, now=at):
+            for alerted_session in store.take_alerted_chat(session, profile, now=at):
                 if submit is None:
                     reader = _readers.get(str(root))
                     if reader is None:
                         reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
                     submit = reader.submit
-                submit(Push("read", session=session, profile=profile, settled=True, skip=device_id))
+                submit(Push("read", session=alerted_session, profile=profile, settled=True, skip=device_id))
         except Exception as error:  # clearing elsewhere is a nicety: the report itself still counts
             log.info(f"{NAME} read push failed (%s)", type(error).__name__)
     return {"ok": True, "ttl": ttl}
@@ -2013,8 +2037,8 @@ class Lineage:
     HOPS = 4
     LIMIT = 256
 
-    def __init__(self, root: Callable[[], Path] = _hermes_root):
-        self.root = root
+    def __init__(self, root: Callable[[], Path] = _hermes_root, *, hops: int = HOPS, timeout: float = 1):
+        self.root, self.hops, self.timeout = root, hops, timeout
         self.known: dict = {}
 
     def path(self, profile: str) -> Path:
@@ -2033,14 +2057,14 @@ class Lineage:
         if not path.is_file():
             return nothing
         try:
-            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)) as db:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=self.timeout)) as db:
                 row = db.execute("SELECT source, parent_session_id FROM sessions WHERE id = ?", (session,)).fetchone()
                 if row is None:
                     return nothing  # not written yet: asked again next time
                 source, parent = row
                 ancestors = []
                 settled = not parent
-                while parent and len(ancestors) < self.HOPS:
+                while parent and len(ancestors) < self.hops:
                     up = db.execute("SELECT end_reason, parent_session_id FROM sessions WHERE id = ?", (parent,)).fetchone()
                     if up is None or up[0] != "compression":
                         break
