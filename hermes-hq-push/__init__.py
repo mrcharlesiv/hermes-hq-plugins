@@ -91,7 +91,7 @@ and what to do; clarify_context.py adds an optional ``context`` to clarify throu
 (operator consent: allow_tool_override), which the guard counts as shown and gateway_logins puts above the question.
 0.9.109: reading a chat clears outstanding reply alerts across its compression lineage, preserving each alert's
 session id in the silent read receipt. Exact matches need no state.db read; heartbeats do not repeat receipts.
-0.9.110: include recent read cutoffs in sealed alerts without changing the per-chat collapse id.
+0.9.109: include recent read cutoffs in sealed alerts without changing the per-chat collapse id.
 """
 import importlib.util
 import logging
