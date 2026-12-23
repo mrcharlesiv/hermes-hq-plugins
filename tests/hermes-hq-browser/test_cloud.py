@@ -6,9 +6,12 @@ uv run --no-project --with fastapi --with httpx --with websockets --with uvicorn
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 import test_browser as tb  # noqa: E402
@@ -16,6 +19,7 @@ from test_fleet import PORTS, Base, config  # noqa: E402
 
 KEY = "bu_" + "k" * 40
 SOCKET = "wss://fa7e6a94-8924-4de8-8b70-986aa28dded2.cdp.browser-use.com/devtools/browser/0b1c2d3e-aaaa-bbbb-cccc-0123456789ab"
+ZONED = SOCKET.replace(".cdp.", ".us-east-2a.cdp.") + "?token=fixture.A_b-123"
 
 
 class CloudChoiceTests(Base):
@@ -94,6 +98,66 @@ class CloudKeyTests(Base):
 
 
 class CloudBrowserTests(Base):
+    def test_zoned_socket_validation_on_both_sides(self):
+        agent, cdp = tb.load("agent"), tb.load("cdp")
+        for endpoint in (ZONED, ZONED.replace("2a.", "2c.")):
+            self.assertEqual(agent.endpoint(("cloud", endpoint)), endpoint)
+            self.assertTrue(cdp.usable(endpoint) and cdp.cloud(endpoint))
+        for bad in (ZONED.replace("2a.", "2a.extra."), ZONED.replace(".com/", ".com.evil/"),
+                    ZONED.replace("wss:", "ws:"), ZONED.replace("?token=", "?other="),
+                    ZONED + "&other=x", ZONED + "#fragment", ZONED + "\n", SOCKET + "?token="):
+            self.assertIsNone(agent.endpoint(("cloud", bad)))
+            self.assertFalse(cdp.usable(bad) or cdp.cloud(bad))
+
+    def test_zoned_cloud_handoff_and_return_are_chat_scoped(self):
+        hermes = tb.FakeHermesNew(self.root)
+        spool, agent = tb.plugin_modules()
+        dashboard = tb.load("dashboard/plugin_api")
+        agent._start = lambda: None
+        agent.HOLD_FOR = 0
+        agent.ASK_LIMIT = 5
+        agent.page_url = lambda endpoint: "https://example.test/page" if endpoint == ZONED else None
+        ask = {"reason": "Check the example page"}
+        owner = dict(task_id="task-1", session_id="chat-1")
+        error = {"error": "Open the page in your browser first, then ask the user to take over."}
+        self.assertEqual(json.loads(agent.ask_user(ask, **owner)), error)
+        self.assertFalse(list(spool.entries("asks")))
+
+        agent.before_tool(tool_name="browser_exec", **owner)
+        hermes.sessions["task-1"] = {"session_name": "hq_fixture", "bb_session_id": "fixture", "cdp_url": ZONED}
+        agent.after_tool(tool_name="browser_exec", **owner)
+        agent.tick()
+        self.assertEqual(json.loads(agent.ask_user(ask, task_id="task-2", session_id="chat-2")), error)
+        self.assertFalse(list(spool.entries("asks")))
+
+        steps = iter(("take", "release"))
+
+        def take_over_then_release(_):
+            [(_, marker)] = spool.entries("asks")
+            [(_, record)] = spool.entries("browsers")
+            self.assertTrue(spool.live(record))
+            self.assertEqual((marker["session_id"], marker["id"]), ("chat-1", record["id"]))
+            self.assertEqual(record["endpoint"], ZONED)
+            [row] = dashboard._listing(sessions=["chat-1"])["browsers"]
+            self.assertEqual((row["id"], row["ask"]), (record["id"], ask["reason"]))
+            self.assertNotIn("fixture.A_b-123", json.dumps(row))
+            self.assertEqual(dashboard._listing(sessions=["chat-2"])["browsers"], [])
+            control = spool.folder("control") / f"{record['id']}.json"
+            if next(steps) == "release":
+                self.assertEqual(row["control"], "person")
+                spool.remove(control)
+            else:
+                spool.write(control, {"state": "controlled", "epoch": 1, "expires_at": time.time() + 60})
+                self.assertEqual(agent.before_tool(tool_name="browser_exec", **owner)["action"], "block")
+
+        agent.time = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=take_over_then_release)
+        result = json.loads(agent.ask_user(ask, **owner))
+        self.assertEqual(result.get("status"), "handed_back", result)
+        self.assertEqual(result["url"], "https://example.test/page")
+        self.assertEqual(hermes.touched, ["task-1"])
+        self.assertFalse(list(spool.entries("asks")))
+        self.assertIsNone(agent.before_tool(tool_name="browser_exec", **owner))
+
     def test_only_a_browser_use_socket_or_a_local_browser_is_ever_connected_to(self):
         cdp = tb.load("cdp")
         self.assertTrue(cdp.usable(SOCKET) and cdp.cloud(SOCKET))
