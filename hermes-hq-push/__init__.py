@@ -379,10 +379,11 @@ def on_human_input_request(**kwargs):
     try:
         kind = str(kwargs.get("kind") or "")
         path = gateway_logins.socket_path(push.data_dir())
-        # [job-asks] A question in a job's Bot Chat turn that Hermes would refuse goes to the app's copy of the chat, in a
-        # unified gateway (this process serves the app too) as in a messaging-only one: alerted here, once, as a desktop
-        # prompt. In a standalone server nothing qualifies (no gateway adapter holds the chat), so it falls through.
-        if kind == "clarify" and gateway_logins.would_forward_clarify(path, str(kwargs.get("session_key") or "")):
+        # [job-asks] A question the app can answer is alerted here, once, as a desktop prompt: native viewer controls,
+        # or the producer bridge into the app's copy of the chat, in a unified gateway (this process serves the app too)
+        # as in a messaging-only one. In a standalone server nothing qualifies (no gateway adapter holds the chat).
+        if kind == "clarify" and gateway_logins.clarify_delivery(
+                path, str(kwargs.get("session_key") or "")) in ("viewer", "bridge"):
             kwargs = {**kwargs, "platform": "desktop"}
         elif not _serves_app_sessions():
             # [gateway-logins] A vault prompt in a gateway turn that goes to the app's copy of the chat (0.9.17).

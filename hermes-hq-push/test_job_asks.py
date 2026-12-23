@@ -554,6 +554,7 @@ def test_without_the_server_the_bot_is_told_at_once_to_ask_in_its_reply(gateway,
     with job_turn(monkeypatch):
         blocked = addon.pre_tool_call(tool_name="clarify", args={"question": "Which one?"})
         assert blocked and blocked["action"] == "block" and "reply" in blocked["message"]
+        gateway.admission["payload"] = {"text": "typed by the user"}
         with typed_turn(gateway.live):
             assert addon.pre_tool_call(tool_name="clarify", args={"question": "Which one?"}) is None
         assert addon.pre_tool_call(tool_name="terminal", args={"command": "ls"}) is None

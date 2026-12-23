@@ -1228,17 +1228,35 @@ def _take_note(key: str):
     return kept
 
 
+def clarify_delivery(path: Path, key: str) -> str:
+    """Use the adapter's delivery decision, not a viewer-turn origin label.
+
+    Native viewer turns (including Auto) already publish shared controls and reconnect snapshots; never make a
+    second question for them. Only a refused local question needs the producer bridge. Unknown, room, forwarded
+    and currently answerable chats stay with Hermes.
+    """
+    chat = chat_of(key)
+    if not chat or _viewer_can(chat, "session:respond") is not False:
+        return ""
+    adapter = _adapter_for(chat)
+    if adapter is None:
+        return ""
+    try:
+        if adapter._unanswerable_clarify(chat) is None:
+            return "viewer"
+    except Exception:
+        return ""
+    return "bridge" if "clarify" in bridge_kinds(path) else "unreachable"
+
+
 def clarify_unreachable(path: Path, key: str) -> str | None:
-    """``pre_tool_call`` for clarify: the message the bot gets instead when nobody can answer here and the app can't
-    be reached to show the question. None whenever the question can be shown (or isn't ours to judge)."""
-    if job_turn(key, "session:respond") is None or "clarify" in bridge_kinds(path):
-        return None
-    return CLARIFY_BLOCK
+    """Block only when the adapter would refuse and no app bridge can show the question."""
+    return CLARIFY_BLOCK if clarify_delivery(path, key) == "unreachable" else None
 
 
 def would_forward_clarify(path: Path, key: str) -> bool:
-    """``on_human_input_request`` for clarify: this question goes to the app (its "input" alert goes out)."""
-    return job_turn(key, "session:respond") is not None and "clarify" in bridge_kinds(path)
+    """A refused local question needs the app bridge, regardless of the viewer-turn ContextVar."""
+    return clarify_delivery(path, key) == "bridge"
 
 
 def _original(function):

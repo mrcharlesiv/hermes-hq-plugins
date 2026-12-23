@@ -1710,10 +1710,10 @@ class Dispatcher:
                 self.health.record("dropped:settled", "An approval was answered before its alert could be sent", len(self.retries) - len(kept))
                 self.retries = kept
                 heapq.heapify(self.retries)
-        if push.kind == "turnDone" and not only and not push.to and self.being_read(push):
-            # [viewing] The reply is on a screen in front of its person now: no device buzzes for it. Only replies:
-            # an approval, a question or a task still alerts everywhere, because a bot is waiting on it.
-            self.health.record("quiet:viewing", "A reply was already on screen on one of your devices, so no alert was sent")
+        question = push.kind == "input" and push.ask == "clarify" and not push.settled
+        if ((push.kind == "turnDone" and not only and not push.to) or question) and self.being_read(push):
+            # Quiet the card already on screen, including retries, but keep silent settlement updates.
+            self.health.record("quiet:viewing", "The chat was already on screen on one of your devices, so no alert was sent")
             return 0
         sent = 0
         for device in self.store.devices():
