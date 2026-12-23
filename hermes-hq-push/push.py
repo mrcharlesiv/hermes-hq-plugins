@@ -661,6 +661,8 @@ class Push:
     to: str = ""       # only this device (a Device Access wake-up goes to the phone the request is for)
     skip: str = ""     # [read] every device but this one (the one the chat was read on)
     queued: float = 0.0  # when the Dispatcher took it (its clock): a reply alert too late to matter isn't retried
+    question_closed: threading.Event | None = None  # shared by the worker and any per-device copies
+    question_deferred: bool = False
 
     def payload(self, previews: bool = True, account: str = "") -> dict:
         dispatch = {k: v for k, v in {
@@ -837,17 +839,46 @@ def input_push(kwargs: dict, profile: str, sender: str = "") -> Push | None:
                 profile=profile, sender=sender, text=str(detail or "")[:4000], ask=ask)
 
 
-def remember_input(sent: dict, push: Push, limit: int = 256) -> None:
-    sent[push.request] = push
-    while len(sent) > limit:
-        sent.pop(next(iter(sent)))
+_input_lock = threading.Lock()
 
 
-def settled_input(kwargs: dict, sent: dict[str, Push]) -> Push | None:
-    """``on_human_input_resolved`` (answered, skipped, timed out or withdrawn): withdraw the alert sent for it."""
-    push = sent.pop(str(kwargs.get("request_id") or ""), None)
-    if push is None:
-        return None
+def remember_input(sent: dict, push: Push, limit: int = 256) -> bool:
+    """Claim the request once. Keep only the id of a recently closed question to reject replay."""
+    with _input_lock:
+        if push.ask == "clarify":
+            if push.request in sent:
+                return False
+            push.question_closed = threading.Event()
+        sent[push.request] = push
+        while len(sent) > limit:
+            # Discard tombstones before live requests. Never re-alert a question we can no longer settle.
+            oldest = next((key for key, value in sent.items() if value is None), next(iter(sent)))
+            old = sent.pop(oldest)
+            if old and old.question_closed:
+                old.question_closed.set()
+        return True
+
+
+def settled_input(kwargs: dict, sent: dict[str, Push | None]) -> Push | None:
+    """Cancel at hook time: a queued alert or due retry can run before the worker sees the withdrawal."""
+    request = str(kwargs.get("request_id") or "")
+    with _input_lock:
+        push = sent.get(request)
+        if push is None:
+            # Resolution may race a slow viewer lookup. Never evict a live request for a tombstone.
+            if kwargs.get("kind") == "clarify" and request not in sent and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request):
+                if len(sent) >= 256:
+                    old = next((key for key, value in sent.items() if value is None), None)
+                    if old is None:
+                        return None
+                    del sent[old]
+                sent[request] = None
+            return None
+        if push.question_closed:
+            push.question_closed.set()
+            sent[request] = None
+        else:
+            del sent[request]
     return Push("input", session=push.session, request=push.request, session_key=push.session_key,
                 profile=push.profile, settled=True)
 
@@ -1705,15 +1736,25 @@ class Dispatcher:
         push.queued = push.queued or self.clock()
         if push.settled and self.retries:
             # Answered: a retry of its alert would only put back what this withdraws.
-            kept = [item for item in self.retries if item[5].request != push.request or item[5].settled]
+            kept = [item for item in self.retries if item[5].request != push.request or item[5].settled
+                    or (item[5].ask == "clarify" and (push.kind != "input" or item[5].profile != push.profile))]
             if len(kept) != len(self.retries):
                 self.health.record("dropped:settled", "An approval was answered before its alert could be sent", len(self.retries) - len(kept))
                 self.retries = kept
                 heapq.heapify(self.retries)
         question = push.kind == "input" and push.ask == "clarify" and not push.settled
-        if ((push.kind == "turnDone" and not only and not push.to) or question) and self.being_read(push):
-            # Quiet the card already on screen, including retries, but keep silent settlement updates.
-            self.health.record("quiet:viewing", "The chat was already on screen on one of your devices, so no alert was sent")
+        if question and push.question_closed and push.question_closed.is_set():
+            return 0
+        if question and self.being_read(push):
+            # Reuse the worker's timer, not a thread per question. A lease is not an answer.
+            # Preserve the target and attempt of a failed device; never re-alert successful peers.
+            heapq.heappush(self.retries, (self.clock() + 5.0, priority(push), next(self._seq), attempt, only, push))
+            if not push.question_deferred:
+                push.question_deferred = True
+                self.health.record("quiet:viewing", "Question deferred while the chat is on screen")
+            return 0
+        if push.kind == "turnDone" and not only and not push.to and self.being_read(push):
+            self.health.record("quiet:viewing", "A reply was already on screen on one of your devices, so no alert was sent")
             return 0
         sent = 0
         for device in self.store.devices():
@@ -1725,6 +1766,8 @@ class Dispatcher:
             # Registered before relay mode, without a key: the relay takes only sealed alerts.
             if isinstance(sender, Relay) and not device.seal:
                 continue
+            if question and push.question_closed and push.question_closed.is_set():
+                break
             sent += self._send(sender, device, push, attempt)
         if sent and push.kind == "turnDone" and push.session and not push.settled:
             try:  # [read] so the first device to show the chat can clear this alert from the others
@@ -1742,9 +1785,10 @@ class Dispatcher:
             all_rows = self.store.viewed(time.time())
             if not all_rows:
                 return False
-            if any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
+            # Desktop presence and historical views can quiet a reply, not a pending question.
+            if push.kind == "turnDone" and any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
                 return True
-            rows = [row for row in all_rows if row[2] == push.profile]
+            rows = [row for row in all_rows if row[2] == push.profile and row[1] != "*"]
             if not rows:
                 return False
             if any(row[1] == push.session for row in rows):

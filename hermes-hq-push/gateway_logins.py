@@ -1236,8 +1236,15 @@ def clarify_delivery(path: Path, key: str) -> str:
     and currently answerable chats stay with Hermes.
     """
     chat = chat_of(key)
-    if not chat or _viewer_can(chat, "session:respond") is not False:
+    if not chat:
         return ""
+    attached = _viewer_can(chat, "session:respond")
+    if attached is None:
+        return ""
+    if attached:
+        # A subscriber can answer even when its chat is off screen. Keep the native card;
+        # the dispatcher holds the one alert while a device actually shows the chat.
+        return "viewer"
     adapter = _adapter_for(chat)
     if adapter is None:
         return ""

@@ -392,8 +392,7 @@ def on_human_input_request(**kwargs):
             kwargs = {**kwargs, "platform": "desktop"}
         profile = _profile()
         item = push.input_push(_in_its_chat(kwargs, profile), profile, _sender(profile))
-        if item is not None:
-            push.remember_input(_sent_inputs, item)
+        if item is not None and push.remember_input(_sent_inputs, item):
             _dispatcher_for().submit(item)
     except Exception:
         log.debug("hermes-hq-push input hook failed", exc_info=True)

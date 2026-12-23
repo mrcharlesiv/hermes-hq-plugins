@@ -581,6 +581,20 @@ def test_with_the_server_the_question_is_not_blocked_and_the_phone_is_told(gatew
     assert len(sent) == 1 and sent[0].kind == "input" and sent[0].ask == "clarify" and sent[0].session == SESSION
 
 
+def test_attached_responder_keeps_the_native_question_and_one_alert(logins, gateway, app, listener, monkeypatch):
+    addon, sent = _addon(monkeypatch)
+    addon.gateway_logins._adapters.add(gateway.adapter)
+    app.open_chat()
+    gateway.live.watch("session:respond")
+    with job_turn(monkeypatch):
+        logins.note_clarify(gateway.path, BOT_CHAT)
+        from tools.human_input_hooks import _identity
+        addon.on_human_input_request(kind="clarify", request_id="q1", prompt="Which one?", **_identity())
+        _, result = ask(gateway.adapter)
+    assert result.success and app.frame("clarify", timeout=1) is None
+    assert len(sent) == 1 and sent[0].ask == "clarify"
+
+
 def test_a_question_before_the_turn_was_noted_keeps_hermess_own_path(logins, gateway, app, listener):
     app.open_chat()
     _, sent = ask(gateway.adapter)
@@ -743,7 +757,7 @@ def test_a_unified_gateway_leaves_a_question_a_viewer_can_answer_to_hermes(early
         addon.on_human_input_request(kind="clarify", request_id="q1", prompt="Which one?", **_identity())
         _, result = ask(early.adapter)
     assert result.success and app.frame("clarify", timeout=1) is None, "Hermes asks the viewer itself: no second card"
-    assert not sent, "and the phone isn't alerted for a question the chat's viewer sees"
+    assert len(sent) == 1 and sent[0].ask == "clarify", "a subscriber need not have the chat on screen"
 
 
 @pytest.mark.parametrize("wrapped_first", ["plain", "plugin"])
