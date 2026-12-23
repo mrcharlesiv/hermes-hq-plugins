@@ -203,8 +203,10 @@ def browser_of(info: dict | None) -> tuple[str, str] | None:
 
 LOCAL_CDP = ("ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:", "http://127.0.0.1:", "http://localhost:")
 # cdp.py's CLOUD (the dashboard side checks it again before it connects): a Browser Use cloud browser's socket.
-CLOUD = re.compile(r"^wss://[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.cdp\.browser-use\.com"
-                   r"/devtools/browser/[A-Za-z0-9-]{1,128}$")
+# Browser Use also issues zone-qualified sockets with a single opaque token.
+CLOUD = re.compile(r"^wss://[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                   r"(?:\.[a-z]{2}-[a-z]{3,12}-[0-9][a-z])?\.cdp\.browser-use\.com"
+                   r"/devtools/browser/[A-Za-z0-9-]{1,128}(?:\?token=[A-Za-z0-9._~%+=/-]{1,4096})?\Z")
 
 
 def exec_source() -> tuple[str, str] | None:
