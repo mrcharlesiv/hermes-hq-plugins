@@ -130,8 +130,11 @@ class ReplyCompaction(unittest.TestCase):
     def test_same_content_with_a_new_timestamp_is_new(self):
         self.reply()
         self.watcher.poll()
+        self.reply("Another answer.", at=self.NOW + 1)
+        self.watcher.poll()
         self.reset_events()
-        self.reply(at=self.NOW + 1)
+        # Not a copy (its time is its own) and not a repeat of the chat's last alert (ReplyWatcher.REPEAT_S).
+        self.reply(at=self.NOW + 2)
         self.assertEqual(self.watcher.poll(), 1)
 
     def test_same_content_and_timestamp_in_an_unrelated_session_is_new(self):

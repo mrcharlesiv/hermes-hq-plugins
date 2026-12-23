@@ -1232,9 +1232,18 @@ def reply_history_filter(db: sqlite3.Connection, cutoff: float) -> tuple[str, tu
     reject stale timestamps even if the originals were deleted. No timestamp column/value: legacy behavior.
     The age budget covers ReplyWatcher's entire pending window plus a minute for polling/scheduling.
     Apply this to Health and live-card endings too: replayed history did not finish a new turn.
+
+    A copy can also come back with a fresh timestamp (a kept-tail message that lost its time is stamped at the commit:
+    Hermes _insert_message_rows, and _carry_parent_timestamps only reads rows the archive just retired) or with its
+    text rewritten. What every copy keeps is the message's own id, `message_uid` (Hermes keeps it on every insert of an
+    already-stored message and on every column clone), so an earlier row of the chat with the same uid marks it too.
     """
-    if "timestamp" not in {row[1] for row in db.execute("PRAGMA table_info(messages)")}:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+    if "timestamp" not in columns:
         return "", ()
+    same = "old.content = m.content AND old.timestamp = m.timestamp"
+    if "message_uid" in columns:
+        same = f"({same}) OR (COALESCE(m.message_uid, '') != '' AND old.message_uid = m.message_uid)"
     sessions = "old.session_id = m.session_id"
     if "parent_session_id" in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}:
         # UNION (not UNION ALL) also terminates if a malformed lineage contains a cycle.
@@ -1247,8 +1256,38 @@ def reply_history_filter(db: sqlite3.Connection, cutoff: float) -> tuple[str, tu
     return f"""AND (typeof(m.timestamp) NOT IN ('integer', 'real') OR (
         m.timestamp >= ? AND NOT EXISTS (
             SELECT 1 FROM messages old WHERE {sessions} AND old.id < m.id
-            AND old.role = m.role AND old.content = m.content AND old.timestamp = m.timestamp
+            AND old.role = m.role AND ({same})
         )))""", (cutoff,)
+
+
+def chat_root(db: sqlite3.Connection, session: str, hops: int = 64) -> str:
+    """The first session of a chat that compaction carried on in new session rows (parents that ended with
+    `compression`); the session itself on a database without that lineage. Keys what a chat was last alerted."""
+    try:
+        for _ in range(hops):
+            row = db.execute("SELECT p.id FROM sessions s JOIN sessions p ON p.id = s.parent_session_id"
+                             " WHERE s.id = ? AND p.end_reason = 'compression'", (session,)).fetchone()
+            if not row or not row[0] or row[0] == session:
+                break
+            session = str(row[0])
+    except sqlite3.Error:
+        pass
+    return session
+
+
+def text_digest(text: str) -> str:
+    return hashlib.sha256(" ".join(str(text or "").split()).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def alert_log(push: "Push", outcome: str, reason: str = "", devices: int = 0) -> None:
+    """One INFO line per alert sent or skipped, metadata only: its category and kind, the chat as a hash, the length
+    of its text, and why it went nowhere. Never the words, the chat's id or the bot's name."""
+    category = ("update" if push.settled else "request" if priority(push) == 0
+                else "reply" if push.kind == "turnDone" else "other")
+    chat = hashlib.sha256(push.session.encode()).hexdigest()[:12] if push.session else "-"
+    tail = f"devices={devices}" if outcome == "sent" else f"reason={reason or 'none'}"
+    log.info(f"{NAME} alert %s category=%s kind=%s chat=%s len=%d %s",
+             outcome, category, push.kind, chat, len(push.text or ""), tail)
 
 
 # A reply that is only Hermes's "[SILENT]" (a bot that read a scheduled job's or another bot's message and has nothing
@@ -1527,6 +1566,13 @@ class ReplyWatcher:
 
     RECHECK_S = 600.0
     RECHECK_MAX = 256
+    # A reply that says word for word what the chat's last alert said, this soon after it, is not news: a background
+    # turn that ends by repeating the reply the person already read (the model after a compaction), or a copy of it
+    # that kept no identity. The chat shows it; the phone stays quiet. A short answer ("Done.") is said again for real
+    # often enough that it keeps alerting.
+    REPEAT_S = 3600.0
+    REPEAT_MIN_CHARS = 40
+    ALERTED_MAX = 512
 
     def __init__(self, root: Path, submit: Callable[[Push], None], sender: Callable[[str], str] = profile_sender,
                  health: Health | None = None, clock: Callable[[], float] = time.monotonic,
@@ -1537,6 +1583,8 @@ class ReplyWatcher:
         self.turn_ended = turn_ended
         self.seen: dict[Path, int] = {}
         self.open: dict[Path, dict[int, float]] = {}
+        # (profile, the chat's first session) -> (digest of the text its last alert said, when): see REPEAT_S.
+        self.alerted: dict[tuple[str, str], tuple[str, float]] = {}
 
     def databases(self) -> list[tuple[str, Path]]:
         found = [("default", self.root / "state.db")]
@@ -1586,6 +1634,7 @@ class ReplyWatcher:
                                if not silent_reply(content) and written_to_bot(db, session, row_id, content)}
                     cards = {row_id: card for row_id, session, content, _ in rows
                              if says_nothing(content) and (card := shown_alert(db, session, row_id))}
+                    roots = {session: chat_root(db, session) for session in {row[1] for row in rows}}
             except sqlite3.Error:
                 continue  # busy, or not a Hermes database yet: next pass
             for row_id, *_ in rows:
@@ -1610,13 +1659,27 @@ class ReplyWatcher:
             for row_id, session, content, source in sorted(rows):
                 card = cards.get(row_id, "")
                 if not card and (silent_reply(content) or (session in rooms and room_pass(content))):
+                    alert_log(Push("turnDone", session=session, profile=profile), "skipped", "silent")
                     continue
                 if row_id in to_bots:
+                    alert_log(Push("turnDone", session=session, profile=profile, text=str(content)), "skipped", "to-bot")
                     continue  # for another bot: nothing new for the owner (a reply to them in the same burst alerts)
                 last[session] = (card or without_closing_marker(str(content)), source)  # a burst: its last reply
+            wall = time.time()
             for session, (content, source) in last.items():
-                self.submit(Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
-                                 text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else ""))
+                item = Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
+                            text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else "")
+                key, digest = (profile, roots.get(session, session)), text_digest(content)
+                before = self.alerted.get(key)
+                if (before and before[0] == digest and 0 <= wall - before[1] < self.REPEAT_S
+                        and len(" ".join(str(content).split())) >= self.REPEAT_MIN_CHARS):
+                    alert_log(item, "skipped", "repeat")
+                    continue
+                self.alerted.pop(key, None)
+                self.alerted[key] = (digest, wall)
+                while len(self.alerted) > self.ALERTED_MAX:
+                    del self.alerted[next(iter(self.alerted))]
+                self.submit(item)
                 sent += 1
         return sent
 
@@ -1700,6 +1763,7 @@ class Dispatcher:
             # Goal and auto-continue loops end several turns back to back: one alert per burst.
             with self._lock:
                 if now - self.last_turn.get(push.session, -1e9) < self.debounce_s:
+                    alert_log(push, "skipped", "burst")
                     return
                 self.last_turn[push.session] = now
                 if len(self.last_turn) > 64:  # only sessions still inside their burst window matter
@@ -1732,6 +1796,7 @@ class Dispatcher:
         quiet_predecessor()  # one alert per event, even with dispatch-push still loaded beside this plugin
         sender = self.sender_factory()
         if sender is None:
+            alert_log(push, "skipped", "no-sender")
             return 0
         push.queued = push.queued or self.clock()
         if push.settled and self.retries:
@@ -1744,6 +1809,7 @@ class Dispatcher:
                 heapq.heapify(self.retries)
         question = push.kind == "input" and push.ask == "clarify" and not push.settled
         if question and push.question_closed and push.question_closed.is_set():
+            alert_log(push, "skipped", "settled")
             return 0
         if question and self.being_read(push):
             # Reuse the worker's timer, not a thread per question. A lease is not an answer.
@@ -1752,11 +1818,13 @@ class Dispatcher:
             if not push.question_deferred:
                 push.question_deferred = True
                 self.health.record("quiet:viewing", "Question deferred while the chat is on screen")
+                alert_log(push, "deferred", "viewing")
             return 0
         if push.kind == "turnDone" and not only and not push.to and self.being_read(push):
             self.health.record("quiet:viewing", "A reply was already on screen on one of your devices, so no alert was sent")
+            alert_log(push, "skipped", "viewing")
             return 0
-        sent = 0
+        sent = matched = 0
         for device in self.store.devices():
             if (device.topic != TOPIC or device.profile not in ("*", push.profile)
                     or not device.wants(push.kind) or (push.outside and not device.wants("outside"))
@@ -1768,7 +1836,12 @@ class Dispatcher:
                 continue
             if question and push.question_closed and push.question_closed.is_set():
                 break
+            matched += 1
             sent += self._send(sender, device, push, attempt)
+        if sent:
+            alert_log(push, "sent", devices=sent)
+        else:
+            alert_log(push, "skipped", "failed" if matched else "no-device")
         if sent and push.kind == "turnDone" and push.session and not push.settled:
             try:  # [read] so the first device to show the chat can clear this alert from the others
                 self.store.note_alerted(push.session, push.profile)
