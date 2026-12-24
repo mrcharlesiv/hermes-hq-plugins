@@ -14,6 +14,19 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.110, sealed replies carry the gateway send time and, where available, the message row id.
+Silent reads include the viewing time and last alerted row so a late read doesn't hide a newer reply in updated
+apps. Direct APNs reads opt out of offline storage. If a silent update never wakes another device, the next
+sealed alert can clear older replies for up to eight recently read chats. The add-on retains recent read
+markers (up to 128, used for one week). Replies still replace the previous banner for the same chat.
+Upgrade the plugin first or together with the app: older apps ignore the additional fields and still clear by
+chat, while updated apps leave unstamped replies in place until a local visit. No extra notification is sent.
+
+With version 0.9.109, reading a chat on one device clears its reply notifications on the others even after
+context compression changes the chat's session id. Each silent read receipt names the session id of the original
+alert, and all outstanding segments of that compression lineage are cleared. Exact-id clearing still works when
+the session database is unavailable; ordinary viewing heartbeats do not repeat the receipts.
+
 With version 0.9.108, `hermes-hq-push` also installs a runtime guard (`video_gen_guard.py`) that stops Hermes's `video_generate` tool schema builder from forcing a full plugin unload/reload on every turn when no `video_gen` provider is selected (0 or 2+ available backends, or an unregistered provider name); it steps aside automatically once upstream Hermes fixes it.
 
 With version 0.9.107, `hermes-hq-push` tracks its background workers process-wide and tears them down on `ctx.on_unload`, so plugin reloads and multi-profile gateways do not leak duplicate `hermes-hq-restart-guard`, `hermes-hq-push-live`, or `hermes-hq-push` daemon threads.

@@ -554,6 +554,7 @@ def test_without_the_server_the_bot_is_told_at_once_to_ask_in_its_reply(gateway,
     with job_turn(monkeypatch):
         blocked = addon.pre_tool_call(tool_name="clarify", args={"question": "Which one?"})
         assert blocked and blocked["action"] == "block" and "reply" in blocked["message"]
+        gateway.admission["payload"] = {"text": "typed by the user"}
         with typed_turn(gateway.live):
             assert addon.pre_tool_call(tool_name="clarify", args={"question": "Which one?"}) is None
         assert addon.pre_tool_call(tool_name="terminal", args={"command": "ls"}) is None
@@ -742,7 +743,7 @@ def test_a_unified_gateway_leaves_a_question_a_viewer_can_answer_to_hermes(early
         addon.on_human_input_request(kind="clarify", request_id="q1", prompt="Which one?", **_identity())
         _, result = ask(early.adapter)
     assert result.success and app.frame("clarify", timeout=1) is None, "Hermes asks the viewer itself: no second card"
-    assert not sent, "and the phone isn't alerted for a question the chat's viewer sees"
+    assert len(sent) == 1 and sent[0].ask == "clarify", "a subscriber need not have the chat on screen"
 
 
 @pytest.mark.parametrize("wrapped_first", ["plain", "plugin"])
@@ -815,8 +816,9 @@ def test_each_reason_a_question_isnt_sent_is_logged_once_without_its_content(log
         early.live.subscribers.clear()
     assert logins.job_turn("agent:otto:telegram:dm:12345", "session:respond") is None
     codes = " ".join(reasons(caplog))
-    for code in ("not_producer_turn", "viewer_can_respond", "not_local_chat"):
+    for code in ("viewer_can_respond", "not_local_chat"):
         assert code in codes, codes
+    assert "not_producer_turn" not in codes, "a native viewer path is not a failed delivery"
     # Hermes's send keeps its own refusal and says why: the turn's note says the app can't be reached to show it
     caplog.clear()
     clarify_id, result = ask(early.adapter, question=secret)

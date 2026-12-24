@@ -88,6 +88,12 @@ to completion and block events using the same delivery rules as kanban_create.
 0.9.108: video_gen_guard.py stops Hermes's ``video_generate`` dynamic schema builder from forcing a full
 plugin unload/reload on every turn when no ``video_gen`` provider is configured or multiple are available;
 steps aside automatically once upstream Hermes fixes it.
+0.9.109: reading a chat clears outstanding reply alerts across its compression lineage, preserving each alert's
+session id in the silent read receipt. Exact matches need no state.db read; heartbeats do not repeat receipts.
+0.9.110: include recent read cutoffs in sealed alerts without changing the per-chat collapse id.
+0.9.111: defer a question alert only while a device reports the chat on screen; cancel on resolution.
+0.9.112: a phone that registers ``prefetch`` gets ``content-available`` on reply, approval and question alerts, so it
+can read the chat before the alert is tapped. A reply's row is the ``messageId`` sealed alerts already carry.
 """
 import importlib.util
 import logging
@@ -378,10 +384,10 @@ def on_human_input_request(**kwargs):
     try:
         kind = str(kwargs.get("kind") or "")
         path = gateway_logins.socket_path(push.data_dir())
-        # [job-asks] A question in a job's Bot Chat turn that Hermes would refuse goes to the app's copy of the chat, in a
-        # unified gateway (this process serves the app too) as in a messaging-only one: alerted here, once, as a desktop
-        # prompt. In a standalone server nothing qualifies (no gateway adapter holds the chat), so it falls through.
-        if kind == "clarify" and gateway_logins.would_forward_clarify(path, str(kwargs.get("session_key") or "")):
+        # Delivery is either the canonical viewer controls (including Auto turns) or the legacy producer bridge.
+        # Both use the same request/settle hook and request id: never add another card or parallel alert path.
+        if kind == "clarify" and gateway_logins.clarify_delivery(
+                path, str(kwargs.get("session_key") or "")) in ("viewer", "bridge"):
             kwargs = {**kwargs, "platform": "desktop"}
         elif not _serves_app_sessions():
             # [gateway-logins] A vault prompt in a gateway turn that goes to the app's copy of the chat (0.9.17).
@@ -390,8 +396,7 @@ def on_human_input_request(**kwargs):
             kwargs = {**kwargs, "platform": "desktop"}
         profile = _profile()
         item = push.input_push(_in_its_chat(kwargs, profile), profile, _sender(profile))
-        if item is not None:
-            push.remember_input(_sent_inputs, item)
+        if item is not None and push.remember_input(_sent_inputs, item):
             _dispatcher_for().submit(item)
     except Exception:
         log.debug("hermes-hq-push input hook failed", exc_info=True)

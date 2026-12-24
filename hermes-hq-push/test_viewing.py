@@ -130,6 +130,35 @@ class Viewing(unittest.TestCase):
             self.sender.sent.clear()
             self.assertEqual(self.dispatcher.deliver(push.Push(kind, session="chat-a", profile="otto", request="r1")), 2, kind)
 
+    def test_desktop_presence_is_not_a_view_of_a_clarify_card(self):
+        for profile in ("*", "otto"):
+            push.set_viewing(self.root, "win-00001", "*", profile)
+            question = push.Push("input", ask="clarify", session="chat-a", profile="otto", request="q1")
+            self.assertEqual(self.dispatcher.deliver(question), 2)
+            # Question marks in ordinary final replies do not change their delivery contract.
+            reply = push.Push("turnDone", session="chat-a", profile="otto", text="Which one?")
+            self.assertEqual(self.dispatcher.deliver(reply), 0)
+
+    def test_only_a_live_chat_lease_can_silence_a_clarify_card_but_not_approval(self):
+        question = push.Push("input", ask="clarify", session="chat-a", profile="otto", request="q1")
+        approval = push.Push("approval", session="chat-a", profile="otto", request="a1")
+        push.set_viewing(self.root, "mac-00001", "chat-a", "otto")
+        self.assertEqual(self.dispatcher.deliver(question), 0)
+        self.assertEqual(self.dispatcher.deliver(approval), 2)
+        push.set_viewing(self.root, "mac-00001", "chat-a", "otto", ttl=45, now=1000)
+        self.assertEqual(self.dispatcher.deliver(question), 2)
+
+    def test_attached_responder_needs_a_viewing_check_not_a_second_card(self):
+        import gateway_logins as logins
+        from unittest.mock import patch
+        key = "agent:otto:local:dm:chat-a"
+        with patch.object(logins, "_adapter_for", return_value=object()), \
+                patch.object(logins, "_viewer_via", return_value=(True, "")) as viewer:
+            self.assertEqual(logins.clarify_delivery(self.root, key), "viewer")
+            self.assertFalse(logins.would_forward_clarify(self.root, key))
+            viewer.return_value = (None, "forwarded_peer")
+            self.assertEqual(logins.clarify_delivery(self.root, key), "")
+
     def test_wildcard_profile_with_specific_session_is_refused(self):
         with self.assertRaises(push.RouteError):
             push.set_viewing(self.root, "win-00001", "chat-a", "*")

@@ -275,6 +275,7 @@ class DeviceIn(BaseModel):
     previews: bool = True  # Settings › Notifications › Show Previews in the app
     seal: str = Field(default="", max_length=64)  # base64 AES-256 key: alerts to this device are sealed with it
     account: str = Field(default="", max_length=64)  # the app's opaque account tag, echoed in alerts
+    prefetch: bool = False  # the app reads a chat's history when its alert arrives
 
 
 class LogsIn(BaseModel):
@@ -486,7 +487,7 @@ def register_device(device_id: str, body: DeviceIn):
     try:
         device = push.registration(device_id, body.token, body.environment, body.topic, body.profile, body.kinds,
                                    body.previews, body.seal, body.account,
-                                   sealed_only=isinstance(push.sender_from_env(), push.Relay))
+                                   sealed_only=isinstance(push.sender_from_env(), push.Relay), prefetch=body.prefetch)
     except push.RouteError as error:
         raise HTTPException(error.status_code, error.detail) from None
     push.Store(push.data_dir() / "devices.db").upsert(device)

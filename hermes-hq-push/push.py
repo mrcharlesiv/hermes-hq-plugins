@@ -38,7 +38,7 @@ import threading
 import time
 import unicodedata
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
@@ -59,6 +59,7 @@ sys.modules[_steps_spec.name] = live_steps  # its dataclass looks its module up 
 _steps_spec.loader.exec_module(live_steps)
 
 KINDS = ("turnDone", "approval", "outside", "input", "task")
+PREFETCH_KINDS = ("turnDone", "approval", "input")  # alerts that may wake the app to read their chat
 TOPIC = "com.charlesmcdowell.dispatch"
 APPROVAL_CATEGORY = "DISPATCH_APPROVAL"
 CHOICES = ("once", "deny")
@@ -160,6 +161,7 @@ class Device:
     previews: bool = True  # the app's Settings › Notifications › Show Previews
     seal: str = ""     # base64 AES-256 key from the app: alerts to this device are sealed with it
     account: str = ""  # the app's opaque account tag, echoed in alerts so it knows which gateway sent them
+    prefetch: bool = False  # the app reads a chat's history when its alert arrives (content-available on alerts)
 
     def wants(self, kind: str) -> bool:
         if kind == "outside":  # opt-in: a registration from before 0.9 never asked for these
@@ -181,6 +183,8 @@ class Store:
             for column in ("seal", "account"):
                 if column not in columns:
                     db.execute(f"alter table devices add column {column} text not null default ''")
+            if "prefetch" not in columns:
+                db.execute("alter table devices add column prefetch integer not null default 0")
             # [live-steps] 0.9.22: a phone's Live Activities whose steps are pushed (one row per activity).
             db.execute("""create table if not exists live (
                 device_id text not null, activity_id text not null, token text not null, profile text not null,
@@ -198,6 +202,15 @@ class Store:
             # from the other devices; app issue 784).
             db.execute("""create table if not exists alerted (
                 session text not null, profile text not null, at real not null, primary key (session, profile))""")
+            if not any(row[1] == "message_id" for row in db.execute("pragma table_info(alerted)")):
+                try:
+                    db.execute("alter table alerted add column message_id integer not null default 0")
+                except sqlite3.OperationalError:  # another worker may have migrated concurrently
+                    if not any(row[1] == "message_id" for row in db.execute("pragma table_info(alerted)")):
+                        raise
+            db.execute("""create table if not exists reply_reads (
+                session text not null, profile text not null, at real not null, through_id integer not null,
+                primary key (session, profile))""")
             db.execute("create index if not exists live_session on live (session)")
             db.execute("create index if not exists live_profile on live (profile)")
 
@@ -209,9 +222,10 @@ class Store:
     def upsert(self, device: Device) -> None:
         with self._db() as db:
             db.execute("insert or replace into devices (device_id, token, environment, topic, profile, kinds, updated_at, previews,"
-                       " seal, account) values (?,?,?,?,?,?,?,?,?,?)",
+                       " seal, account, prefetch) values (?,?,?,?,?,?,?,?,?,?,?)",
                        (device.device_id, device.token, device.environment, device.topic, device.profile,
-                        json.dumps(device.kinds), time.time(), int(device.previews), device.seal, device.account))
+                        json.dumps(device.kinds), time.time(), int(device.previews), device.seal, device.account,
+                        int(device.prefetch)))
             # One row per APNs token: a reinstall mints a new device id for the same token.
             db.execute("delete from devices where token = ? and device_id != ?", (device.token, device.device_id))
 
@@ -243,17 +257,66 @@ class Store:
     # [read] A reply alert went out for this chat (note_alerted); the first device to show it afterwards takes the
     # mark (take_alerted), and the others are told to clear it. Marks older than ALERTED_KEEP no longer matter.
 
-    def note_alerted(self, session: str, profile: str, now: float | None = None) -> None:
+    def note_alerted(self, session: str, profile: str, now: float | None = None, message_id: int = 0) -> None:
         now = time.time() if now is None else now
         with closing(self._db()) as db, db:
             db.execute("delete from alerted where at <= ?", (now - ALERTED_KEEP,))
-            db.execute("insert or replace into alerted (session, profile, at) values (?,?,?)", (session, profile, now))
+            db.execute("insert into alerted (session, profile, at, message_id) values (?,?,?,?) "
+                       "on conflict(session,profile) do update set at=max(at,excluded.at), "
+                       "message_id=max(message_id,excluded.message_id)", (session, profile, now, message_id))
 
     def take_alerted(self, session: str, profile: str, now: float | None = None) -> bool:
-        now = time.time() if now is None else now
+        return self._claim(session, profile, time.time() if now is None else now) is not None
+
+    def _claim(self, session: str, profile: str, now: float) -> int | None:
+        # Claim exactly the last alerted row, not MAX(messages.id) observed later. A reply that raced this report
+        # must remain available for the next read. Zero means the old marker had no message id.
         with closing(self._db()) as db, db:
-            return db.execute("delete from alerted where session = ? and profile = ? and at > ?",
-                              (session, profile, now - ALERTED_KEEP)).rowcount > 0
+            db.execute("begin immediate")
+            row = db.execute("select message_id from alerted where session=? and profile=? and at>? and at<=?",
+                             (session, profile, now - ALERTED_KEEP, now)).fetchone()
+            if row is None:
+                return None
+            db.execute("delete from alerted where session=? and profile=?", (session, profile))
+            db.execute("insert or replace into reply_reads values (?,?,?,?)", (session, profile, now, row[0]))
+            db.execute("delete from reply_reads where at <= ? or rowid in "
+                       "(select rowid from reply_reads order by at desc, rowid desc limit -1 offset 128)",
+                       (now - ALERTED_KEEP,))
+            return row[0]
+
+    def recent_reads(self, profile: str, now: float | None = None) -> list[dict]:
+        now = time.time() if now is None else now
+        # Optional enrichment: never wait on a writer or disclose other bots to a scoped registration.
+        with closing(sqlite3.connect(self.path, timeout=0)) as db:
+            rows = db.execute("select session, profile, at, through_id from reply_reads "
+                              "where (? = '*' or profile = ?) and at > ? and at <= ? "
+                              "order by at desc, rowid desc limit 8", (profile, profile, now - ALERTED_KEEP, now))
+            return [{"session": s, "profile": p, "readUs": int(t * 1_000_000), **({"throughId": i} if i else {})}
+                    for s, p, t, i in rows]
+
+    def take_alerted_chat(self, session: str, profile: str, now: float) -> Iterable[tuple[str, int]]:
+        """Claim each alerted segment of this chat, preserving the id its phone alert carried."""
+        # Yield the exact match before even looking at state.db: unavailable lineage must not cost this receipt.
+        if (through := self._claim(session, profile, now)) is not None:
+            yield session, through
+        with closing(self._db()) as db:
+            candidates = [r[0] for r in db.execute(
+                "select session from alerted where profile = ? and at > ?", (profile, now - ALERTED_KEEP))]
+        if not candidates:
+            return
+        # Only on screen entry, only outstanding marks in this profile. No state-table scan, no lock wait, and
+        # no long-lived cache of a lineage that may still be growing. Live Activities keep their shorter walk.
+        lineage = Lineage(hops=Lineage.LIMIT, timeout=0)
+        source, ancestors = lineage.info(profile, session)
+        if source == "subagent":
+            return
+        for candidate in candidates:
+            related = candidate in ancestors
+            if not related:
+                source, parents = lineage.info(profile, candidate)
+                related = source != "subagent" and session in parents
+            if related and (through := self._claim(candidate, profile, now)) is not None:
+                yield candidate, through
 
     def clear_viewing(self, device_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -286,9 +349,10 @@ class Store:
 
     def devices(self) -> list[Device]:
         with self._db() as db:
-            rows = db.execute("select device_id, token, environment, topic, profile, kinds, previews, seal, account"
+            rows = db.execute("select device_id, token, environment, topic, profile, kinds, previews, seal, account, prefetch"
                               " from devices").fetchall()
-        return [Device(r[0], r[1], r[2], r[3], r[4], json.loads(r[5] or "{}"), bool(r[6]), r[7] or "", r[8] or "") for r in rows]
+        return [Device(r[0], r[1], r[2], r[3], r[4], json.loads(r[5] or "{}"), bool(r[6]), r[7] or "", r[8] or "", bool(r[9]))
+                for r in rows]
 
     def get(self, device_id: str) -> Device | None:
         return next((d for d in self.devices() if d.device_id == device_id), None)
@@ -363,7 +427,8 @@ def check_device_id(device_id: str) -> None:
 
 def registration(device_id: str, token: str, environment: str, topic: str,
                  profile: str = "*", kinds: dict | None = None, previews: bool = True,
-                 seal: str | None = None, account: str | None = None, sealed_only: bool = False) -> Device:
+                 seal: str | None = None, account: str | None = None, sealed_only: bool = False,
+                 prefetch: bool = False) -> Device:
     try:
         check_device_id(device_id)
         if (not re.fullmatch(r"[0-9a-f]{64,200}", token.lower()) or topic != TOPIC
@@ -381,7 +446,8 @@ def registration(device_id: str, token: str, environment: str, topic: str,
     # The tag is opaque; one that isn't the app's hash is dropped, not refused (alerts then carry none).
     tag = account.lower() if account and re.fullmatch(r"[0-9a-fA-F]{64}", account) else ""
     return Device(device_id, token.lower(), environment, topic, profile,
-                  {k: bool(v) for k, v in (kinds or {}).items() if k in KINDS}, previews is not False, seal or "", tag)
+                  {k: bool(v) for k, v in (kinds or {}).items() if k in KINDS}, previews is not False, seal or "", tag,
+                  prefetch is True)
 
 
 def remove_device(root: Path, device_id: str) -> dict:
@@ -468,21 +534,25 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
             or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl)):
         raise RouteError(400, "Invalid viewing report.")
     ttl = min(max(float(ttl), VIEWING_TTL[0]), VIEWING_TTL[1])
-    store = Store(root / "devices.db")
     at = time.time() if now is None else now
+    store = Store(root / "devices.db")
     before = store.set_viewing(device_id, session, profile, at + ttl, now=at)
     # [read] The chat just came on this screen (not a heartbeat of one already there) and a reply alert for it went
     # out unread: every other device takes that alert out of its Notification Center (app issue 784). Silent, sealed
     # like a settled approval; a device that doesn't know "read" only wakes for a moment.
     if session != "*" and profile != "*" and before != (session, profile):
         try:
-            if store.take_alerted(session, profile, now=at):
+            for alerted_session, through in store.take_alerted_chat(session, profile, now=at):
                 if submit is None:
                     reader = _readers.get(str(root))
                     if reader is None:
                         reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
                     submit = reader.submit
-                submit(Push("read", session=session, profile=profile, settled=True, skip=device_id))
+                try:
+                    submit(Push("read", session=alerted_session, profile=profile, settled=True,
+                                skip=device_id, read_us=int(at * 1_000_000), through_id=through))
+                except Exception as error:  # one segment must not prevent the others from being claimed
+                    log.info(f"{NAME} read push failed (%s)", type(error).__name__)
         except Exception as error:  # clearing elsewhere is a nicety: the report itself still counts
             log.info(f"{NAME} read push failed (%s)", type(error).__name__)
     return {"ok": True, "ttl": ttl}
@@ -703,6 +773,14 @@ class Push:
     queued: float = 0.0  # when the Dispatcher took it (its clock): a reply alert too late to matter isn't retried
     written: float = 0.0  # [viewing] a reply's: when its row was stored (epoch); a screen showing the chat then had it
 
+    sent_us: int = 0  # gateway wall clock, fixed across retries; never compare against the device clock
+    read_us: int = 0
+    message_id: int = 0  # messages.id from ReplyWatcher, scoped to this bot and segment
+    through_id: int = 0  # highest alerted row at viewing time
+    reads: list[dict] | None = None
+    question_closed: threading.Event | None = None  # shared by the worker and any per-device copies
+    question_deferred: bool = False
+
     @property
     def background(self) -> bool:
         return self.settled or self.kind == "tasks.changed"
@@ -743,11 +821,36 @@ class Push:
         """What one device gets: its payload and collapse id. Sealed for a device that gave a key, with a collapse id
         that still groups an alert's updates without naming its chat or request."""
         payload = self.payload(device.previews, device.account)
+        if device.prefetch and self.session and self.kind in PREFETCH_KINDS and not self.settled:
+            # Still an alert: iOS also wakes the app (when it can) to read the chat before it is tapped.
+            payload["aps"]["content-available"] = 1
         if not device.seal:
             return payload, self.collapse_id
         key = seal_key(device.seal)
+        # Preserve one banner per chat, including on older apps. Delivery identity belongs inside the seal.
         collapse = hmac.new(hashlib.sha256(b"dispatch-push collapse\n" + key).digest(), self.collapse_id.encode(),
                             hashlib.sha256).hexdigest()[:32]
+        if device.account and (self.sent_us or self.read_us or self.reads):
+            dispatch = dict(payload["dispatch"])
+            if self.sent_us:
+                dispatch["sentUs"] = self.sent_us
+                if self.message_id:
+                    dispatch["messageId"] = self.message_id
+            if self.read_us:
+                dispatch["readUs"] = self.read_us
+                if self.through_id:
+                    dispatch["throughId"] = self.through_id
+            marks = (self.reads or [])[:8] if not self.background else []
+            # Measure the actual outer box (including base64 and JSON overhead). Shed the oldest hints first,
+            # never the new alert or its actions. Leave headroom for relay reserialization.
+            while True:
+                candidate = {**dispatch, "reads": marks} if marks else dispatch
+                outer = sealed({**payload, "dispatch": candidate}, key)
+                if len(outer["seal"]["box"]) <= 3072 and len(json.dumps(outer).encode()) <= 3500:
+                    return outer, collapse
+                if not marks:
+                    break
+                marks = marks[:-1]
         return sealed(payload, key), collapse
 
 
@@ -779,6 +882,8 @@ def sealed(payload: dict, key: bytes, nonce: bytes | None = None) -> dict:
         aps = {"alert": dict(SEALED_ALERT), "mutable-content": 1, "sound": "default",
                "interruption-level": inner.get("interruption-level", "active"),
                "relevance-score": inner.get("relevance-score", 0.5)}
+        if inner.get("content-available"):
+            aps["content-available"] = 1
     else:
         aps = {"content-available": 1}
     return {"aps": aps, "seal": seal_box(payload, key, nonce)}
@@ -884,17 +989,46 @@ def input_push(kwargs: dict, profile: str, sender: str = "") -> Push | None:
                 profile=profile, sender=sender, text=str(detail or "")[:4000], ask=ask)
 
 
-def remember_input(sent: dict, push: Push, limit: int = 256) -> None:
-    sent[push.request] = push
-    while len(sent) > limit:
-        sent.pop(next(iter(sent)))
+_input_lock = threading.Lock()
 
 
-def settled_input(kwargs: dict, sent: dict[str, Push]) -> Push | None:
-    """``on_human_input_resolved`` (answered, skipped, timed out or withdrawn): withdraw the alert sent for it."""
-    push = sent.pop(str(kwargs.get("request_id") or ""), None)
-    if push is None:
-        return None
+def remember_input(sent: dict, push: Push, limit: int = 256) -> bool:
+    """Claim the request once. Keep only the id of a recently closed question to reject replay."""
+    with _input_lock:
+        if push.ask == "clarify":
+            if push.request in sent:
+                return False
+            push.question_closed = threading.Event()
+        sent[push.request] = push
+        while len(sent) > limit:
+            # Discard tombstones before live requests. Never re-alert a question we can no longer settle.
+            oldest = next((key for key, value in sent.items() if value is None), next(iter(sent)))
+            old = sent.pop(oldest)
+            if old and old.question_closed:
+                old.question_closed.set()
+        return True
+
+
+def settled_input(kwargs: dict, sent: dict[str, Push | None]) -> Push | None:
+    """Cancel at hook time: a queued alert or due retry can run before the worker sees the withdrawal."""
+    request = str(kwargs.get("request_id") or "")
+    with _input_lock:
+        push = sent.get(request)
+        if push is None:
+            # Resolution may race a slow viewer lookup. Never evict a live request for a tombstone.
+            if kwargs.get("kind") == "clarify" and request not in sent and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request):
+                if len(sent) >= 256:
+                    old = next((key for key, value in sent.items() if value is None), None)
+                    if old is None:
+                        return None
+                    del sent[old]
+                sent[request] = None
+            return None
+        if push.question_closed:
+            push.question_closed.set()
+            sent[request] = None
+        else:
+            del sent[request]
     return Push("input", session=push.session, request=push.request, session_key=push.session_key,
                 profile=push.profile, settled=True)
 
@@ -989,9 +1123,12 @@ class DirectAPNs:
 
     def send(self, device: Device, push: Push) -> None:
         payload, collapse = push.for_device(device)
-        status, reason, stderr = self._post(device.environment, device.token, [
-            f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.background else 'alert'}",
-            f"apns-priority: {5 if push.background else 10}", f"apns-collapse-id: {collapse}"], payload)
+        headers = [f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.background else 'alert'}",
+                   f"apns-priority: {5 if push.background else 10}", f"apns-collapse-id: {collapse}"]
+        if push.kind == "read" and push.settled:
+            # Don't queue an offline wake. iOS may still delay an accepted push; the sealed cutoff is authoritative.
+            headers.append("apns-expiration: 0")
+        status, reason, stderr = self._post(device.environment, device.token, headers, payload)
         if status == "200":
             return
         if status == "410" or reason in ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"):
@@ -1061,6 +1198,7 @@ class Relay:
                 or parsed.password is not None or any(c.isspace() or ord(c) < 32 for c in url)):
             raise ValueError("Relay URL must use HTTPS with a host and no user info.")
         self.url, self.key = url.rstrip("/"), key
+        self.no_wake = False
 
     def body(self, device: Device, push: Push) -> dict:
         payload, collapse = push.for_device(device)
@@ -1068,8 +1206,18 @@ class Relay:
                 "pushType": "background" if push.background else "alert", "collapseId": collapse, "payload": payload}
 
     def send(self, device: Device, push: Push) -> None:
-        response = self._post(self.body(device, push))
+        body = self.body(device, push)
+        wakes = not push.background and "content-available" in body["payload"]["aps"]
+        if wakes and self.no_wake:
+            del body["payload"]["aps"]["content-available"]
+        response = self._post(body)
         status = response.status_code
+        if wakes and not self.no_wake and status in (400, 422):
+            # A relay that takes no content-available with an alert: the alert matters more than the early read.
+            del body["payload"]["aps"]["content-available"]
+            response = self._post(body)
+            status = response.status_code
+            self.no_wake = 200 <= status < 300
         if status == 410:
             raise Gone("relay")
         if 200 <= status < 300:
@@ -1706,7 +1854,7 @@ class ReplyWatcher:
             for session, (content, source, row_id) in last.items():
                 item = Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
                             text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else "",
-                            written=stamps.get(row_id, 0.0))
+                            written=stamps.get(row_id, 0.0), message_id=row_id)
                 key, digest = (profile, roots.get(session, session)), text_digest(content)
                 before = self.alerted.get(key)
                 if (before and before[0] == digest and 0 <= wall - before[1] < self.REPEAT_S
@@ -1903,15 +2051,27 @@ class Dispatcher:
         push.queued = push.queued or self.clock()
         if push.settled and self.retries:
             # Answered: a retry of its alert would only put back what this withdraws.
-            kept = [item for item in self.retries if item[5].request != push.request or item[5].settled]
+            kept = [item for item in self.retries if item[5].request != push.request or item[5].settled
+                    or (item[5].ask == "clarify" and (push.kind != "input" or item[5].profile != push.profile))]
             if len(kept) != len(self.retries):
                 self.health.record("dropped:settled", "An approval was answered before its alert could be sent", len(self.retries) - len(kept))
                 self.retries = kept
                 heapq.heapify(self.retries)
+        question = push.kind == "input" and push.ask == "clarify" and not push.settled
+        if question and push.question_closed and push.question_closed.is_set():
+            alert_log(push, "skipped", "settled")
+            return 0
+        if question and self.being_read(push):
+            # Reuse the worker's timer, not a thread per question. A lease is not an answer.
+            # Preserve the target and attempt of a failed device; never re-alert successful peers.
+            heapq.heappush(self.retries, (self.clock() + 5.0, priority(push), next(self._seq), attempt, only, push))
+            if not push.question_deferred:
+                push.question_deferred = True
+                self.health.record("quiet:viewing", "Question deferred while the chat is on screen")
+                alert_log(push, "deferred", "viewing")
+            return 0
         if push.kind == "turnDone" and not only and not push.to and self.being_read(push):
-            # [viewing] The reply is on a screen in front of its person now: no device buzzes for it. Only replies:
-            # an approval, a question or a task still alerts everywhere, because a bot is waiting on it.
-            self.health.record("quiet:viewing", "A reply was already on screen on one of your devices, so no alert was sent")
+            self.health.record("quiet:viewing", "The chat was already on screen on one of your devices, so no alert was sent")
             alert_log(push, "skipped", "viewing")
             return 0
         sent = matched = 0
@@ -1928,14 +2088,28 @@ class Dispatcher:
             if isinstance(sender, Relay) and not device.seal:
                 continue
             matched += 1
-            sent += self._send(sender, device, push, attempt)
+            if push.kind == "turnDone" and not push.background and not push.sent_us:
+                push.sent_us = time.time_ns() // 1_000
+            reads = None
+            if device.account and device.seal and not push.background:
+                try:
+                    reads = self.store.recent_reads(device.profile) or None
+                except Exception as error:
+                    log.info(f"{NAME} recent reads unavailable (%s)", type(error).__name__)
+            event = replace(push, reads=reads) if reads or push.reads else push
+            if question and push.question_closed and push.question_closed.is_set():
+                if not sent:
+                    alert_log(push, "skipped", "settled")
+                    return 0
+                break
+            sent += self._send(sender, device, event, attempt)
         if sent:
             alert_log(push, "sent", devices=sent)
         else:
             alert_log(push, "skipped", "failed" if matched else "no-device")
         if sent and push.kind == "turnDone" and push.session and not push.settled:
             try:  # [read] so the first device to show the chat can clear this alert from the others
-                self.store.note_alerted(push.session, push.profile)
+                self.store.note_alerted(push.session, push.profile, message_id=push.message_id)
             except Exception as error:
                 log.info(f"{NAME} alerted mark failed (%s)", type(error).__name__)
         return sent
@@ -1949,13 +2123,14 @@ class Dispatcher:
             return False
         try:
             all_rows = self.store.viewed(time.time())
-            if push.written:
+            if push.kind == "turnDone" and push.written:
                 all_rows += self.store.shown_since(push.written - SHOWN_SLACK)
             if not all_rows:
                 return False
-            if any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
+            # Desktop presence and historical views can quiet a reply, not a pending question.
+            if push.kind == "turnDone" and any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
                 return True
-            rows = [row for row in all_rows if row[2] == push.profile]
+            rows = [row for row in all_rows if row[2] == push.profile and row[1] != "*"]
             if not rows:
                 return False
             if any(row[1] == push.session for row in rows):
@@ -2040,8 +2215,8 @@ class Lineage:
     HOPS = 4
     LIMIT = 256
 
-    def __init__(self, root: Callable[[], Path] = _hermes_root):
-        self.root = root
+    def __init__(self, root: Callable[[], Path] = _hermes_root, *, hops: int = HOPS, timeout: float = 1):
+        self.root, self.hops, self.timeout = root, hops, timeout
         self.known: dict = {}
 
     def path(self, profile: str) -> Path:
@@ -2060,14 +2235,14 @@ class Lineage:
         if not path.is_file():
             return nothing
         try:
-            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)) as db:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=self.timeout)) as db:
                 row = db.execute("SELECT source, parent_session_id FROM sessions WHERE id = ?", (session,)).fetchone()
                 if row is None:
                     return nothing  # not written yet: asked again next time
                 source, parent = row
                 ancestors = []
                 settled = not parent
-                while parent and len(ancestors) < self.HOPS:
+                while parent and len(ancestors) < self.hops:
                     up = db.execute("SELECT end_reason, parent_session_id FROM sessions WHERE id = ?", (parent,)).fetchone()
                     if up is None or up[0] != "compression":
                         break
