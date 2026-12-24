@@ -7,6 +7,7 @@ own ``SessionAuthority.authorize`` and whose chats carry Hermes's own ``SessionE
 Run from this folder with a Hermes checkout's python: ``<hermes venv>/bin/python -m pytest -q test_watch_api.py``.
 """
 import asyncio
+import dataclasses
 import importlib.util
 import json
 import threading
@@ -48,6 +49,11 @@ class Authority:
         self.retiring = self.retired = False
         self.epoch = 7
         self.db = SimpleNamespace(get_session=lambda sid: None)
+        self.persistence = SimpleNamespace(
+            scope=SimpleNamespace(profile_dir=Path(profile_id)), sessions=SimpleNamespace(get=lambda sid: None),
+            # Hermes's steer asks for the chat's goal first (no goal here), from 0.23 of late December.
+            state_meta=SimpleNamespace(get=lambda key: None), lineage=SimpleNamespace(tip=lambda sid: sid),
+            bindings=SimpleNamespace(receipt=lambda sid: SimpleNamespace(current_target=sid)))
         self.runner = None
         self.state = {}            # sid -> (generation, "idle" | "running")
         self.submits = []          # (actor, Submission)
@@ -244,6 +250,57 @@ def test_a_check_that_raises_is_a_failed_check(watch, monkeypatch):
     monkeypatch.setitem(sys.modules, "gateway.session_events", None)   # import fails
     assert watch.probe(refresh=True)["features"]["events_poll"] is False
     assert watch.probe()["checks"]["events"] is False
+
+
+# The names the routes pass to (or read from) Hermes's contract classes, in the order the constructors take them.
+_KNOWN = {"SessionActor": ("subject", "profile_id", "capabilities", "transport_id"),
+          "SessionRef": ("profile_id", "session_id"),
+          "Submission": ("request_id", "ref", "payload", "intent")}
+
+
+def _contract_with(watch, monkeypatch, name, fields):
+    """The contract check's verdict when Hermes's class ``name`` is a dataclass of ``fields``."""
+    from gateway import session_contract
+    monkeypatch.setattr(session_contract, name, dataclasses.make_dataclass(name, fields, frozen=True))
+    return watch.probe(refresh=True)["checks"]["contract"]
+
+
+def _required(*names):
+    return [(name, object) for name in names]
+
+
+def _defaulted(name, **spec):
+    return (name, object, dataclasses.field(**(spec or {"default": None})))
+
+
+@pytest.mark.parametrize("name", sorted(_KNOWN))
+@pytest.mark.parametrize("added", [
+    [],
+    [_defaulted("added")],
+    [_defaulted("added", default_factory=list), _defaulted("more", default=None, kw_only=True)],
+], ids=["as_known", "one_default", "factory_and_keyword_only"])
+def test_the_contract_takes_fields_hermes_added_with_a_default(watch, monkeypatch, name, added):
+    """Hermes 0.23 of 17 Dec added ``Submission.interrupt_admission_id: str | None = None``."""
+    assert _contract_with(watch, monkeypatch, name, _required(*_KNOWN[name]) + added) is True
+
+
+@pytest.mark.parametrize("name", sorted(_KNOWN))
+@pytest.mark.parametrize("change", [
+    lambda known: _required(*known, "added"),
+    lambda known: _required(*known) + [("added", object, dataclasses.field(kw_only=True))],
+    lambda known: _required(*known) + [("added", object, dataclasses.field(init=False))],
+    lambda known: _required(*known) + [("added", dataclasses.InitVar[object])],
+    lambda known: _required(*known[:-1]),
+    lambda known: _required(*known[:-1], "renamed"),
+    lambda known: _required(known[1], known[0], *known[2:]),
+    lambda known: [_defaulted("added", default=None, kw_only=True), *_required(*known)],
+    lambda known: _required(*known[:-1]) + _required("added") + [_defaulted(known[-1])],
+    lambda known: _required(*known[:-1]) + [(known[-1], object, dataclasses.field(kw_only=True))],
+], ids=["required", "required_keyword_only", "unset_outside_init", "required_init_only", "missing", "renamed",
+        "reordered", "added_first", "moved_back", "keyword_only_known"])
+def test_the_contract_refuses_what_it_cannot_build(watch, monkeypatch, name, change):
+    assert _contract_with(watch, monkeypatch, name, change(_KNOWN[name])) is False
+    assert watch.probe()["features"]["send"] is False
 
 
 # ---------------------------------------------------------------------------------------------------------------------

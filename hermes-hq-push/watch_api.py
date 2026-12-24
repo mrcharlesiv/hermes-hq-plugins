@@ -137,6 +137,20 @@ def _fields(cls):
     return [field.name for field in dataclasses.fields(cls)]
 
 
+def _takes(cls, *names):
+    """``cls`` is still built from ``names``, in this order, as positional arguments, and every field or argument
+    Hermes added after them has a default. One of ``names`` gone, renamed or moved, or a new required one, fails."""
+    fields = dataclasses.fields(cls)
+    params = list(inspect.signature(cls).parameters.values())
+    known, added = params[:len(names)], params[len(names):]
+    return ([field.name for field in fields[:len(names)]] == list(names)
+            and [p.name for p in known] == list(names)
+            and all(p.kind is p.POSITIONAL_OR_KEYWORD for p in known)
+            and all(p.default is not p.empty for p in added)
+            and all(f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING
+                    for f in fields[len(names):]))
+
+
 def _checks():
     """{name: bool} for each internal this module calls. Each check imports lazily and never raises."""
     found = {}
@@ -153,9 +167,10 @@ def _checks():
 
     def contract():
         from gateway.session_contract import AdmissionReceipt, SessionActor, SessionHandle, SessionRef, Submission
-        return (_fields(SessionActor) == ["subject", "profile_id", "capabilities", "transport_id"]
-                and _fields(SessionRef) == ["profile_id", "session_id"]
-                and _fields(Submission) == ["request_id", "ref", "payload", "intent"]
+        # ``Submission.interrupt_admission_id`` (17 Dec) stays unset: a watch's send never interrupts a turn.
+        return (_takes(SessionActor, "subject", "profile_id", "capabilities", "transport_id")
+                and _takes(SessionRef, "profile_id", "session_id")
+                and _takes(Submission, "request_id", "ref", "payload", "intent")
                 and {"admission_id", "sequence", "status", "execution_generation"} <= set(_fields(AdmissionReceipt))
                 and {"execution_generation", "execution_state"} <= set(_fields(SessionHandle)))
 
