@@ -14,6 +14,13 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.111, usage widgets work for Claude logins that may chat but may not ask for their usage, such as a
+one-year `claude setup-token`. Every Claude reply says how full the plan is; the plugin keeps that number per login and
+fills the gauge from it, in every app connected to the gateway. The first number appears after that login's next reply.
+When a provider has no number, updated apps say why (a rejected key, a provider that can't be reached, or one that
+doesn't report limits). Only percentages and reset times are stored, never a token or message. Restart Hermes after
+updating.
+
 With version 0.9.109, sealed replies carry the gateway send time and, where available, the message row id.
 Silent reads include the viewing time and last alerted row so a late read doesn't hide a newer reply in updated
 apps. Direct APNs reads opt out of offline storage. If a silent update never wakes another device, the next
