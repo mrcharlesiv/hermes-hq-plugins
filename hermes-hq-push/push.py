@@ -38,7 +38,7 @@ import threading
 import time
 import unicodedata
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
@@ -509,6 +509,13 @@ SHOWN_KEEP = 660.0
 SHOWN_SLACK = 5.0
 ALERTED_KEEP = 7 * 86400.0    # [read] how long a chat's unread alert is remembered for clearing elsewhere
 _readers: dict = sys.__dict__.setdefault("_hermes_hq_push_readers", {})  # [read] this process's Dispatcher per data folder, for the silent "read" pushes
+
+
+def _shared() -> dict:
+    """[reload] What has to outlive a plugin reload, kept on ``sys`` like ``_readers`` (a reload runs this file again
+    as a new module): the task-sync workers, so a reload never starts a second one, and the pushes a stopped
+    Dispatcher had taken but not sent, so the next Dispatcher on the same store sends them."""
+    return sys.__dict__.setdefault("_hermes_hq_push_shared", {"lock": threading.Lock(), "task_syncs": {}, "backlog": {}})
 
 
 def _note_shown(db: sqlite3.Connection, device_id: str, session: str, profile: str, until: float) -> None:
@@ -1184,7 +1191,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.108"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.113"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
@@ -1934,6 +1941,8 @@ class TasksSync:
 
     def __init__(self, path: Path, submit: Callable, clock: Callable = time.time, delay: float = 3):
         self.path, self.submit, self.clock, self.delay = Path(path), submit, clock, delay
+        self.thread: threading.Thread | None = None
+        self._stop = threading.Event()
 
     def tick(self) -> bool:
         if not self.path.is_file():
@@ -1960,30 +1969,67 @@ class TasksSync:
             return True
 
     def run(self) -> None:
-        while True:
+        while not self._stop.is_set():
             try:
                 self.tick()
             except Exception as error:
                 log.info(f"{NAME} tasks sync deferred (%s)", type(error).__name__)
-            time.sleep(1)
+            self._stop.wait(1)
+
+    def close(self, timeout: float = 0.0) -> None:
+        """Stop the worker (plugin unload / reload). A revision it had not sent stays pending in tasks.db, where
+        the next worker finds it."""
+        self._stop.set()
+        thread = self.thread
+        if timeout > 0 and thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
 
 
-_task_syncs: dict[str, TasksSync] = {}
-_task_sync_lock = threading.Lock()
+TASKS_THREAD = "hq-tasks-sync"
+_task_syncs: dict = _shared()["task_syncs"]  # [reload] this process's worker per data folder, whatever loaded it
 
 
 def watch_tasks(root: Path, submit: Callable | None = None) -> None:
-    """Start once per process; the database coalesces across all profile processes."""
-    with _task_sync_lock:
-        key = str(Path(root).resolve())
-        if key in _task_syncs:
+    """Start once per process, however many times the plugin is loaded (a reload, several profiles); the database
+    coalesces across all profile processes. ``stop_tasks`` ends it when the plugin unloads."""
+    key = str(Path(root).resolve())
+    with _shared()["lock"]:
+        current = _task_syncs.get(key)
+        stop, thread = getattr(current, "_stop", None), getattr(current, "thread", None)
+        if current is not None and stop is not None and not stop.is_set() and thread is not None and thread.is_alive():
             return
         if submit is None:
             dispatcher = Dispatcher(Store(Path(root) / "devices.db"))
             submit = dispatcher.submit
         worker = TasksSync(Path(root) / "tasks.db", submit)
         _task_syncs[key] = worker
-        threading.Thread(target=worker.run, name="hq-tasks-sync", daemon=True).start()
+        worker.thread = threading.Thread(target=worker.run, name=TASKS_THREAD, daemon=True)
+        worker.thread.start()
+
+
+def stop_tasks(root: Path | None = None, timeout: float = 0.0) -> int:
+    """Plugin unload: stop the task-sync worker of ``root`` (every one when None). Returns how many it stopped."""
+    with _shared()["lock"]:
+        keys = list(_task_syncs) if root is None else [str(Path(root).resolve())]
+        workers = [worker for worker in (_task_syncs.pop(key, None) for key in keys) if worker is not None]
+    for worker in workers:
+        close = getattr(worker, "close", None)
+        if callable(close):
+            close(timeout)
+    return len(workers)
+
+
+# [reload] A stopped Dispatcher leaves what it had taken but not sent (its queue, its retries, a question held while
+# its chat is on screen) for the next one on the same store: at most this many, for this long. A reload takes a
+# moment; anything older than this was left by a plugin that never came back.
+BACKLOG_MAX = 256
+BACKLOG_KEEP = 300.0
+
+
+def backlog_waiting(path: Path) -> bool:
+    """Whether a stopped Dispatcher on this devices.db left pushes for the next one (``Dispatcher.adopt``)."""
+    with _shared()["lock"]:
+        return bool(_shared()["backlog"].get(str(Path(path).resolve())))
 
 
 class Dispatcher:
@@ -2003,10 +2049,18 @@ class Dispatcher:
         self._lock = threading.Lock()
         self._seq = itertools.count()
         self._stop = threading.Event()
+        self._leaving = threading.Lock()
+        try:
+            self.key = str(Path(store.path).resolve())  # [reload] names this store in the backlog
+        except Exception:
+            self.key = ""
 
     def submit(self, push: Push | None) -> bool:
-        if push is None or self._stop.is_set():
+        if push is None:
             return False
+        if self._stop.is_set():
+            # [reload] Handed to a Dispatcher that was stopped a moment ago: the next one on this store sends it.
+            return self._leave([(0.0, 0, "", push)])
         now = self.clock()
         if push.kind == "turnDone":
             # Goal and auto-continue loops end several turns back to back: one alert per burst.
@@ -2024,14 +2078,20 @@ class Dispatcher:
             log.warning(f"{NAME} queue full; dropping %s", push.kind)
             self.health.record("dropped:queue", f"Queue full; a {push.kind} alert was dropped")
             return False
+        self._start()
+        if self._stop.is_set():
+            self._hand_over(retries=False)  # stopped as this was queued: no thread of ours will take it
+        return True
+
+    def _start(self) -> None:
         with self._lock:
             if not self._stop.is_set() and (self.thread is None or not self.thread.is_alive()):
                 self.thread = threading.Thread(target=self._run, name=NAME, daemon=True)
                 self.thread.start()
-        return True
 
     def close(self, timeout: float = 0.0) -> None:
-        """Stop the delivery thread cleanly (plugin unload / reload)."""
+        """Stop the delivery thread cleanly (plugin unload / reload). What it had taken but not sent is left for the
+        next Dispatcher on this store (``adopt``); the push being sent as it stops is finished first."""
         self._stop.set()
         try:
             self.queue.put_nowait((-1, next(self._seq), _STOP))
@@ -2039,8 +2099,80 @@ class Dispatcher:
             pass
         with self._lock:
             thread = self.thread
-        if timeout > 0 and thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        if thread is None or not thread.is_alive():
+            self._hand_over()  # no delivery thread to do it on its way out
+        elif timeout > 0 and thread is not threading.current_thread():
             thread.join(timeout)
+
+    def _hand_over(self, retries: bool = True) -> None:
+        """[reload] Move the queue (and, from the delivery thread or once it is gone, the retries) to the backlog."""
+        with self._leaving:
+            left = []
+            while True:
+                try:
+                    item = self.queue.get_nowait()[2]
+                except queue.Empty:
+                    break
+                if item is not None and item is not _STOP:
+                    left.append((0.0, 0, "", item))
+            if retries:
+                now = self.clock()
+                while self.retries:
+                    due, _, _, attempt, device_id, push = heapq.heappop(self.retries)
+                    left.append((max(0.0, due - now), attempt, device_id, push))
+            self._leave(left)
+
+    def _leave(self, left: list) -> bool:
+        """[reload] Put (wait, attempt, device id, push) rows in this store's backlog. The pushes go as plain fields:
+        the next Dispatcher may come from a newer copy of this file, with its own Push class."""
+        if not left or not self.key:
+            return False
+        at = time.monotonic()
+        rows = [(at, wait, attempt, device_id, {f.name: getattr(push, f.name) for f in fields(push)})
+                for wait, attempt, device_id, push in left]
+        with _shared()["lock"]:
+            kept = _shared()["backlog"].setdefault(self.key, [])
+            kept.extend(rows)
+            dropped = len(kept) - BACKLOG_MAX
+            if dropped > 0:
+                del kept[:dropped]
+        if dropped > 0:
+            self.health.record("dropped:reload", "Alerts waiting across a plugin reload were dropped: too many", dropped)
+        return True
+
+    def adopt(self) -> bool:
+        """[reload] Start sending what a stopped Dispatcher on this store left behind; True when something waited.
+        Called when the plugin registers again; any later submit picks the backlog up as well."""
+        if self._stop.is_set() or not self.key or not backlog_waiting(self.key):
+            return False
+        try:
+            self.queue.put_nowait((-1, next(self._seq), None))  # wakes the delivery thread; it takes the backlog
+        except queue.Full:
+            pass
+        self._start()
+        return True
+
+    def _take_backlog(self) -> int:
+        """[reload] On the delivery thread: the backlog becomes this Dispatcher's retries, due as they were."""
+        if not self.key:
+            return 0
+        with _shared()["lock"]:
+            rows = _shared()["backlog"].pop(self.key, None)
+        if not rows:
+            return 0
+        names, now, at_now, taken = {f.name for f in fields(Push)}, self.clock(), time.monotonic(), 0
+        for at, wait, attempt, device_id, plain in rows:
+            waited = at_now - at
+            if waited > BACKLOG_KEEP:
+                self.health.record("dropped:reload", "An alert waiting across a plugin reload was dropped: too late")
+                continue
+            push = Push(**{name: value for name, value in plain.items() if name in names})
+            heapq.heappush(self.retries, (now + max(0.0, wait - waited), priority(push), next(self._seq),
+                                          attempt, device_id, push))
+            taken += 1
+        if taken:
+            log.info(f"{NAME} took over %d alert(s) queued before a plugin reload", taken)
+        return taken
 
     def deliver(self, push: Push, attempt: int = 0, only: str = "") -> int:
         quiet_predecessor()  # one alert per event, even with dispatch-push still loaded beside this plugin
@@ -2181,20 +2313,29 @@ class Dispatcher:
         return sent
 
     def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                wait = max(0.0, self.retries[0][0] - self.clock()) if self.retries else None
+        try:
+            while not self._stop.is_set():
                 try:
-                    push = self.queue.get(timeout=wait)[2]
-                except queue.Empty:
-                    push = None
-                if push is _STOP or self._stop.is_set():
-                    break
-                if push is not None:
-                    self.deliver(push)
-                self.retry_due()
-            except Exception:
-                log.warning(f"{NAME} delivery pass failed", exc_info=True)
+                    self._take_backlog()
+                    wait = max(0.0, self.retries[0][0] - self.clock()) if self.retries else None
+                    try:
+                        push = self.queue.get(timeout=wait)[2]
+                    except queue.Empty:
+                        push = None
+                    if push is _STOP:
+                        break
+                    if self._stop.is_set():
+                        if push is not None:  # taken off the queue as the stop came: it goes with the rest
+                            self._leave([(0.0, 0, "", push)])
+                        break
+                    if push is not None:
+                        self.deliver(push)
+                    self.retry_due()
+                except Exception:
+                    log.warning(f"{NAME} delivery pass failed", exc_info=True)
+        finally:
+            if self._stop.is_set():
+                self._hand_over()
 
 
 # ---------------------------------------------------------------------------

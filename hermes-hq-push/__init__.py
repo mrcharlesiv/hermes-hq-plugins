@@ -94,6 +94,9 @@ session id in the silent read receipt. Exact matches need no state.db read; hear
 0.9.111: defer a question alert only while a device reports the chat on screen; cancel on resolution.
 0.9.112: a phone that registers ``prefetch`` gets ``content-available`` on reply, approval and question alerts, so it
 can read the chat before the alert is tapped. A reply's row is the ``messageId`` sealed alerts already carry.
+0.9.113: the two lines of releases above joined (0.9.105 to 0.9.108 name different changes on each). The task-sync
+worker is one per process and stops on ``ctx.on_unload`` with the other workers; the pushes a stopped Dispatcher had
+taken but not sent, and the alerts still open, pass to the copy of the plugin that registers after a reload.
 """
 import importlib.util
 import logging
@@ -276,6 +279,31 @@ def _live():
         return current
 
 
+def _carry_key() -> str:
+    """[reload] Names this profile's copy of the plugin across a reload."""
+    return f"{push.data_dir().resolve()}|{_profile()}"
+
+
+def _tasks_changed(item):
+    """[reload] Task sync's way to the Dispatcher of the moment, never one a reload has stopped."""
+    return _dispatcher_for().submit(item)
+
+
+def _resume(rt: dict) -> None:
+    """[reload] Registering again after an unload: take back the alerts still open (so an answer after the reload
+    withdraws the alert sent before it) and send what the stopped Dispatcher had queued."""
+    try:
+        with rt["lock"]:
+            kept = rt.get("carried", {}).pop(_carry_key(), None)
+        for name, target in (("approvals", _sent_approvals), ("inputs", _sent_inputs), ("browser", _sent_browser_asks)):
+            for key, value in ((kept or {}).get(name) or {}).items():
+                target.setdefault(key, value)
+        if push.backlog_waiting(push.data_dir() / "devices.db"):
+            _dispatcher_for().adopt()
+    except Exception:
+        log.debug("hermes-hq-push: nothing resumed after the reload", exc_info=True)
+
+
 def _unload(owner: object) -> None:
     """Stop module-local workers and tear down shared threads once the last registered profile unloads."""
     global _dispatcher, _live_feed
@@ -283,14 +311,29 @@ def _unload(owner: object) -> None:
     local_live, _live_feed = _live_feed, None
     to_close = [item for item in (local_live, local_dispatcher) if item is not None]
     rt = _runtime()
+    last = False
     with rt["lock"]:
         if owner in rt["owners"]:
             rt["owners"].discard(owner)
             if not rt["owners"]:
+                last = True
                 to_close.extend(rt["live_feeds"].values())
                 to_close.extend(rt["dispatchers"].values())
                 rt["live_feeds"].clear()
                 rt["dispatchers"].clear()
+    try:
+        # [reload] The alerts still open go to the copy of this file that registers next (_resume).
+        kept = {"approvals": dict(_sent_approvals), "inputs": dict(_sent_inputs), "browser": dict(_sent_browser_asks)}
+        if any(kept.values()):
+            with rt["lock"]:
+                rt.setdefault("carried", {})[_carry_key()] = kept
+    except Exception:
+        log.debug("hermes-hq-push: open alerts not kept for the reload", exc_info=True)
+    if last:
+        try:
+            push.stop_tasks()  # [reload] before the Dispatcher it feeds; an unsent revision stays pending in tasks.db
+        except Exception:
+            log.debug("hermes-hq-push: tasks sync stop failed", exc_info=True)
     for item in to_close:
         close = getattr(item, "close", None)
         if callable(close):
@@ -1187,6 +1230,7 @@ def register(ctx):
         with rt["lock"]:
             rt["owners"].add(owner)
         on_unload(lambda o=owner: _unload(o))
+        _resume(rt)
     else:
         _guard_owner = None
     clarify_context.register(ctx)
@@ -1226,4 +1270,4 @@ def register(ctx):
     _onepassword_allow()
     _serve_warmup()
     _tasks_prep_job()
-    push.watch_tasks(push.data_dir(), submit=_dispatcher_for().submit)
+    push.watch_tasks(push.data_dir(), submit=_tasks_changed)

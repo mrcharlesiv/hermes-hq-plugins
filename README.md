@@ -14,6 +14,10 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.113, a plugin reload keeps one task-sync worker and stops it with the other background workers.
+Alerts that were queued, being retried or held for a chat on screen when the reload came are sent by the plugin
+that loads next, and a question or approval asked before the reload is still withdrawn when it is answered after it.
+
 With version 0.9.110, sealed replies carry the gateway send time and, where available, the message row id.
 Silent reads include the viewing time and last alerted row so a late read doesn't hide a newer reply in updated
 apps. Direct APNs reads opt out of offline storage. If a silent update never wakes another device, the next
