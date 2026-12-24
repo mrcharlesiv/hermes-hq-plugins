@@ -89,6 +89,7 @@ _STATUS = {
     "storage_unavailable": 503, "runtime_retired": 503, "send_timeout": 504,
     # phase 2: a question or approval no longer waiting, or answered with something it doesn't take
     "ask_gone": 410, "already_answered": 409, "invalid_choice": 400, "wrong_kind": 400, "command_too_long": 422,
+    "jobs_need_iphone": 422,
 }
 
 router = APIRouter(prefix="/watch/v1")
@@ -1287,12 +1288,111 @@ def ask_view(prompt):
         view = {"id": ask_id, "kind": "approval", "command": _text(command, ASK_COMMAND_MAX), "whole_command": whole,
                 "description": _text(description, 1000), "summary": _summary(command or description),
                 "choices": choices, "edit": "edit" in prompt}
+        if isinstance(prompt.get("approval_kind"), str):   # Hermes's own word for a card that is not a command
+            view["approval_kind"] = prompt["approval_kind"][:40]
+        jobs = _job_names(prompt)
+        if jobs:
+            # A schedule card: allowing it means choosing which jobs to save (Hermes refuses an allow that names
+            # none), and the watch has no such choice. It may only be denied there, like a command cut short.
+            view["choices"] = [choice for choice in choices if choice == "deny"]
+            view["jobs"] = jobs
+            if not view["choices"]:
+                return None
     else:
         return None
     timeout = prompt.get("timeout_s")
     if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
         view["timeout_s"] = timeout
     return view
+
+
+def _job_names(prompt):
+    """The jobs a schedule card lists (``PendingControls``: ``jobs`` = index, name, summary), names only; ``[]`` for
+    every other prompt."""
+    jobs = prompt.get("jobs") if isinstance(prompt, dict) else None
+    if not isinstance(jobs, (list, tuple)):
+        return []
+    return [{"index": job.get("index"), "name": _text(job.get("name") if isinstance(job.get("name"), str) else "", 200)}
+            for job in jobs[:50] if isinstance(job, dict)]
+
+
+# A question asked in a turn the iPhone (or the Mac app) sent with ``clarify_batch`` does not wait in
+# ``PendingControls``: Hermes sends the turn's whole clarify call, one question or several, as ONE server request
+# ``clarify`` on the chat's stream (gateway/session_clarify_batch.py), answered per question with ``clarify.lock``
+# (gateway/session_clarify_lock.py -> ``session_server_requests.lock_answer``). The watch reads such a request one
+# question at a time, in order, as ordinary question rows (id ``<request id>:<question id>``), and its answer is that
+# same lock under Hermes's own rule for who may settle a request (``may_settle``: the request went out on this
+# authority's stream for this chat, the caller holds ``session:respond`` and is attached). The lock that answers the
+# last question settles the request, and Hermes takes the card off every other screen.
+
+def _open_requests(live, sid):
+    try:
+        from gateway.session_server_requests import open_requests
+    except Exception:
+        return []
+    events = getattr(live, "event_stream", None)
+    if events is None:
+        return []
+    try:
+        return list(open_requests(events, sid))
+    except Exception as exc:
+        log.warning("hermes-hq-push: watch asks could not read open requests: %s", type(exc).__name__)
+        return []
+
+
+def _batch_questions(entry):
+    """``(request id, [question dicts], {qid: locked answer})`` of one open clarify batch, or None."""
+    if not isinstance(entry, dict) or entry.get("method") != "clarify":
+        return None
+    request_id, params = entry.get("id"), entry.get("params")
+    questions = params.get("questions") if isinstance(params, dict) else None
+    if not isinstance(request_id, str) or not isinstance(questions, list):
+        return None
+    questions = [q for q in questions if isinstance(q, dict) and isinstance(q.get("qid"), str) and q["qid"]]
+    locked = params.get("answers") if isinstance(params.get("answers"), dict) else {}
+    return (request_id, questions, locked) if questions else None
+
+
+def batch_views(requests):
+    """Open clarify batches as the watch reads them: for each, the first question nobody has answered yet."""
+    views = []
+    for entry in requests:
+        batch = _batch_questions(entry)
+        if batch is None:
+            continue
+        request_id, questions, locked = batch
+        for index, question in enumerate(questions):
+            if question["qid"] in locked:
+                continue
+            ask_id = f"{request_id}:{question['qid']}"
+            if not _ASK_ID.match(ask_id):
+                break
+            choices = [_text(choice, ASK_CHOICE_MAX) for choice in question.get("choices") or []
+                       if isinstance(choice, str) and choice.strip()]
+            views.append({"id": ask_id, "kind": "question",
+                          "question": _text(question.get("question"), ASK_QUESTION_MAX), "choices": choices,
+                          "multi_select": bool(question.get("multi_select")) and bool(choices), "allows_text": True,
+                          "batch": {"index": index + 1, "of": len(questions)}})
+            break
+    return views
+
+
+def _answer_batch(authority, actor, live, sid, ask_id, answer):
+    """Lock one answer of an open clarify batch. True: locked. None: no such question waits (any more)."""
+    request_id, _, question_id = ask_id.partition(":")
+    if not request_id.startswith("srq-") or not question_id:
+        return None
+    waiting = next((batch for batch in map(_batch_questions, _open_requests(live, sid))
+                    if batch is not None and batch[0] == request_id), None)
+    if waiting is None or question_id in waiting[2] or question_id not in [q["qid"] for q in waiting[1]]:
+        return None
+    from gateway.session_server_requests import lock_answer, may_settle
+    try:
+        remaining = lock_answer(request_id, question_id, answer,
+                                session_ok=lambda session_id, events: may_settle(authority, actor, session_id, events))
+    except ValueError:
+        return None
+    return None if remaining is None else True
 
 
 def _ask_answer_in(body):
@@ -1363,8 +1463,9 @@ async def asks(request: Request, session: str = "", bot: str = "", profile: str 
         handle = await authority.resolve(actor, ref)
         working = handle.execution_state == "running"
         prompts = authority.sessions[sid].controls.snapshot(sid, handle.execution_generation) if working else ()
+        batches = batch_views(_open_requests(authority.sessions[sid], sid)) if working else []
     return {"ok": True, "session_id": sid, "working": working,
-            "asks": [view for view in map(ask_view, prompts) if view is not None]}
+            "asks": [view for view in map(ask_view, prompts) if view is not None] + batches}
 
 
 @asks_router.post("/asks/{ask_id}")
@@ -1389,6 +1490,16 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
         ref = await _authorize(authority, actor, sid, "session:read")
         snapshot = await authority.attach(actor, ref, history=False)   # the prompts only, as /v1/runs does
         try:
+            if ask_id.startswith("srq-"):
+                # One question of a clarify batch (a turn sent with ``clarify_batch``): Hermes's own ``clarify.lock``.
+                if kind != "clarify":
+                    raise WatchError("wrong_kind")
+                sid = ref.session_id
+                if _answer_batch(authority, actor, authority.sessions.get(sid), sid, ask_id, response["answer"]) is None:
+                    return _settled(key, digest)
+                answer = {"ok": True, "status": "resolved", "id": ask_id, "kind": "question"}
+                _answered_put(key, digest, answer)
+                return answer
             prompt = next((p for p in snapshot.prompts if isinstance(p, dict) and p.get("prompt_id") == ask_id), None)
             if prompt is None:
                 return _settled(key, digest)
@@ -1400,6 +1511,8 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
                 command = prompt.get("command") if isinstance(prompt.get("command"), str) else ""
                 if response["choice"] != "deny" and len(command) > ASK_COMMAND_MAX:
                     raise WatchError("command_too_long")   # the watch never showed all of it
+                if response["choice"] != "deny" and _job_names(prompt):
+                    raise WatchError("jobs_need_iphone")   # which jobs to save is chosen on the iPhone
             try:
                 result = await authority.respond(actor, ref, prompt.get("execution_generation"), ask_id, response,
                                                  kind=kind)

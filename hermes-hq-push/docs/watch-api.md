@@ -228,7 +228,17 @@ waiting, or no turn running, is an empty list.
 ```
 
 - A question's `choices` may be empty (an open question). `allows_text` is always `true`: the person may answer in
-  their own words. With `multi_select`, send the picked choices joined with `", "`, as the iPhone does.
+  their own words. With `multi_select`, send the picked choices as a JSON array in the string
+  (`"[\"Friday\",\"Sunday\"]"`), as the iPhone does: Hermes reads any other text as one typed answer.
+- A question asked in a turn the iPhone or the Mac sent (`clarify_batch`) waits as one request for the whole
+  clarify call, one question or several. It is listed one question at a time, in order, with the id
+  `<request id>:<question id>` and `"batch": {"index": 1, "of": 3}`. Answer it like any question: the answer is
+  Hermes's own `clarify.lock` under its own rule for who may settle (`may_settle`). The next question is listed after
+  it, and the answer to the last one settles the request, so the card goes from the iPhone and the Mac too
+  (`request.cancel`). A question somebody already answered is 410 `ask_gone`.
+- A card that is not a command carries Hermes's own `approval_kind` (`schedule`, `schedule_edit`...). A schedule card
+  that lists several jobs carries `jobs` (`[{"index", "name"}]`) and its `choices` is only `["deny"]`: allowing it
+  means choosing which jobs to save, which the watch cannot show. Allowing it anyway is 422 `jobs_need_iphone`.
 - An approval's `choices` are the ones Hermes offers for it, in this order. `session` and `always` are missing where
   Hermes doesn't offer them (for example for a file edit, `edit: true`, which offers only `once` and `deny`).
 - `summary` is the command's first line, at most 140 characters, for a card's title.
