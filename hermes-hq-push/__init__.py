@@ -81,11 +81,19 @@ question or approval, since Hermes refuses those there too when no viewer holds 
 so supporting apps withdraw that task's delivered alerts on every device (push.settle_task).
 0.9.107: every task revision (add, edit, done, delete, from the app or a bot) sends a coalesced silent tasks.changed push to
 all registered devices, so task lists and due reminders refresh everywhere (tasks-sync.md).
+0.9.106: card_stamping.py links cards created by a chat's Kanban CLI commands to that chat and subscribes it
+to completion and block events using the same delivery rules as kanban_create.
+0.9.107: process-global lifecycle and ``ctx.on_unload`` teardown for background threads (``restart_guard``,
+``LiveFeed``, ``Dispatcher``) so plugin reloads and multi-profile loads never leak permanent daemon threads.
+0.9.108: video_gen_guard.py stops Hermes's ``video_generate`` dynamic schema builder from forcing a full
+plugin unload/reload on every turn when no ``video_gen`` provider is configured or multiple are available;
+steps aside automatically once upstream Hermes fixes it.
 """
 import importlib.util
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location("hermes_hq_push_core", Path(__file__).with_name("push.py"))
@@ -95,6 +103,9 @@ _spec.loader.exec_module(push)
 _guard_spec = importlib.util.spec_from_file_location("hermes_hq_push_restart_guard", Path(__file__).with_name("restart_guard.py"))
 restart_guard = importlib.util.module_from_spec(_guard_spec)
 _guard_spec.loader.exec_module(restart_guard)
+_video_guard_spec = importlib.util.spec_from_file_location("hermes_hq_push_video_gen_guard", Path(__file__).with_name("video_gen_guard.py"))
+video_gen_guard = importlib.util.module_from_spec(_video_guard_spec)
+_video_guard_spec.loader.exec_module(video_gen_guard)
 _own_spec = importlib.util.spec_from_file_location("hermes_hq_push_own_chats", Path(__file__).with_name("own_chats.py"))
 own_chats = importlib.util.module_from_spec(_own_spec)
 _own_spec.loader.exec_module(own_chats)
@@ -125,6 +136,10 @@ _media_spec.loader.exec_module(cron_media)
 _access_spec = importlib.util.spec_from_file_location("hermes_hq_device_access", Path(__file__).with_name("device_access.py"))
 device_access = importlib.util.module_from_spec(_access_spec)
 _access_spec.loader.exec_module(device_access)
+_stamp_spec = importlib.util.spec_from_file_location("hermes_hq_push_card_stamping", Path(__file__).with_name("card_stamping.py"))
+card_stamping = importlib.util.module_from_spec(_stamp_spec)
+sys.modules[_stamp_spec.name] = card_stamping
+_stamp_spec.loader.exec_module(card_stamping)
 _show_spec = importlib.util.spec_from_file_location("hermes_hq_push_show_first", Path(__file__).with_name("show_first.py"))
 show_first = importlib.util.module_from_spec(_show_spec)
 _show_spec.loader.exec_module(show_first)
@@ -199,8 +214,18 @@ else:
 log = logging.getLogger(push.NAME)
 _dispatcher = None
 _live_feed = None
+_guard_owner = None
 _sent_approvals: dict = {}
 _sent_inputs: dict = {}
+_RUNTIME_ATTR = "_hermes_hq_push_runtime"
+
+
+def _runtime() -> dict:
+    """Process-global holder on ``sys`` so reloads and multi-profile loads share one Dispatcher/LiveFeed per store."""
+    return sys.__dict__.setdefault(
+        _RUNTIME_ATTR,
+        {"lock": threading.Lock(), "owners": set(), "dispatchers": {}, "live_feeds": {}},
+    )
 
 
 def _profile() -> str:
@@ -215,18 +240,62 @@ _sender = push.profile_sender
 
 
 def _dispatcher_for():
-    global _dispatcher
-    if _dispatcher is None:
-        _dispatcher = push.Dispatcher(push.Store(push.data_dir() / "devices.db"))
-    return _dispatcher
+    if _dispatcher is not None:
+        return _dispatcher
+    root = push.data_dir().resolve()
+    key = str(root)
+    rt = _runtime()
+    with rt["lock"]:
+        current = rt["dispatchers"].get(key)
+        stop = getattr(current, "_stop", None)
+        if current is None or (stop is not None and stop.is_set()):
+            current = push.Dispatcher(push.Store(root / "devices.db"))
+            rt["dispatchers"][key] = current
+        return current
 
 
 def _live():
     """[live-steps] This process's LiveFeed; its store opens on its own thread, at the first step."""
-    global _live_feed
-    if _live_feed is None:
-        _live_feed = push.LiveFeed(lambda: push.Store(push.data_dir() / "devices.db"))
-    return _live_feed
+    if _live_feed is not None:
+        return _live_feed
+    root = push.data_dir().resolve()
+    key = str(root)
+    rt = _runtime()
+    with rt["lock"]:
+        current = rt["live_feeds"].get(key)
+        stop = getattr(current, "_stop", None)
+        if current is None or (stop is not None and stop.is_set()):
+            current = push.LiveFeed(lambda r=root: push.Store(r / "devices.db"))
+            rt["live_feeds"][key] = current
+        return current
+
+
+def _unload(owner: object) -> None:
+    """Stop module-local workers and tear down shared threads once the last registered profile unloads."""
+    global _dispatcher, _live_feed
+    local_dispatcher, _dispatcher = _dispatcher, None
+    local_live, _live_feed = _live_feed, None
+    to_close = [item for item in (local_live, local_dispatcher) if item is not None]
+    rt = _runtime()
+    with rt["lock"]:
+        if owner in rt["owners"]:
+            rt["owners"].discard(owner)
+            if not rt["owners"]:
+                to_close.extend(rt["live_feeds"].values())
+                to_close.extend(rt["dispatchers"].values())
+                rt["live_feeds"].clear()
+                rt["dispatchers"].clear()
+    for item in to_close:
+        close = getattr(item, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                log.debug("hermes-hq-push: unload close failed", exc_info=True)
+    try:
+        restart_guard.stop(owner)
+    except Exception:
+        log.debug("hermes-hq-push: restart guard stop failed", exc_info=True)
 
 
 def _serves_app_sessions() -> bool:
@@ -757,9 +826,16 @@ def _goals_veto(tool_name, session_id):
 def _restart_guard():
     try:
         from hermes_constants import get_default_hermes_root
-        restart_guard.start(get_default_hermes_root(), push.data_dir())
+        restart_guard.start(get_default_hermes_root(), push.data_dir(), owner=_guard_owner)
     except Exception:
         log.debug("hermes-hq-push: restart guard not started", exc_info=True)
+
+
+def _video_gen_guard():
+    try:
+        log.info("hermes-hq-push: video_gen reload guard %s", video_gen_guard.install())
+    except Exception:
+        log.debug("hermes-hq-push: video_gen reload guard not installed", exc_info=True)
 
 
 def _own_chats():
@@ -1097,6 +1173,17 @@ def _tasks_prep_job():
 
 
 def register(ctx):
+    global _guard_owner
+    on_unload = getattr(ctx, "on_unload", None)
+    if callable(on_unload):
+        owner = object()
+        _guard_owner = owner
+        rt = _runtime()
+        with rt["lock"]:
+            rt["owners"].add(owner)
+        on_unload(lambda o=owner: _unload(o))
+    else:
+        _guard_owner = None
     clarify_context.register(ctx)
     ctx.register_hook("pre_approval_request", pre_approval_request)
     ctx.register_hook("post_approval_response", post_approval_response)
@@ -1109,6 +1196,7 @@ def register(ctx):
     ctx.register_hook("post_llm_call", post_llm_call)
     ctx.register_hook("transform_llm_output", transform_llm_output)
     ctx.register_hook("transform_tool_result", transform_tool_result)
+    ctx.register_hook("post_tool_call", card_stamping.post_tool_call)
     ctx.register_hook("on_session_end", on_session_end)
     _device_tools(ctx)
     _tasks_tools(ctx)
@@ -1124,6 +1212,7 @@ def register(ctx):
     _job_names_note(ctx)
     _desktop_theme()
     _restart_guard()
+    _video_gen_guard()
     _own_chats()
     _page_previews()
     _short_titles()

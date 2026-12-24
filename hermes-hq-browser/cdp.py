@@ -8,9 +8,11 @@ import re
 
 LOOPBACK = re.compile(r"^ws://(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})/devtools/browser/[A-Za-z0-9-]{1,128}$")
 # A Browser Use cloud browser (the bot's ``browser.cloud_provider``): Chrome's own DevTools socket behind a host
-# named after the session, which is the secret. Nothing else off this machine is ever connected to.
-CLOUD = re.compile(r"^wss://[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.cdp\.browser-use\.com"
-                   r"/devtools/browser/[A-Za-z0-9-]{1,128}$")
+# named after the session. Treat the whole URL as secret. Nothing else off this machine is ever connected to.
+# Browser Use also issues zone-qualified sockets with a single opaque token.
+CLOUD = re.compile(r"^wss://[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                   r"(?:\.[a-z]{2}-[a-z]{3,12}-[0-9][a-z])?\.cdp\.browser-use\.com"
+                   r"/devtools/browser/[A-Za-z0-9-]{1,128}(?:\?token=[A-Za-z0-9._~%+=/-]{1,4096})?\Z")
 MAX_MESSAGE = 32 * 1024 * 1024
 
 

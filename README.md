@@ -14,6 +14,17 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.108, `hermes-hq-push` also installs a runtime guard (`video_gen_guard.py`) that stops Hermes's `video_generate` tool schema builder from forcing a full plugin unload/reload on every turn when no `video_gen` provider is selected (0 or 2+ available backends, or an unregistered provider name); it steps aside automatically once upstream Hermes fixes it.
+
+With version 0.9.107, `hermes-hq-push` tracks its background workers process-wide and tears them down on `ctx.on_unload`, so plugin reloads and multi-profile gateways do not leak duplicate `hermes-hq-restart-guard`, `hermes-hq-push-live`, or `hermes-hq-push` daemon threads.
+
+With version 0.9.106, HQ 2 shows running and waiting Kanban cards in the chat that started them.
+When a bot runs `hermes kanban create` or `hermes kanban swarm` from that chat, the plugin links
+the new cards on the local board and uses the same notification settings as `kanban_create`.
+Leave `kanban.auto_subscribe_on_create` on to hear when a card finishes or needs your input.
+The command must return its creation output to the chat's terminal or code tool.
+The plugin leaves existing links alone and steps aside when Hermes handles CLI linking itself.
+
 From version 0.6 it also adds a **Hermes HQ theme** to the Hermes desktop app on the same computer: iOS colours, blue
 message bubbles and round shapes, in light and dark. It only adds the choice. To use it, open Settings › Appearance ›
 Theme in the desktop app and pick **Hermes HQ**. (It writes one file, `desktop-plugins/hermes-hq-theme/plugin.js` in
@@ -560,6 +571,9 @@ All optional, in `~/.hermes/.env` (the old `DISPATCH_PUSH_RELAY_URL` and `DISPAT
 - Approvals from the lock screen need Hermes' default, unisolated turns (`dashboard.turn_isolation` off).
 
 ### Tests
+
+Run `python -m pytest -q test_card_stamping.py` from `hermes-hq-push` with Hermes's Python environment.
+The tests use temporary chats and boards. Set `HERMES_AGENT` if your Hermes source lives outside `~/.hermes/hermes-agent`.
 
 ```bash
 python3 -m unittest hermes-hq-push/test_push.py

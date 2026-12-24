@@ -286,7 +286,7 @@ def live_body(**extra):
 def test_routes(client, tmp_path, monkeypatch):
     status = client.get(f"{BASE}/status").json()
     assert status["liveSteps"] is True and status["liveEnds"] is True and status["liveQuick"] is True
-    assert status["pluginVersion"] == "0.9.107"
+    assert status["pluginVersion"] == "0.9.108"
     # Not registered for notifications yet.
     missing = client.put(f"{BASE}/live/{PHONE}/{ACTIVITY}", json=live_body())
     assert missing.status_code == 404 and "detail" in missing.json()
@@ -708,10 +708,13 @@ def test_the_feed_thread_sends_and_ends(tmp_path):
 
     sender.send_live = send_live
     live = push.LiveFeed(lambda: store, sender_factory=lambda: sender)
-    live.step("terminal", {"command": "npm test"}, "s-chat", "otto")
-    live.ended("s-chat", "otto")
-    assert done.wait(5)
-    assert [s[2]["aps"]["event"] for s in sender.sent] == ["update", "end"] and store.live_count() == 0
+    try:
+        live.step("terminal", {"command": "npm test"}, "s-chat", "otto")
+        live.ended("s-chat", "otto")
+        assert done.wait(5)
+        assert [s[2]["aps"]["event"] for s in sender.sent] == ["update", "end"] and store.live_count() == 0
+    finally:
+        live.close(timeout=2.0)
 
 
 def test_command_keeps_sudo_and_masks_passwords():

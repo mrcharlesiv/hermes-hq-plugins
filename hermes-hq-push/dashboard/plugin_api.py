@@ -66,6 +66,14 @@ else:
     sys.modules["hermes_hq_reply_back"] = reply_back
     _reply_spec.loader.exec_module(reply_back)
 
+if "hermes_hq_push_card_stamping" in sys.modules:
+    card_stamping = sys.modules["hermes_hq_push_card_stamping"]
+else:
+    _stamp_spec = importlib.util.spec_from_file_location("hermes_hq_push_card_stamping", Path(__file__).parents[1] / "card_stamping.py")
+    card_stamping = importlib.util.module_from_spec(_stamp_spec)
+    sys.modules["hermes_hq_push_card_stamping"] = card_stamping
+    _stamp_spec.loader.exec_module(card_stamping)
+
 if "hermes_hq_device_access" in sys.modules:
     device_access = sys.modules["hermes_hq_device_access"]
 else:
@@ -212,6 +220,15 @@ for _install in (desktop_forward.install, desktop_forward.install_frame_limit):
         desktop_forward.log.info("hermes-hq-push: %s %s", _install.__name__, _install())
     except Exception:
         desktop_forward.log.debug("hermes-hq-push: %s failed", _install.__name__, exc_info=True)
+# Stops Hermes's video_generate schema builder from forcing a full plugin reload on every turn when no video_gen
+# provider is selected (0.9.108). Steps aside automatically once upstream Hermes fixes it.
+_video_guard_spec = importlib.util.spec_from_file_location("hermes_hq_video_gen_guard", Path(__file__).parents[1] / "video_gen_guard.py")
+video_gen_guard = importlib.util.module_from_spec(_video_guard_spec)
+_video_guard_spec.loader.exec_module(video_gen_guard)
+try:
+    video_gen_guard.log.info("hermes-hq-push: video_gen reload guard %s", video_gen_guard.install())
+except Exception:
+    video_gen_guard.log.debug("hermes-hq-push: video_gen reload guard failed", exc_info=True)
 # A bot's login, code or unlock asked in a turn the messaging gateway runs is shown in the app's copy of the chat
 # (0.9.17): this server listens for the gateway's prompts (gateway_logins.py).
 _logins_spec = importlib.util.spec_from_file_location("hermes_hq_gateway_logins", Path(__file__).parents[1] / "gateway_logins.py")
@@ -288,7 +305,9 @@ def status():
             # 0.9.104: the watch's own HTTP routes; what this gateway offers there is GET watch/v1/capabilities.
             "watchAPI": watch_api.API_VERSION if watch_api is not None else 0,
             # 0.9.105: GET/POST watch/asks, the questions and approvals a chat waits on, answered from the watch.
-            "watchAsks": bool(watch_api is not None and watch_api.probe()["features"].get("questions"))}
+            "watchAsks": bool(watch_api is not None and watch_api.probe()["features"].get("questions")),
+            # 0.9.105: who gives a CLI-made Kanban card its chat: "native" (Hermes), "plugin" (card_stamping.py), "none".
+            "chatCardStamping": card_stamping.mode()}
 
 
 @router.get("/sessions/unread")
