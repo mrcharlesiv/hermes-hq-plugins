@@ -134,3 +134,20 @@ def test_full_queue_does_not_consume_pending_invalidation(tmp_path):
     sent = []
     assert push.TasksSync(s.path, sent.append, clock=lambda: now[0]).tick()
     assert len(sent) == 1
+
+
+def test_a_device_that_asked_for_tasks_is_woken_once_per_change(tmp_path):
+    db = push.Store(tmp_path / "devices.db")
+    for name, token, profile, kinds in (("asks-0001", "11" * 32, "*", {"tasks": True}),
+                                        ("plain-0001", "22" * 32, "*", {}),
+                                        ("asks-otto1", "33" * 32, "otto", {"tasks": True})):
+        db.upsert(push.registration(name, token, "production", push.TOPIC, profile, kinds))
+    got = []
+    class Sender:
+        def send(self, device, item):
+            got.append((device.device_id, item.kind))
+    dispatcher = push.Dispatcher(db, sender_factory=Sender)
+    dispatcher.deliver(push.Push("tasks.changed"))
+    dispatcher.deliver(push.Push("tasks", request="tasks", settled=True))
+    # A device of one bot never gets TasksWatcher's push, so it keeps the "tasks.changed" one.
+    assert sorted(got) == [("asks-0001", "tasks"), ("asks-otto1", "tasks.changed"), ("plain-0001", "tasks.changed")]

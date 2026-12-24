@@ -10,6 +10,12 @@ The read reuses `GET /tasks?since=<cached revision>`. It bypasses the foreground
 
 The fetch callback is guarded exactly once and has a 22-second watchdog, within iOS's background budget. Reads use a 12-second request timeout; cancellation fences list adoption. Outcomes are `newData` for an adopted revision change, `noData` for unchanged/unknown-account, and `failed` for failed reads or the watchdog. A timeout does not retry in the background indefinitely.
 
+## Apps that ask for `tasks` wake-ups
+
+A device registered for every profile with the kind `tasks` set to true gets `{"kind":"tasks"}` from `TasksWatcher` (at
+most one every 30 seconds) and no `tasks.changed` push, so one change wakes it once. Every other device gets
+`tasks.changed` as above. Apps connected to the server or the gateway also get the plugin event `tasks.changed`.
+
 ## Completion compatibility (#915)
 
 The existing immediate `settle_task` remains intact for older apps and fast withdrawal of delivered bot task alerts. Completion also changes the list revision, so it uses the same general invalidation as every other edit. The #915 app behavior withdraws delivered local reminders for completed tasks during `TaskReminders.sync`; the general refresh additionally removes pending reminders and handles reopen, changed dates and deletion. This branch is stacked on the #915 app branch for that delivered-alert behavior. Do not remove the settle path when deploying this version.

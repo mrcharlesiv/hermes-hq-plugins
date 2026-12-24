@@ -264,6 +264,7 @@ async def _on_server_loop():
 router = APIRouter(dependencies=[Depends(_on_server_loop)])
 # Reply alerts for every bot, from this server (push.ReplyWatcher).
 push.start_reply_watcher()
+push.start_task_events()
 
 
 class DeviceIn(BaseModel):

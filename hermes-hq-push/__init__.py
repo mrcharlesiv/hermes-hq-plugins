@@ -97,6 +97,10 @@ can read the chat before the alert is tapped. A reply's row is the ``messageId``
 0.9.113: the two lines of releases above joined (0.9.105 to 0.9.108 name different changes on each). The task-sync
 worker is one per process and stops on ``ctx.on_unload`` with the other workers; the pushes a stopped Dispatcher had
 taken but not sent, and the alerts still open, pass to the copy of the plugin that registers after a reload.
+0.9.114: with upstream 0.9.110, any change to the shared task list also reaches the apps connected to this process as the
+plugin event ``tasks.changed`` (push.start_task_events), and a device registered for every bot that asked for "tasks"
+gets one silent "tasks" push (push.TasksWatcher) in place of the "tasks.changed" one. A refused clarify says which
+rule held the card.
 """
 import importlib.util
 import logging
@@ -330,6 +334,10 @@ def _unload(owner: object) -> None:
     except Exception:
         log.debug("hermes-hq-push: open alerts not kept for the reload", exc_info=True)
     if last:
+        try:
+            push.stop_task_events()
+        except Exception:
+            log.debug("hermes-hq-push: task events stop failed", exc_info=True)
         try:
             # [reload] Before the Dispatcher it feeds; an unsent revision stays pending in tasks.db. Only this data
             # folder's worker: one another copy of the plugin started for another folder is not ours to stop.
@@ -1222,6 +1230,14 @@ def _tasks_prep_job():
         log.debug("hermes-hq-push: goal check-in job not reconciled at load", exc_info=True)
 
 
+def _task_events() -> None:
+    """[tasks] Apps connected to this process hear of a change to the task list at once."""
+    try:
+        push.start_task_events()
+    except Exception:
+        log.debug("hermes-hq-push: task events not started", exc_info=True)
+
+
 def register(ctx):
     global _guard_owner
     on_unload = getattr(ctx, "on_unload", None)
@@ -1235,7 +1251,10 @@ def register(ctx):
         _resume(rt)
     else:
         _guard_owner = None
-    clarify_context.register(ctx)
+    try:
+        show_first.set_context_arg(clarify_context.register(ctx))  # the guard's refusals then point to `context`
+    except Exception:
+        log.debug("hermes-hq-push: clarify context not set up", exc_info=True)
     ctx.register_hook("pre_approval_request", pre_approval_request)
     ctx.register_hook("post_approval_response", post_approval_response)
     ctx.register_hook("pre_tool_call", pre_tool_call)
@@ -1273,3 +1292,4 @@ def register(ctx):
     _serve_warmup()
     _tasks_prep_job()
     push.watch_tasks(push.data_dir(), submit=_tasks_changed)
+    _task_events()

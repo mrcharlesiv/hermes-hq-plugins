@@ -14,6 +14,9 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.114, a change to the shared task list also tells the apps that are connected at once, and a device
+that asks for `tasks` wake-ups gets that one silent push in place of `tasks.changed`, at most one every 30 seconds.
+
 With version 0.9.113, a plugin reload keeps one task-sync worker and stops it with the other background workers.
 Alerts that were queued, being retried or held for a chat on screen when the reload came are sent by the plugin
 that loads next, and a question or approval asked before the reload is still withdrawn when it is answered after it.
@@ -138,6 +141,17 @@ needs answered before it can go on get a card (which of two things you meant, a 
 messages from scheduled jobs or other bots, are left alone. The plugin adds the request to your message for the bot
 only; the chat still shows what you typed. To turn it off for every bot on the computer, create an empty file named
 `ask-cards.off` in `~/.hermes/plugin-data/hermes-hq-push/`. It works after `hermes serve` restarts.
+
+Version 0.9.109 says **why a question card was refused** and adds an optional **`context` on `clarify`**. A card is
+held when the bot wrote no visible text in this turn (an explanation from an earlier turn doesn't count, e.g. a turn a
+notification started) or ran tools after its last explanation; the refusal now names which, and tells the bot what to do.
+With `plugins.entries.hermes-hq-push.allow_tool_override: true` in `config.yaml` the plugin re-registers Hermes's own
+`clarify` through the public plugin API (`register_tool(..., override=True)`) with one extra optional string,
+`context`: the bot's explanation (what it found, the options, its recommendation). A non-empty `context` counts as
+the context the guard asks for, unless the person just skipped a card or asked for an explanation. Without that
+setting the plugin logs it once, leaves `clarify` as Hermes ships it, and the refusals ask for a plain chat message.
+The `context` is posted as a normal assistant message right before the question card, so every app shows it in the
+chat (this needs a Hermes with the assistant staging step the plugin knows; otherwise `clarify` stays as it is).
 
 Version 0.9.13 keeps the **Sessions list fast** on a bot that has run many scheduled jobs. To show one page of chats,
 Hermes read the first message of every chat the bot ever had, and each scheduled run is a chat: on a bot with 8,700

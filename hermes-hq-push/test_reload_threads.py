@@ -48,6 +48,9 @@ def _reset_process_state():
                 close = getattr(worker, "close", None)
                 if callable(close):
                     close(timeout=2.0)
+    for thread in _threads_named("hermes-hq-push-task-events"):
+        thread._events_stop.set()
+        thread.join(2.0)
 
 
 @pytest.fixture(autouse=True)
@@ -190,6 +193,7 @@ def test_plugin_reloads_with_on_unload_leak_zero_threads(tmp_path, monkeypatch):
         assert _wait_until(lambda: len(_threads_named("hermes-hq-restart-guard", exclude=baseline)) == 1)
         assert _wait_until(lambda: len(_threads_named("hermes-hq-push-live", exclude=baseline)) == 1)
         assert _wait_until(lambda: len(_threads_named("hermes-hq-push", exclude=baseline)) == 1)
+        assert len(_threads_named("hermes-hq-push-task-events", exclude=baseline)) == 1
 
         for cb in reversed(unloaders):
             cb()
@@ -197,6 +201,7 @@ def test_plugin_reloads_with_on_unload_leak_zero_threads(tmp_path, monkeypatch):
         assert _wait_until(lambda: len(_threads_named("hermes-hq-restart-guard", exclude=baseline)) == 0)
         assert _wait_until(lambda: len(_threads_named("hermes-hq-push-live", exclude=baseline)) == 0)
         assert _wait_until(lambda: len(_threads_named("hermes-hq-push", exclude=baseline)) == 0)
+        assert _wait_until(lambda: len(_threads_named("hermes-hq-push-task-events", exclude=baseline)) == 0)
 
 
 def test_plugin_reloads_without_on_unload_cap_threads_at_one(tmp_path, monkeypatch):
@@ -221,3 +226,4 @@ def test_plugin_reloads_without_on_unload_cap_threads_at_one(tmp_path, monkeypat
     assert _wait_until(lambda: len(_threads_named("hermes-hq-restart-guard", exclude=baseline)) == 1)
     assert _wait_until(lambda: len(_threads_named("hermes-hq-push-live", exclude=baseline)) == 1)
     assert _wait_until(lambda: len(_threads_named("hermes-hq-push", exclude=baseline)) == 1)
+    assert len(_threads_named("hermes-hq-push-task-events", exclude=baseline)) == 1

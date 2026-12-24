@@ -283,3 +283,22 @@ def test_denied_override_warns_once_and_leaves_stage_alone(monkeypatch, caplog):
     assert context.register(Denied()) is False
     assert turn_tool_round.stage_tool_call_message is before
     assert caplog.text.count("clarify context unavailable") == 1
+
+
+@pytest.mark.parametrize("offered", [True, False])
+def test_a_refusal_says_which_rule_held_the_card(offered):
+    guard.set_context_arg(offered)
+    try:
+        guard.note_turn("n", user_message="[IMPORTANT: Background process p completed]", conversation_history=[])
+        guard.check("terminal", {}, "n")
+        no_text = guard.check("clarify", ASK, "n")["message"]
+        guard.note_turn("t", user_message="Pick a runner", conversation_history=[])
+        guard.note_text("t", "Option A keeps the shared queue; option B starts a dedicated worker.")
+        guard.check("terminal", {}, "t")
+        tools = guard.check("clarify", ASK, "t")["message"]
+    finally:
+        guard.set_context_arg(False)
+    assert no_text.startswith("Context not shown yet. No visible text in this turn yet")
+    assert tools.startswith("Context not shown yet. You ran tools after your last explanation")
+    for message in (no_text, tools):
+        assert ("`context`" in message) is offered
