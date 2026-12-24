@@ -92,6 +92,8 @@ and what to do; clarify_context.py adds an optional ``context`` to clarify throu
 0.9.109: reading a chat clears outstanding reply alerts across its compression lineage, preserving each alert's
 session id in the silent read receipt. Exact matches need no state.db read; heartbeats do not repeat receipts.
 0.9.109: include recent read cutoffs in sealed alerts without changing the per-chat collapse id.
+0.9.110: any change to the shared task list reaches every device: connected apps hear the plugin event ``tasks.changed``
+at once, and a device that asked for "tasks" gets one silent push so it sets its due reminders unopened (push.TasksWatcher).
 """
 import importlib.util
 import logging
