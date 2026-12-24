@@ -199,12 +199,23 @@ def fill(rows, context=None, now=None):
         if not slug or row.get("is_user_defined") or row.get("authenticated") is False or row.get("plan_usage"):
             continue
         try:
-            if route is not None and getattr(route, "provider", "") in ("", slug):
+            if route is not None and _is_session_row(row, slug, route, context):
                 _fill_session(row, slug, route, now)
             else:
                 _fill_row(row, slug, now, context)
         except Exception:
             log.debug("hermes-hq-push: plan usage not filled for %s", slug, exc_info=True)
+        if row.get("usage_note") or (row.get("usage") or {}).get("windows"):
+            # Hermes 1.1 marks an empty row as still being read, for good when a login can never be read.
+            row.pop("usage_pending", None)
+
+
+def _is_session_row(row, slug, route, context):
+    """Whether an open chat's own login decides this row. A chat without a reply has no login yet: that leaves only
+    its own provider's row empty. A row that lists several logins names each one, so it is never the chat's."""
+    if (row.get("usage") or {}).get("accounts"):
+        return False
+    return (route.provider or getattr(context, "current_provider", "") or slug) == slug
 
 
 def _fill_session(row, slug, route, now):

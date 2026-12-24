@@ -185,6 +185,37 @@ def test_an_open_chat_on_another_address_shows_no_plan(fresh):
     assert "usage" not in rows[0]
 
 
+def test_a_chat_without_a_reply_hides_only_its_own_provider(fresh):
+    pu.note(PLUGIN, None, pu.from_summary({"hq_windows": week()}, time.time()))
+    context = route("", "")
+    for current, shown in ((PLUGIN, False), ("openai-codex", True)):
+        context.current_provider = current
+        rows = [row()]
+        pu.fill(rows, context)
+        assert bool(rows[0].get("usage")) is shown
+
+
+def test_an_open_chat_keeps_the_list_of_several_logins(fresh):
+    pu.note(PLUGIN, "fp:a", pu.from_summary({"hq_windows": week()}, time.time()))
+    rows = [row(usage={"accounts": [{"id": "fp:a", "state": "unknown", "windows": []}]})]
+    pu.fill(rows, route(PLUGIN, "sk-ant-oat01-a"))
+    assert rows[0]["usage"]["accounts"][0]["state"] == "ready"
+
+
+def test_a_row_with_an_answer_is_no_longer_being_read(fresh, monkeypatch):
+    pool(fresh, "anthropic", TOKEN)
+    rows = [row("anthropic", usage_pending=True)]
+    pu.fill(rows)
+    assert rows[0]["usage_pending"] is True  # nothing known yet, so Hermes's word stands
+    monkeypatch.setitem(pu._why, (pu._home(), "anthropic"), "after_reply")
+    pu.fill(rows)
+    assert rows[0]["usage_note"] == "after_reply" and "usage_pending" not in rows[0]
+    pu.note("anthropic", pu._current_id("anthropic"), pu.from_summary({"hq_windows": week()}, time.time()))
+    rows = [row("anthropic", usage_pending=True)]
+    pu.fill(rows)
+    assert rows[0]["usage"]["windows"] and "usage_pending" not in rows[0]
+
+
 def test_a_provider_sent_to_another_address_says_so(fresh):
     rows = [row("anthropic")]
     pu.fill(rows, types.SimpleNamespace(session_route=None, current_provider="anthropic",
