@@ -331,7 +331,9 @@ def _unload(owner: object) -> None:
         log.debug("hermes-hq-push: open alerts not kept for the reload", exc_info=True)
     if last:
         try:
-            push.stop_tasks()  # [reload] before the Dispatcher it feeds; an unsent revision stays pending in tasks.db
+            # [reload] Before the Dispatcher it feeds; an unsent revision stays pending in tasks.db. Only this data
+            # folder's worker: one another copy of the plugin started for another folder is not ours to stop.
+            push.stop_tasks(push.data_dir())
         except Exception:
             log.debug("hermes-hq-push: tasks sync stop failed", exc_info=True)
     for item in to_close:

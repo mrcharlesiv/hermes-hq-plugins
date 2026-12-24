@@ -185,6 +185,21 @@ def test_reloads_without_on_unload_keep_one_tasks_sync_thread(hermes, monkeypatc
     assert plugin.stop_tasks(timeout=2.0) == 1 and not _threads(TASKS_THREAD, baseline)
 
 
+def test_an_unload_leaves_another_folders_tasks_sync_alone(hermes, monkeypatch, tmp_path_factory):
+    """A worker another copy of the plugin started for another data folder is not this unload's to stop."""
+    baseline = {t.ident for t in threading.enumerate()}
+    other = _load("_test_hq_push_reload_other_folder", "push.py")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    other.watch_tasks(elsewhere, submit=lambda item: True)
+    plugin, unload = _plugin("other_folder", hermes, monkeypatch, Apple())
+    assert len(_threads(TASKS_THREAD, baseline)) == 2
+    unload()
+    assert _wait_until(lambda: len(_threads(TASKS_THREAD, baseline)) == 1)
+    time.sleep(0.2)
+    assert len(_threads(TASKS_THREAD, baseline)) == 1, "the other folder's worker is still running"
+    assert other.stop_tasks(elsewhere, timeout=2.0) == 1
+
+
 def test_a_task_change_made_during_a_reload_is_sent_once_after_it(hermes, monkeypatch):
     baseline = {t.ident for t in threading.enumerate()}
     apple = Apple()
