@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
@@ -47,6 +47,10 @@ else:
     session_pr_status = importlib.util.module_from_spec(_pr_spec)
     sys.modules["hermes_hq_session_pr_status"] = session_pr_status
     _pr_spec.loader.exec_module(session_pr_status)
+_unread_spec = importlib.util.spec_from_file_location("hermes_hq_session_unread", Path(__file__).parents[1] / "session_unread.py")
+session_unread = importlib.util.module_from_spec(_unread_spec)
+_unread_spec.loader.exec_module(session_unread)
+
 if "hermes_hq_serve_working" in sys.modules:
     serve_working = sys.modules["hermes_hq_serve_working"]
 else:
@@ -283,7 +287,21 @@ def status():
             # 0.9.70: the owner's "closed" mark on a chat, and repositories linked per project from the app.
             "sessionPRMarks": session_pr_status.supported(), "sessionPRRepos": session_pr_status.supported(),
             # 0.9.105: who gives a CLI-made Kanban card its chat: "native" (Hermes), "plugin" (card_stamping.py), "none".
-            "chatCardStamping": card_stamping.mode()}
+            "chatCardStamping": card_stamping.mode(),
+            "sessionUnread": session_unread.supported()}
+
+
+@router.get("/sessions/unread")
+def unread_sessions(profile: str = "all", offset: int = Query(0, ge=0),
+                    limit: int = Query(200, ge=1, le=200),
+                    exclude_sources: str = session_unread.RECENTS_EXCLUDE):
+    if not session_unread.supported():
+        raise HTTPException(501, "Unread membership unavailable on this Hermes")
+    try:
+        return session_unread.unread_sessions(profile, offset, limit, exclude_sources)
+    except Exception:
+        # Never turn an unreadable/partial scan into a successful zero count.
+        raise HTTPException(503, "Could not read unread sessions")
 
 
 class ScanFindingIn(BaseModel):
@@ -1212,10 +1230,14 @@ def tasks_create(body: TaskIn):
 def tasks_patch(task_id: str, body: TaskPatchIn):
     """A stale ``rev`` is a 409 carrying the current task: ``{"task": <current>}``. Both carry ``page`` as the list does."""
     patch = body.model_dump(exclude_unset=True, exclude={"rev"})
+    before = _tasks_store().get(task_id) if patch.get("status") == "done" else None
     try:
         updated = _tasks_store().update_route(task_id, body.rev, patch, by="you")
     except tasks.TaskError as error:
         raise HTTPException(error.status_code, error.detail) from None
+    if before is not None and before.get("status") != "done" and updated.get("status") == "done":
+        # [915] Ticked done on one device: its task alert leaves Notification Center on all of them.
+        push.settle_task(push.data_dir(), task_id, updated.get("bot") or "")
     if updated.get("watch") and updated.get("bot") and {"due", "status", "who", "prep"} & set(patch):
         # 0.9.37: a watched task's check runs an hour before it's due, so a new date (or finishing it) moves it.
         tasks.reconcile_prep_job(_tasks_store(), updated["bot"], tasks.bot_home(updated["bot"]))

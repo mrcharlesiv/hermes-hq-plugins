@@ -14,6 +14,19 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.109, sealed replies carry the gateway send time and, where available, the message row id.
+Silent reads include the viewing time and last alerted row so a late read doesn't hide a newer reply in updated
+apps. Direct APNs reads opt out of offline storage. If a silent update never wakes another device, the next
+sealed alert can clear older replies for up to eight recently read chats. The add-on retains recent read
+markers (up to 128, used for one week). Replies still replace the previous banner for the same chat.
+Upgrade the plugin first or together with the app: older apps ignore the additional fields and still clear by
+chat, while updated apps leave unstamped replies in place until a local visit. No extra notification is sent.
+
+With version 0.9.109, reading a chat on one device clears its reply notifications on the others even after
+context compression changes the chat's session id. Each silent read receipt names the session id of the original
+alert, and all outstanding segments of that compression lineage are cleared. Exact-id clearing still works when
+the session database is unavailable; ordinary viewing heartbeats do not repeat the receipts.
+
 With version 0.9.108, `hermes-hq-push` also installs a runtime guard (`video_gen_guard.py`) that stops Hermes's `video_generate` tool schema builder from forcing a full plugin unload/reload on every turn when no `video_gen` provider is selected (0 or 2+ available backends, or an unregistered provider name); it steps aside automatically once upstream Hermes fixes it.
 
 With version 0.9.107, `hermes-hq-push` tracks its background workers process-wide and tears them down on `ctx.on_unload`, so plugin reloads and multi-profile gateways do not leak duplicate `hermes-hq-restart-guard`, `hermes-hq-push-live`, or `hermes-hq-push` daemon threads.
@@ -121,6 +134,23 @@ needs answered before it can go on get a card (which of two things you meant, a 
 messages from scheduled jobs or other bots, are left alone. The plugin adds the request to your message for the bot
 only; the chat still shows what you typed. To turn it off for every bot on the computer, create an empty file named
 `ask-cards.off` in `~/.hermes/plugin-data/hermes-hq-push/`. It works after `hermes serve` restarts.
+
+Version 0.9.109 says **why a question card was refused** and adds an optional **`context` on `clarify`**. A card is
+held when the bot wrote no visible text in this turn (an explanation from an earlier turn doesn't count, e.g. a turn a
+notification started) or ran tools after its last explanation; the refusal now names which, and tells the bot what to do.
+With `plugins.entries.hermes-hq-push.allow_tool_override: true` in `config.yaml` the plugin re-registers Hermes's own
+`clarify` through the public plugin API (`register_tool(..., override=True)`) with one extra optional string,
+`context`: the bot's explanation (what it found, the options, its recommendation). A non-empty `context` counts as
+the context the guard asks for, unless the person just skipped a card or asked for an explanation. Without that
+setting the plugin logs it once, leaves `clarify` as Hermes ships it, and the refusals ask for a plain chat message.
+Hermes's own `clarify` ignores the extra argument; the plugin adds no transcript message. Where `context` shows:
+only in Hermes HQ. In a question a bot asks from a gateway/job turn the app shows it above the question on the card
+(Hermes's request format has no field for it, so it is the head of the question text); in every chat it is in the
+`clarify` call's arguments in the chat's history (the assistant message's `tool_calls[].function.arguments` JSON,
+`{"questions": [...], "context": "..."}`), which the app can draw above the card. It is not a message in the
+transcript, so other clients (CLI, Telegram, the desktop app) won't show it, and notification text is unchanged. A
+`context` message in Hermes itself would fix that for every client; the plugin should not fake one with private
+internals.
 
 Version 0.9.13 keeps the **Sessions list fast** on a bot that has run many scheduled jobs. To show one page of chats,
 Hermes read the first message of every chat the bot ever had, and each scheduled run is a chat: on a bot with 8,700
@@ -245,8 +275,10 @@ fits on one line of the Sessions list on an iPhone instead of being cut off. Nam
 Version 0.9.32 adds **Tasks**: a shared to-do list between you and your bots. A task is yours (a bot only ever adds
 a short note to it, never changes it), a bot's own, or split into steps for each of you. A bot can flag its own work
 `prep` to get it ready ahead of time with its `tasks_next_prep` tool — research and drafts only, never sending,
-booking, buying, paying, posting or deleting anything — and tells your phone when its part is `ready` or
-`needs_you`, with the Approve/Deny relay this plugin already sends everything else through. A bot with open prep
+booking, buying, paying, posting or deleting anything — and tells your phone when there is something for you
+now: `ready` for something to look at, or `needs_you` for a decision, approval or action, with the Approve/Deny
+relay this plugin already sends everything else through. A bot waiting only for its own later check or an external
+event keeps the task `open` with `next_check`, not `ready` just because its run ended. A bot with open prep
 work gets its own "Task prep" scheduled job every few hours (`prep_every_hours` in Tasks' settings), removed again
 once it has none left. Quiet hours and a daily cap on prep runs are also in Tasks' settings. Never touches Hermes's
 own Kanban, which stays a bot's separate, private to-do list.

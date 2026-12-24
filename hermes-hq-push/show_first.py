@@ -27,6 +27,34 @@ import time
 from pathlib import Path
 
 FRESH_SECONDS = 45 * 60
+# Whether clarify offers the optional ``context`` argument (clarify_context.py registers it only when the operator
+# allowed the override). Decides if the refusals point to ``context`` or to a plain message, and if a ``context``
+# in the args counts at all (a model can send one the schema never offered).
+_context_arg = False
+
+
+def set_context_arg(offered: bool) -> None:
+    global _context_arg
+    _context_arg = bool(offered)
+
+
+# What a refused clarify is told. Both keep the leading "Context not shown yet" other code and tests match on, and
+# say which rule applied: nothing written in THIS turn (an earlier turn's explanation doesn't count, e.g. when a
+# background notification started the turn), or work tools ran after the last explanation.
+_FIX_WITH_CONTEXT = ("Put {what} in clarify's `context` argument (or write it as a plain message first), then call "
+                     "clarify again.")
+_FIX_PLAIN = "Write {what} as a short plain-text message in chat first, then call clarify again."
+_NO_TEXT = ("Context not shown yet. No visible text in this turn yet — an explanation from an earlier turn doesn't "
+            "count (this turn may have been started by a notification), and text in your thinking/reasoning is never "
+            "shown to the person. ")
+_TOOLS_SINCE = "Context not shown yet. You ran tools after your last explanation. "
+
+
+def _refusal(spoken: bool) -> str:
+    fix = _FIX_WITH_CONTEXT if _context_arg else _FIX_PLAIN
+    if not spoken:
+        return _NO_TEXT + fix.format(what="what you found, the options and your recommendation")
+    return _TOOLS_SINCE + fix.format(what="a short summary of what they found and what the options mean")
 MAX_PATHS = 3
 PROSE_MIN_CHARS = 40
 MAX_GATEWAY_CONTEXT = 2400
@@ -273,6 +301,14 @@ def take_gateway_context(session_id) -> str:
         return text
 
 
+def take_clarify_context(session_id) -> str:
+    """The ``context`` the bot's last clarify call carried (counted in check), once: for ``gateway_logins`` to send
+    with the card."""
+    with _lock:
+        s = _turns.get(str(session_id or ""))
+        return str(s.pop("clarify_context", "") or "") if s else ""
+
+
 def note_clarify_result(session_id, result) -> str | None:
     """Inspect ``clarify``'s JSON result: when skipped or answered with a request for context/explanation, block any
     further ``clarify`` calls in this turn so the bot finishes with a plain-text explanation in chat."""
@@ -310,6 +346,7 @@ def note_clarify_result(session_id, result) -> str | None:
             s["explained_since_work"] = False
             s["held_context"] = False
             s["last_prose"] = ""
+            s.pop("clarify_context", None)
             if cancelled or asked_explain:
                 s["needs_explanation"] = True
                 s["explained_since_work"] = False
@@ -358,6 +395,8 @@ def check(tool_name, args, session_id) -> dict | None:
             return None
 
         s = _state(sid)
+        context = args.get("context") if _context_arg else None
+        has_context = isinstance(context, str) and bool(context.strip())
         if s["unseen"]:
             if not s["held"]:
                 s["held"] = True
@@ -381,6 +420,12 @@ def check(tool_name, args, session_id) -> dict | None:
                 "turn with a clear plain-text message in chat explaining the background and what each option means, "
                 "and end with your question in plain text so they can read it and reply when ready.")}
 
+        if has_context:
+            # The bot's own explanation travels with the card (clarify's ``context``): it counts as shown, and
+            # gateway_logins hands it to the app next to the card.
+            s["clarify_context"] = context.strip()
+            return None
+
         if s["held_context"]:
             return None
 
@@ -393,10 +438,5 @@ def check(tool_name, args, session_id) -> dict | None:
 
         if (not s["spoken"]) or (not s["explained_since_work"]):
             s["held_context"] = True
-            return {"action": "block", "message": (
-                "Context not shown yet. Always give brief context in chat before asking a question — the question "
-                "card only shows the short prompt and choice labels, so the person can't tell what you found or what "
-                "they're agreeing to. Write a short plain-text message in your reply first explaining the background, "
-                "what you found or propose, and what the options mean (never offer 'Explain to me' as a choice), then "
-                "call clarify for their decision.")}
+            return {"action": "block", "message": _refusal(bool(s["spoken"]))}
         return None

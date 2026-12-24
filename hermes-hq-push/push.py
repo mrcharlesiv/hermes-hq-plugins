@@ -38,7 +38,7 @@ import threading
 import time
 import unicodedata
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable
 from urllib.parse import urlsplit
@@ -189,10 +189,24 @@ class Store:
             # [viewing] 0.9.66: the chat a device has on screen, in front of its person, right now (one row per device).
             db.execute("""create table if not exists viewing (
                 device_id text primary key, session text not null, profile text not null, expires_at real not null)""")
+            # [viewing] When each device last had each chat on screen, once it no longer has (left, switched, ran
+            # out): a reply written while it still did was read there, however late its alert would go out.
+            db.execute("""create table if not exists shown (
+                device_id text not null, session text not null, profile text not null, until real not null,
+                primary key (device_id, session, profile))""")
             # [read] Chats whose reply alert went out and nobody has read since (a chat coming on screen clears them
             # from the other devices; app issue 784).
             db.execute("""create table if not exists alerted (
                 session text not null, profile text not null, at real not null, primary key (session, profile))""")
+            if not any(row[1] == "message_id" for row in db.execute("pragma table_info(alerted)")):
+                try:
+                    db.execute("alter table alerted add column message_id integer not null default 0")
+                except sqlite3.OperationalError:  # another worker may have migrated concurrently
+                    if not any(row[1] == "message_id" for row in db.execute("pragma table_info(alerted)")):
+                        raise
+            db.execute("""create table if not exists reply_reads (
+                session text not null, profile text not null, at real not null, through_id integer not null,
+                primary key (session, profile))""")
             db.execute("create index if not exists live_session on live (session)")
             db.execute("create index if not exists live_profile on live (profile)")
 
@@ -214,46 +228,115 @@ class Store:
         with self._db() as db:
             db.execute("delete from live where device_id = ?", (device_id,))
             db.execute("delete from viewing where device_id = ?", (device_id,))
+            db.execute("delete from shown where device_id = ?", (device_id,))
             return db.execute("delete from devices where device_id = ?", (device_id,)).rowcount > 0
 
     # [viewing] Which chat each device shows its person right now. A row lives for the seconds its device asked for
     # and is written again while the chat stays in front, so a device that sleeps, crashes or walks away stops
-    # counting by itself.
+    # counting by itself. A row that ends (the device says so, shows another chat, or stops saying it) leaves in
+    # `shown` the time it ended, for SHOWN_KEEP: a reply written before then was on that screen.
 
     def set_viewing(self, device_id: str, session: str, profile: str, expires_at: float,
                     now: float | None = None) -> tuple | None:
         """Writes the row; returns the (session, profile) this device was still showing before, if any."""
+        now = time.time() if now is None else now
         with closing(self._db()) as db, db:
-            before = db.execute("select session, profile from viewing where device_id = ? and expires_at > ?",
-                                (device_id, time.time() if now is None else now)).fetchone()
+            row = db.execute("select session, profile, expires_at from viewing where device_id = ?",
+                             (device_id,)).fetchone()
+            if row and ((row[0], row[1]) != (session, profile) or row[2] <= now):
+                _note_shown(db, device_id, row[0], row[1], min(row[2], now))   # what it showed, until when
             db.execute("insert or replace into viewing (device_id, session, profile, expires_at) values (?,?,?,?)",
                        (device_id, session, profile, expires_at))
-            return tuple(before) if before else None
+            return (row[0], row[1]) if row and row[2] > now else None
 
     # [read] A reply alert went out for this chat (note_alerted); the first device to show it afterwards takes the
     # mark (take_alerted), and the others are told to clear it. Marks older than ALERTED_KEEP no longer matter.
 
-    def note_alerted(self, session: str, profile: str, now: float | None = None) -> None:
+    def note_alerted(self, session: str, profile: str, now: float | None = None, message_id: int = 0) -> None:
         now = time.time() if now is None else now
         with closing(self._db()) as db, db:
             db.execute("delete from alerted where at <= ?", (now - ALERTED_KEEP,))
-            db.execute("insert or replace into alerted (session, profile, at) values (?,?,?)", (session, profile, now))
+            db.execute("insert into alerted (session, profile, at, message_id) values (?,?,?,?) "
+                       "on conflict(session,profile) do update set at=max(at,excluded.at), "
+                       "message_id=max(message_id,excluded.message_id)", (session, profile, now, message_id))
 
     def take_alerted(self, session: str, profile: str, now: float | None = None) -> bool:
+        return self._claim(session, profile, time.time() if now is None else now) is not None
+
+    def _claim(self, session: str, profile: str, now: float) -> int | None:
+        # Claim exactly the last alerted row, not MAX(messages.id) observed later. A reply that raced this report
+        # must remain available for the next read. Zero means the old marker had no message id.
+        with closing(self._db()) as db, db:
+            db.execute("begin immediate")
+            row = db.execute("select message_id from alerted where session=? and profile=? and at>? and at<=?",
+                             (session, profile, now - ALERTED_KEEP, now)).fetchone()
+            if row is None:
+                return None
+            db.execute("delete from alerted where session=? and profile=?", (session, profile))
+            db.execute("insert or replace into reply_reads values (?,?,?,?)", (session, profile, now, row[0]))
+            db.execute("delete from reply_reads where at <= ? or rowid in "
+                       "(select rowid from reply_reads order by at desc, rowid desc limit -1 offset 128)",
+                       (now - ALERTED_KEEP,))
+            return row[0]
+
+    def recent_reads(self, profile: str, now: float | None = None) -> list[dict]:
+        now = time.time() if now is None else now
+        # Optional enrichment: never wait on a writer or disclose other bots to a scoped registration.
+        with closing(sqlite3.connect(self.path, timeout=0)) as db:
+            rows = db.execute("select session, profile, at, through_id from reply_reads "
+                              "where (? = '*' or profile = ?) and at > ? and at <= ? "
+                              "order by at desc, rowid desc limit 8", (profile, profile, now - ALERTED_KEEP, now))
+            return [{"session": s, "profile": p, "readUs": int(t * 1_000_000), **({"throughId": i} if i else {})}
+                    for s, p, t, i in rows]
+
+    def take_alerted_chat(self, session: str, profile: str, now: float) -> Iterable[tuple[str, int]]:
+        """Claim each alerted segment of this chat, preserving the id its phone alert carried."""
+        # Yield the exact match before even looking at state.db: unavailable lineage must not cost this receipt.
+        if (through := self._claim(session, profile, now)) is not None:
+            yield session, through
+        with closing(self._db()) as db:
+            candidates = [r[0] for r in db.execute(
+                "select session from alerted where profile = ? and at > ?", (profile, now - ALERTED_KEEP))]
+        if not candidates:
+            return
+        # Only on screen entry, only outstanding marks in this profile. No state-table scan, no lock wait, and
+        # no long-lived cache of a lineage that may still be growing. Live Activities keep their shorter walk.
+        lineage = Lineage(hops=Lineage.LIMIT, timeout=0)
+        source, ancestors = lineage.info(profile, session)
+        if source == "subagent":
+            return
+        for candidate in candidates:
+            related = candidate in ancestors
+            if not related:
+                source, parents = lineage.info(profile, candidate)
+                related = source != "subagent" and session in parents
+            if related and (through := self._claim(candidate, profile, now)) is not None:
+                yield candidate, through
+
+    def clear_viewing(self, device_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
         with closing(self._db()) as db, db:
-            return db.execute("delete from alerted where session = ? and profile = ? and at > ?",
-                              (session, profile, now - ALERTED_KEEP)).rowcount > 0
-
-    def clear_viewing(self, device_id: str) -> bool:
-        with closing(self._db()) as db, db:
+            row = db.execute("select session, profile, expires_at from viewing where device_id = ?",
+                             (device_id,)).fetchone()
+            if row:
+                _note_shown(db, device_id, row[0], row[1], min(row[2], now))
             return db.execute("delete from viewing where device_id = ?", (device_id,)).rowcount > 0
 
     def viewed(self, now: float) -> list[tuple]:
-        """(device_id, session, profile) for every chat on show now; rows past their time are dropped."""
+        """(device_id, session, profile) for every chat on show now; rows past their time move to `shown`."""
         with closing(self._db()) as db, db:
+            for device_id, session, profile, expires_at in db.execute(
+                    "select device_id, session, profile, expires_at from viewing where expires_at <= ?", (now,)).fetchall():
+                _note_shown(db, device_id, session, profile, expires_at)
             db.execute("delete from viewing where expires_at <= ?", (now,))
+            db.execute("delete from shown where until <= ?", (now - SHOWN_KEEP,))
             return db.execute("select device_id, session, profile from viewing").fetchall()
+
+    def shown_since(self, at: float) -> list[tuple]:
+        """(device_id, session, profile) for every chat a device still had on screen at `at` or later, and no longer
+        has (`viewed` holds the ones it has now). Call `viewed` first: it moves rows that ran out here."""
+        with closing(self._db()) as db, db:
+            return db.execute("select device_id, session, profile from shown where until >= ?", (at,)).fetchall()
 
     def remove_token(self, token: str) -> None:
         with self._db() as db:
@@ -409,8 +492,22 @@ def check_activity_id(activity_id: str) -> None:
 
 
 VIEWING_TTL = (5.0, 120.0)   # the shortest and longest a device may ask its row to live, in seconds
+# [viewing] How long a chat that left a screen still counts for replies written while it was there: past the
+# ReplyWatcher's longest wait for a reply's row to say it ended (RECHECK_S), and a minute for polling.
+SHOWN_KEEP = 660.0
+# [viewing] A reply's row is stamped as Hermes stores its turn, after the words streamed onto the screen and the
+# turn's hooks ran (the messaging gateway stamps every row of a turn with the moment it stores them). A screen that
+# had the chat up to this long before that stamp had the reply come in.
+SHOWN_SLACK = 5.0
 ALERTED_KEEP = 7 * 86400.0    # [read] how long a chat's unread alert is remembered for clearing elsewhere
 _readers: dict = sys.__dict__.setdefault("_hermes_hq_push_readers", {})  # [read] this process's Dispatcher per data folder, for the silent "read" pushes
+
+
+def _note_shown(db: sqlite3.Connection, device_id: str, session: str, profile: str, until: float) -> None:
+    """[viewing] `device_id` had (session, profile) on screen until `until` (the latest such time is kept)."""
+    db.execute("insert into shown (device_id, session, profile, until) values (?,?,?,?) on conflict"
+               " (device_id, session, profile) do update set until = max(shown.until, excluded.until)",
+               (device_id, session, profile, until))
 
 
 def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, now: float | None = None,
@@ -419,7 +516,8 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
     all chats while actively using desktop) of bot `profile` (or '*' for all bots) on screen, in front of its person,
     for the next `ttl` seconds; the app says so again while that stays true. Any signed-in device may say it,
     registered for notifications or not (a desktop app with notifications off still shows the chat). Nothing but the
-    chat's id and the bot's name is kept, and only until the row runs out or the socket closes."""
+    chat's id and the bot's name is kept: while the row lives, and then for SHOWN_KEEP as when the chat stopped being
+    shown there (a reply written before that was read on this screen, even if its alert would go out after)."""
     check_device_id(device_id)
     valid_session = isinstance(session, str) and (session == "*" or bool(re.fullmatch(r"[A-Za-z0-9_.:@-]{1,200}", session)))
     valid_profile = isinstance(profile, str) and (profile == "*" or bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", profile)))
@@ -428,30 +526,51 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
             or isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl)):
         raise RouteError(400, "Invalid viewing report.")
     ttl = min(max(float(ttl), VIEWING_TTL[0]), VIEWING_TTL[1])
-    store = Store(root / "devices.db")
     at = time.time() if now is None else now
+    store = Store(root / "devices.db")
     before = store.set_viewing(device_id, session, profile, at + ttl, now=at)
     # [read] The chat just came on this screen (not a heartbeat of one already there) and a reply alert for it went
     # out unread: every other device takes that alert out of its Notification Center (app issue 784). Silent, sealed
     # like a settled approval; a device that doesn't know "read" only wakes for a moment.
     if session != "*" and profile != "*" and before != (session, profile):
         try:
-            if store.take_alerted(session, profile, now=at):
+            for alerted_session, through in store.take_alerted_chat(session, profile, now=at):
                 if submit is None:
                     reader = _readers.get(str(root))
                     if reader is None:
                         reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
                     submit = reader.submit
-                submit(Push("read", session=session, profile=profile, settled=True, skip=device_id))
+                submit(Push("read", session=alerted_session, profile=profile, settled=True, skip=device_id,
+                            read_us=int(at * 1_000_000), through_id=through))
         except Exception as error:  # clearing elsewhere is a nicety: the report itself still counts
             log.info(f"{NAME} read push failed (%s)", type(error).__name__)
     return {"ok": True, "ttl": ttl}
 
 
-def clear_viewing(root: Path, device_id: str) -> dict:
+def settle_task(root: Path, task_id: str, profile: str, submit: Callable | None = None) -> bool:
+    """[915] A task just went done (ticked in the app on any device, or finished by a bot): every device takes its
+    delivered alert for that task out of Notification Center. Silent and sealed like a settled approval (the app's
+    `settle(request:)` drops delivered alerts whose `dispatch.request` is the task's id); no device is skipped, so
+    the one it was ticked on clears too. Best effort: never raises."""
+    if not isinstance(task_id, str) or not task_id:
+        return False
+    try:
+        if submit is None:
+            reader = _readers.get(str(root))
+            if reader is None:
+                reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
+            submit = reader.submit
+        submit(Push("task", request=task_id, profile=profile or "", settled=True))
+        return True
+    except Exception as error:
+        log.info(f"{NAME} task settle push failed (%s)", type(error).__name__)
+        return False
+
+
+def clear_viewing(root: Path, device_id: str, now: float | None = None) -> dict:
     """DELETE /viewing/<device>: the chat left the screen, or the app left the front."""
     check_device_id(device_id)
-    Store(root / "devices.db").clear_viewing(device_id)
+    Store(root / "devices.db").clear_viewing(device_id, now=now)
     return {"ok": True}
 
 
@@ -641,6 +760,15 @@ class Push:
     to: str = ""       # only this device (a Device Access wake-up goes to the phone the request is for)
     skip: str = ""     # [read] every device but this one (the one the chat was read on)
     queued: float = 0.0  # when the Dispatcher took it (its clock): a reply alert too late to matter isn't retried
+    question_closed: threading.Event | None = None  # shared by the worker and any per-device copies
+    question_deferred: bool = False
+    written: float = 0.0  # [viewing] a reply's: when its row was stored (epoch); a screen showing the chat then had it
+
+    sent_us: int = 0  # gateway wall clock, fixed across retries; never compare against the device clock
+    read_us: int = 0
+    message_id: int = 0  # messages.id from ReplyWatcher, scoped to this bot and segment
+    through_id: int = 0  # highest alerted row at viewing time
+    reads: list[dict] | None = None
 
     def payload(self, previews: bool = True, account: str = "") -> dict:
         dispatch = {k: v for k, v in {
@@ -679,8 +807,30 @@ class Push:
         if not device.seal:
             return payload, self.collapse_id
         key = seal_key(device.seal)
+        # Preserve one banner per chat, including on older apps. Delivery identity belongs inside the seal.
         collapse = hmac.new(hashlib.sha256(b"dispatch-push collapse\n" + key).digest(), self.collapse_id.encode(),
                             hashlib.sha256).hexdigest()[:32]
+        if device.account and (self.sent_us or self.read_us or self.reads):
+            dispatch = dict(payload["dispatch"])
+            if self.sent_us:
+                dispatch["sentUs"] = self.sent_us
+                if self.message_id:
+                    dispatch["messageId"] = self.message_id
+            if self.read_us:
+                dispatch["readUs"] = self.read_us
+                if self.through_id:
+                    dispatch["throughId"] = self.through_id
+            marks = (self.reads or [])[:8] if not self.settled else []
+            # Measure the actual outer box (including base64 and JSON overhead). Shed the oldest hints first,
+            # never the new alert or its actions. Leave headroom for relay reserialization.
+            while True:
+                candidate = {**dispatch, "reads": marks} if marks else dispatch
+                outer = sealed({**payload, "dispatch": candidate}, key)
+                if len(outer["seal"]["box"]) <= 3072 and len(json.dumps(outer).encode()) <= 3500:
+                    return outer, collapse
+                if not marks:
+                    break
+                marks = marks[:-1]
         return sealed(payload, key), collapse
 
 
@@ -817,17 +967,46 @@ def input_push(kwargs: dict, profile: str, sender: str = "") -> Push | None:
                 profile=profile, sender=sender, text=str(detail or "")[:4000], ask=ask)
 
 
-def remember_input(sent: dict, push: Push, limit: int = 256) -> None:
-    sent[push.request] = push
-    while len(sent) > limit:
-        sent.pop(next(iter(sent)))
+_input_lock = threading.Lock()
 
 
-def settled_input(kwargs: dict, sent: dict[str, Push]) -> Push | None:
-    """``on_human_input_resolved`` (answered, skipped, timed out or withdrawn): withdraw the alert sent for it."""
-    push = sent.pop(str(kwargs.get("request_id") or ""), None)
-    if push is None:
-        return None
+def remember_input(sent: dict, push: Push, limit: int = 256) -> bool:
+    """Claim the request once. Keep only the id of a recently closed question to reject replay."""
+    with _input_lock:
+        if push.ask == "clarify":
+            if push.request in sent:
+                return False
+            push.question_closed = threading.Event()
+        sent[push.request] = push
+        while len(sent) > limit:
+            # Discard tombstones before live requests. Never re-alert a question we can no longer settle.
+            oldest = next((key for key, value in sent.items() if value is None), next(iter(sent)))
+            old = sent.pop(oldest)
+            if old and old.question_closed:
+                old.question_closed.set()
+        return True
+
+
+def settled_input(kwargs: dict, sent: dict[str, Push | None]) -> Push | None:
+    """Cancel at hook time: a queued alert or due retry can run before the worker sees the withdrawal."""
+    request = str(kwargs.get("request_id") or "")
+    with _input_lock:
+        push = sent.get(request)
+        if push is None:
+            # Resolution may race a slow viewer lookup. Never evict a live request for a tombstone.
+            if kwargs.get("kind") == "clarify" and request not in sent and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request):
+                if len(sent) >= 256:
+                    old = next((key for key, value in sent.items() if value is None), None)
+                    if old is None:
+                        return None
+                    del sent[old]
+                sent[request] = None
+            return None
+        if push.question_closed:
+            push.question_closed.set()
+            sent[request] = None
+        else:
+            del sent[request]
     return Push("input", session=push.session, request=push.request, session_key=push.session_key,
                 profile=push.profile, settled=True)
 
@@ -922,9 +1101,12 @@ class DirectAPNs:
 
     def send(self, device: Device, push: Push) -> None:
         payload, collapse = push.for_device(device)
-        status, reason, stderr = self._post(device.environment, device.token, [
-            f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.settled else 'alert'}",
-            f"apns-priority: {5 if push.settled else 10}", f"apns-collapse-id: {collapse}"], payload)
+        headers = [f"apns-topic: {device.topic}", f"apns-push-type: {'background' if push.settled else 'alert'}",
+                   f"apns-priority: {5 if push.settled else 10}", f"apns-collapse-id: {collapse}"]
+        if push.kind == "read" and push.settled:
+            # Don't queue an offline wake. iOS may still delay an accepted push; the sealed cutoff is authoritative.
+            headers.append("apns-expiration: 0")
+        status, reason, stderr = self._post(device.environment, device.token, headers, payload)
         if status == "200":
             return
         if status == "410" or reason in ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"):
@@ -980,7 +1162,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.108"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.109"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
@@ -1172,6 +1354,26 @@ _OPEN_SQL = f"""SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_
   WHERE m.id > ? AND m.id <= ? AND m.finish_reason IS NULL AND {_APP_REPLY} {{replay}}"""
 
 
+def reply_stamps(db: sqlite3.Connection, row_ids: list[int]) -> dict[int, float]:
+    """[viewing] When each reply row was stored (Hermes's epoch `timestamp`), by id; {} when the rows don't say."""
+    if not row_ids:
+        return {}
+    try:
+        marks = ",".join("?" * len(row_ids))
+        found = db.execute(f"SELECT id, timestamp FROM messages WHERE id IN ({marks})", row_ids).fetchall()
+    except sqlite3.Error:
+        return {}  # an older database without the column: the check asks only about now, as before
+    stamps = {}
+    for row_id, at in found:
+        try:
+            at = float(at)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(at) and at > 0:
+            stamps[row_id] = at
+    return stamps
+
+
 def reply_history_filter(db: sqlite3.Connection, cutoff: float) -> tuple[str, tuple]:
     """Compaction reissues the retained tail with fresh row ids, but its original epoch timestamps.
 
@@ -1181,9 +1383,18 @@ def reply_history_filter(db: sqlite3.Connection, cutoff: float) -> tuple[str, tu
     reject stale timestamps even if the originals were deleted. No timestamp column/value: legacy behavior.
     The age budget covers ReplyWatcher's entire pending window plus a minute for polling/scheduling.
     Apply this to Health and live-card endings too: replayed history did not finish a new turn.
+
+    A copy can also come back with a fresh timestamp (a kept-tail message that lost its time is stamped at the commit:
+    Hermes _insert_message_rows, and _carry_parent_timestamps only reads rows the archive just retired) or with its
+    text rewritten. What every copy keeps is the message's own id, `message_uid` (Hermes keeps it on every insert of an
+    already-stored message and on every column clone), so an earlier row of the chat with the same uid marks it too.
     """
-    if "timestamp" not in {row[1] for row in db.execute("PRAGMA table_info(messages)")}:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+    if "timestamp" not in columns:
         return "", ()
+    same = "old.content = m.content AND old.timestamp = m.timestamp"
+    if "message_uid" in columns:
+        same = f"({same}) OR (COALESCE(m.message_uid, '') != '' AND old.message_uid = m.message_uid)"
     sessions = "old.session_id = m.session_id"
     if "parent_session_id" in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}:
         # UNION (not UNION ALL) also terminates if a malformed lineage contains a cycle.
@@ -1196,8 +1407,38 @@ def reply_history_filter(db: sqlite3.Connection, cutoff: float) -> tuple[str, tu
     return f"""AND (typeof(m.timestamp) NOT IN ('integer', 'real') OR (
         m.timestamp >= ? AND NOT EXISTS (
             SELECT 1 FROM messages old WHERE {sessions} AND old.id < m.id
-            AND old.role = m.role AND old.content = m.content AND old.timestamp = m.timestamp
+            AND old.role = m.role AND ({same})
         )))""", (cutoff,)
+
+
+def chat_root(db: sqlite3.Connection, session: str, hops: int = 64) -> str:
+    """The first session of a chat that compaction carried on in new session rows (parents that ended with
+    `compression`); the session itself on a database without that lineage. Keys what a chat was last alerted."""
+    try:
+        for _ in range(hops):
+            row = db.execute("SELECT p.id FROM sessions s JOIN sessions p ON p.id = s.parent_session_id"
+                             " WHERE s.id = ? AND p.end_reason = 'compression'", (session,)).fetchone()
+            if not row or not row[0] or row[0] == session:
+                break
+            session = str(row[0])
+    except sqlite3.Error:
+        pass
+    return session
+
+
+def text_digest(text: str) -> str:
+    return hashlib.sha256(" ".join(str(text or "").split()).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def alert_log(push: "Push", outcome: str, reason: str = "", devices: int = 0) -> None:
+    """One INFO line per alert sent or skipped, metadata only: its category and kind, the chat as a hash, the length
+    of its text, and why it went nowhere. Never the words, the chat's id or the bot's name."""
+    category = ("update" if push.settled else "request" if priority(push) == 0
+                else "reply" if push.kind == "turnDone" else "other")
+    chat = hashlib.sha256(push.session.encode()).hexdigest()[:12] if push.session else "-"
+    tail = f"devices={devices}" if outcome == "sent" else f"reason={reason or 'none'}"
+    log.info(f"{NAME} alert %s category=%s kind=%s chat=%s len=%d %s",
+             outcome, category, push.kind, chat, len(push.text or ""), tail)
 
 
 # A reply that is only Hermes's "[SILENT]" (a bot that read a scheduled job's or another bot's message and has nothing
@@ -1476,6 +1717,13 @@ class ReplyWatcher:
 
     RECHECK_S = 600.0
     RECHECK_MAX = 256
+    # A reply that says word for word what the chat's last alert said, this soon after it, is not news: a background
+    # turn that ends by repeating the reply the person already read (the model after a compaction), or a copy of it
+    # that kept no identity. The chat shows it; the phone stays quiet. A short answer ("Done.") is said again for real
+    # often enough that it keeps alerting.
+    REPEAT_S = 3600.0
+    REPEAT_MIN_CHARS = 40
+    ALERTED_MAX = 512
 
     def __init__(self, root: Path, submit: Callable[[Push], None], sender: Callable[[str], str] = profile_sender,
                  health: Health | None = None, clock: Callable[[], float] = time.monotonic,
@@ -1486,6 +1734,8 @@ class ReplyWatcher:
         self.turn_ended = turn_ended
         self.seen: dict[Path, int] = {}
         self.open: dict[Path, dict[int, float]] = {}
+        # (profile, the chat's first session) -> (digest of the text its last alert said, when): see REPEAT_S.
+        self.alerted: dict[tuple[str, str], tuple[str, float]] = {}
 
     def databases(self) -> list[tuple[str, Path]]:
         found = [("default", self.root / "state.db")]
@@ -1535,6 +1785,8 @@ class ReplyWatcher:
                                if not silent_reply(content) and written_to_bot(db, session, row_id, content)}
                     cards = {row_id: card for row_id, session, content, _ in rows
                              if says_nothing(content) and (card := shown_alert(db, session, row_id))}
+                    roots = {session: chat_root(db, session) for session in {row[1] for row in rows}}
+                    stamps = reply_stamps(db, [row_id for row_id, *_ in rows])
             except sqlite3.Error:
                 continue  # busy, or not a Hermes database yet: next pass
             for row_id, *_ in rows:
@@ -1555,17 +1807,32 @@ class ReplyWatcher:
                         self.turn_ended(profile, session)
                     except Exception:
                         log.debug(f"{NAME} live end skipped", exc_info=True)
-            last: dict[str, tuple[str, str]] = {}
+            last: dict[str, tuple[str, str, int]] = {}
             for row_id, session, content, source in sorted(rows):
                 card = cards.get(row_id, "")
                 if not card and (silent_reply(content) or (session in rooms and room_pass(content))):
+                    alert_log(Push("turnDone", session=session, profile=profile), "skipped", "silent")
                     continue
                 if row_id in to_bots:
+                    alert_log(Push("turnDone", session=session, profile=profile, text=str(content)), "skipped", "to-bot")
                     continue  # for another bot: nothing new for the owner (a reply to them in the same burst alerts)
-                last[session] = (card or without_closing_marker(str(content)), source)  # a burst: its last reply
-            for session, (content, source) in last.items():
-                self.submit(Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
-                                 text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else ""))
+                last[session] = (card or without_closing_marker(str(content)), source, row_id)  # a burst: its last reply
+            wall = time.time()
+            for session, (content, source, row_id) in last.items():
+                item = Push("turnDone", session=session, profile=profile, sender=self.sender(profile), message_id=row_id,
+                            text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else "",
+                            written=stamps.get(row_id, 0.0))
+                key, digest = (profile, roots.get(session, session)), text_digest(content)
+                before = self.alerted.get(key)
+                if (before and before[0] == digest and 0 <= wall - before[1] < self.REPEAT_S
+                        and len(" ".join(str(content).split())) >= self.REPEAT_MIN_CHARS):
+                    alert_log(item, "skipped", "repeat")
+                    continue
+                self.alerted.pop(key, None)
+                self.alerted[key] = (digest, wall)
+                while len(self.alerted) > self.ALERTED_MAX:
+                    del self.alerted[next(iter(self.alerted))]
+                self.submit(item)
                 sent += 1
         return sent
 
@@ -1649,6 +1916,7 @@ class Dispatcher:
             # Goal and auto-continue loops end several turns back to back: one alert per burst.
             with self._lock:
                 if now - self.last_turn.get(push.session, -1e9) < self.debounce_s:
+                    alert_log(push, "skipped", "burst")
                     return
                 self.last_turn[push.session] = now
                 if len(self.last_turn) > 64:  # only sessions still inside their burst window matter
@@ -1681,21 +1949,35 @@ class Dispatcher:
         quiet_predecessor()  # one alert per event, even with dispatch-push still loaded beside this plugin
         sender = self.sender_factory()
         if sender is None:
+            alert_log(push, "skipped", "no-sender")
             return 0
         push.queued = push.queued or self.clock()
         if push.settled and self.retries:
             # Answered: a retry of its alert would only put back what this withdraws.
-            kept = [item for item in self.retries if item[5].request != push.request or item[5].settled]
+            kept = [item for item in self.retries if item[5].request != push.request or item[5].settled
+                    or (item[5].ask == "clarify" and (push.kind != "input" or item[5].profile != push.profile))]
             if len(kept) != len(self.retries):
                 self.health.record("dropped:settled", "An approval was answered before its alert could be sent", len(self.retries) - len(kept))
                 self.retries = kept
                 heapq.heapify(self.retries)
-        if push.kind == "turnDone" and not only and not push.to and self.being_read(push):
-            # [viewing] The reply is on a screen in front of its person now: no device buzzes for it. Only replies:
-            # an approval, a question or a task still alerts everywhere, because a bot is waiting on it.
-            self.health.record("quiet:viewing", "A reply was already on screen on one of your devices, so no alert was sent")
+        question = push.kind == "input" and push.ask == "clarify" and not push.settled
+        if question and push.question_closed and push.question_closed.is_set():
+            alert_log(push, "skipped", "settled")
             return 0
-        sent = 0
+        if question and self.being_read(push):
+            # Reuse the worker's timer, not a thread per question. A lease is not an answer.
+            # Preserve the target and attempt of a failed device; never re-alert successful peers.
+            heapq.heappush(self.retries, (self.clock() + 5.0, priority(push), next(self._seq), attempt, only, push))
+            if not push.question_deferred:
+                push.question_deferred = True
+                self.health.record("quiet:viewing", "Question deferred while the chat is on screen")
+                alert_log(push, "deferred", "viewing")
+            return 0
+        if push.kind == "turnDone" and not only and not push.to and self.being_read(push):
+            self.health.record("quiet:viewing", "A reply was already on screen on one of your devices, so no alert was sent")
+            alert_log(push, "skipped", "viewing")
+            return 0
+        sent = matched = 0
         for device in self.store.devices():
             if (device.topic != TOPIC or device.profile not in ("*", push.profile)
                     or not device.wants(push.kind) or (push.outside and not device.wants("outside"))
@@ -1705,26 +1987,47 @@ class Dispatcher:
             # Registered before relay mode, without a key: the relay takes only sealed alerts.
             if isinstance(sender, Relay) and not device.seal:
                 continue
-            sent += self._send(sender, device, push, attempt)
+            if question and push.question_closed and push.question_closed.is_set():
+                break
+            matched += 1
+            if push.kind == "turnDone" and not push.settled and not push.sent_us:
+                push.sent_us = time.time_ns() // 1_000
+            reads = None
+            if device.account and device.seal and not push.settled:
+                try:
+                    reads = self.store.recent_reads(device.profile) or None
+                except Exception as error:
+                    log.info(f"{NAME} recent reads unavailable (%s)", type(error).__name__)
+            event = replace(push, reads=reads) if reads or push.reads else push
+            sent += self._send(sender, device, event, attempt)
+        if sent:
+            alert_log(push, "sent", devices=sent)
+        else:
+            alert_log(push, "skipped", "failed" if matched else "no-device")
         if sent and push.kind == "turnDone" and push.session and not push.settled:
             try:  # [read] so the first device to show the chat can clear this alert from the others
-                self.store.note_alerted(push.session, push.profile)
+                self.store.note_alerted(push.session, push.profile, message_id=push.message_id)
             except Exception as error:
                 log.info(f"{NAME} alerted mark failed (%s)", type(error).__name__)
         return sent
 
     def being_read(self, push: Push) -> bool:
-        """A device reports this reply's chat (or desktop-wide '*' presence) as active on screen now. The chat may have
-        changed id mid-turn (compression): the id the device knows is then one of the new id's ancestors."""
+        """A device reports this reply's chat (or desktop-wide '*' presence) as active on screen now, or had it on
+        screen when the reply was written or since (its words came in there: read, though that screen moved on before
+        this alert could go out). Any one device is enough. The chat may have changed id mid-turn (compression): the
+        id the device knows is then one of the new id's ancestors."""
         if not push.session:
             return False
         try:
             all_rows = self.store.viewed(time.time())
+            if push.written:
+                all_rows += self.store.shown_since(push.written - SHOWN_SLACK)
             if not all_rows:
                 return False
-            if any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
+            # Desktop presence and historical views can quiet a reply, not a pending question.
+            if push.kind == "turnDone" and any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
                 return True
-            rows = [row for row in all_rows if row[2] == push.profile]
+            rows = [row for row in all_rows if row[2] == push.profile and row[1] != "*"]
             if not rows:
                 return False
             if any(row[1] == push.session for row in rows):
@@ -1809,8 +2112,8 @@ class Lineage:
     HOPS = 4
     LIMIT = 256
 
-    def __init__(self, root: Callable[[], Path] = _hermes_root):
-        self.root = root
+    def __init__(self, root: Callable[[], Path] = _hermes_root, *, hops: int = HOPS, timeout: float = 1):
+        self.root, self.hops, self.timeout = root, hops, timeout
         self.known: dict = {}
 
     def path(self, profile: str) -> Path:
@@ -1829,14 +2132,14 @@ class Lineage:
         if not path.is_file():
             return nothing
         try:
-            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)) as db:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=self.timeout)) as db:
                 row = db.execute("SELECT source, parent_session_id FROM sessions WHERE id = ?", (session,)).fetchone()
                 if row is None:
                     return nothing  # not written yet: asked again next time
                 source, parent = row
                 ancestors = []
                 settled = not parent
-                while parent and len(ancestors) < self.HOPS:
+                while parent and len(ancestors) < self.hops:
                     up = db.execute("SELECT end_reason, parent_session_id FROM sessions WHERE id = ?", (parent,)).fetchone()
                     if up is None or up[0] != "compression":
                         break

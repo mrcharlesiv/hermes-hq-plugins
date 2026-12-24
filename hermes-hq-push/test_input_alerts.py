@@ -5,11 +5,13 @@ Standard library only (sealing checks skip without ``cryptography``); no Hermes 
 """
 import base64
 import importlib.util
+import os
 import secrets
 import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -196,8 +198,31 @@ class PluginHooks(unittest.TestCase):
         self.plugin.on_human_input_resolved(**request(), outcome="provided")
         self.assertEqual(self.queued, [])
 
+    def chat_context(self, key="", source="", serves=False, cron=False):
+        """Use the real eligibility helpers, with only Hermes's thread-local context stood in."""
+        env = {"HERMES_SESSION_SOURCE": source, "HERMES_CRON_SESSION": "1" if cron else ""}
+        context = types.ModuleType("gateway.session_context")
+        context.bound_session_key = lambda: key
+        context.get_session_env = lambda name, default="": env.get(name, default)
+        gateway = types.ModuleType("gateway")
+        gateway.session_context = context
+        modules = {"gateway": gateway, "gateway.session_context": context,
+                   "tui_gateway.server": types.ModuleType("tui_gateway.server")}
+        self.enterContext(mock.patch.dict(sys.modules, modules))
+        self.enterContext(mock.patch.dict(os.environ, {"HERMES_INTERACTIVE": "1" if serves else "0"}))
+        self.plugin.gateway_logins.turn = lambda: None
+        self.assertIs(self.plugin._serves_app_sessions(), serves)
+
     def test_browser_ask_user_alerts_then_settles(self):
-        self.plugin._serves_app_sessions = lambda: True
+        # Classic hermes serve: no gateway key; the process gate remains a supported fallback.
+        self.chat_context(serves=True)
+        self.browser_ask_and_settle()
+
+    def test_browser_ask_user_alerts_in_unified_gateway_bot_chat(self):
+        self.chat_context(key=f"agent:default:local:dm:{SESSION}", source="local")
+        self.browser_ask_and_settle()
+
+    def browser_ask_and_settle(self):
         self.plugin._named_site = lambda *a, **kw: None
         self.plugin._live_step = lambda *a, **kw: None
         self.plugin.pre_tool_call(
@@ -220,7 +245,18 @@ class PluginHooks(unittest.TestCase):
         )
 
     def test_browser_ask_user_quiet_outside_app_server(self):
-        self.plugin._serves_app_sessions = lambda: False
+        self.chat_context()
+        self.browser_ask_stays_quiet()
+
+    def test_browser_ask_user_quiet_in_telegram_even_in_app_server(self):
+        self.chat_context(key="agent:default:telegram:dm:12345", source="telegram", serves=True)
+        self.browser_ask_stays_quiet()
+
+    def test_browser_ask_user_quiet_in_cron_even_with_local_key(self):
+        self.chat_context(key=f"agent:default:local:dm:{SESSION}", source="local", cron=True)
+        self.browser_ask_stays_quiet()
+
+    def browser_ask_stays_quiet(self):
         self.plugin._named_site = lambda *a, **kw: None
         self.plugin._live_step = lambda *a, **kw: None
         self.plugin.pre_tool_call(

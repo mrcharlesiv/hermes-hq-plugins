@@ -78,6 +78,20 @@ to completion and block events using the same delivery rules as kanban_create.
 0.9.108: video_gen_guard.py stops Hermes's ``video_generate`` dynamic schema builder from forcing a full
 plugin unload/reload on every turn when no ``video_gen`` provider is configured or multiple are available;
 steps aside automatically once upstream Hermes fixes it.
+0.9.109: finishing a task through the app PATCH or a bot's tasks_update sends a silent settled push with its task id,
+so supporting apps withdraw that task's delivered alerts on every device (push.settle_task).
+0.9.109: gateway_logins.py finds Hermes's local adapter through the gateway runner (not only the ones it saw being
+built) and keeps the state its wrappers and the pre_tool_call hook share in one place however many times this file is
+loaded, so a bot's clarify in a Bot Chat turn nobody typed (another bot's message) reaches the app again (#60); it logs
+once, with a short reason code, why a question wasn't sent. In a unified gateway (the messaging gateway and the app's
+listener in one process) the same holds: a process that serves the app no longer steps aside for a producer turn's
+question or approval, since Hermes refuses those there too when no viewer holds session:respond / session:approve.
+0.9.109: the clarify guard says which rule held a card (no visible text this turn / tools ran since the explanation)
+and what to do; clarify_context.py adds an optional ``context`` to clarify through ``register_tool(override=True)``
+(operator consent: allow_tool_override), which the guard counts as shown and gateway_logins puts above the question.
+0.9.109: reading a chat clears outstanding reply alerts across its compression lineage, preserving each alert's
+session id in the silent read receipt. Exact matches need no state.db read; heartbeats do not repeat receipts.
+0.9.109: include recent read cutoffs in sealed alerts without changing the per-chat collapse id.
 """
 import importlib.util
 import logging
@@ -133,6 +147,9 @@ _stamp_spec.loader.exec_module(card_stamping)
 _show_spec = importlib.util.spec_from_file_location("hermes_hq_push_show_first", Path(__file__).with_name("show_first.py"))
 show_first = importlib.util.module_from_spec(_show_spec)
 _show_spec.loader.exec_module(show_first)
+_context_spec = importlib.util.spec_from_file_location("hermes_hq_clarify_context", Path(__file__).with_name("clarify_context.py"))
+clarify_context = importlib.util.module_from_spec(_context_spec)
+_context_spec.loader.exec_module(clarify_context)
 if "hermes_hq_drafts" in sys.modules:   # one copy for this process: the tool, the guard and the route share it
     drafts = sys.modules["hermes_hq_drafts"]
 else:
@@ -363,21 +380,22 @@ def on_human_input_request(**kwargs):
     """A bot in an app chat waits for a password, login, code, secret or answer: alert the phone, as an approval does,
     so the prompt isn't missed while the app is in the background (its socket closed, nothing shows the card)."""
     try:
-        if not _serves_app_sessions():
+        kind = str(kwargs.get("kind") or "")
+        path = gateway_logins.socket_path(push.data_dir())
+        # [job-asks] A question the app can answer is alerted here, once, as a desktop prompt: native viewer controls,
+        # or the producer bridge into the app's copy of the chat, in a unified gateway (this process serves the app too)
+        # as in a messaging-only one. In a standalone server nothing qualifies (no gateway adapter holds the chat).
+        if kind == "clarify" and gateway_logins.clarify_delivery(
+                path, str(kwargs.get("session_key") or "")) in ("viewer", "bridge"):
+            kwargs = {**kwargs, "platform": "desktop"}
+        elif not _serves_app_sessions():
             # [gateway-logins] A vault prompt in a gateway turn that goes to the app's copy of the chat (0.9.17).
-            # [job-asks] So does a question in a job's Bot Chat turn (0.9.57).
-            kind = str(kwargs.get("kind") or "")
-            path = gateway_logins.socket_path(push.data_dir())
-            if kind.startswith("vault_"):
-                if not gateway_logins.would_ask(path):
-                    return
-            elif kind != "clarify" or not gateway_logins.would_forward_clarify(path, str(kwargs.get("session_key") or "")):
+            if not kind.startswith("vault_") or not gateway_logins.would_ask(path):
                 return
             kwargs = {**kwargs, "platform": "desktop"}
         profile = _profile()
         item = push.input_push(_in_its_chat(kwargs, profile), profile, _sender(profile))
-        if item is not None:
-            push.remember_input(_sent_inputs, item)
+        if item is not None and push.remember_input(_sent_inputs, item):
             _dispatcher_for().submit(item)
     except Exception:
         log.debug("hermes-hq-push input hook failed", exc_info=True)
@@ -598,14 +616,15 @@ def on_interim_message(session_id="", text="", **kwargs):
 def _job_clarify(tool_name):
     """[job-asks] clarify in a job's Bot Chat turn, in the gateway: note where the chat is for the question's send
     (gateway_logins.note_clarify); when the app can't be reached to show it, tell the bot at once to ask in its
-    reply instead (Hermes would refuse the question). Only in the messaging gateway; never raises."""
-    if tool_name != "clarify" or _serves_app_sessions():
+    reply instead (Hermes would refuse the question). Also in a unified gateway that serves the app (the alert for
+    such a question goes the serving branch of ``on_human_input_request``, once); never raises."""
+    if tool_name != "clarify":
         return None
     try:
         from tools import approval_context
         key = approval_context.get_current_session_key(default="")
         if not push.bot_chat(key):
-            return None
+            return gateway_logins.declined("not_bot_chat", key)
         path = gateway_logins.socket_path(push.data_dir())
         gateway_logins.note_clarify(path, key)
         message = gateway_logins.clarify_unreachable(path, key)
@@ -682,7 +701,8 @@ _sent_browser_asks: dict = {}
 def _browser_ask_alert(args, kwargs):
     """[0.9.89] Alert the phone when a bot hands its browser over with browser_ask_user so it doesn't time out unseen."""
     try:
-        if not _serves_app_sessions():
+        # Eligibility belongs to this turn, not the process: unified gateways host local Bot Chats too.
+        if not _in_app_chat():
             return
         reason = str((args or {}).get("reason") or "").strip()
         if not reason:
@@ -861,8 +881,8 @@ def _gateway_logins():
         log.info("hermes-hq-push: moved logins %s", gateway_logins.install_moved())
     except Exception:
         log.debug("hermes-hq-push: moved logins not installed", exc_info=True)
-    try:  # [job-asks] the gateway's local chats; in the server it steps aside at each call (gateway_logins._serving)
-        gateway_logins.set_context_reader(show_first.take_gateway_context)
+    try:  # [job-asks] the gateway's local chats; in a standalone server no adapter holds the app's chats, so it steps aside at each call (gateway_logins.job_turn)
+        gateway_logins.set_context_reader(show_first.take_gateway_context, show_first.take_clarify_context)
         log.info("hermes-hq-push: questions in job turns %s", gateway_logins.install_job_asks(push.data_dir()))
     except Exception:
         log.debug("hermes-hq-push: questions in job turns not installed", exc_info=True)
@@ -1049,9 +1069,15 @@ def _tasks_notify(task: dict, profile: str) -> None:
     log.info("hermes-hq-push: tasks push sent (%s)", task.get("status"))
 
 
+def _tasks_settle(task: dict, profile: str) -> None:
+    """[915] A bot finished a task: its alert leaves every device's Notification Center (silent settle push)."""
+    push.settle_task(push.data_dir(), task.get("id") or "", profile, submit=_dispatcher_for().submit)
+    log.info("hermes-hq-push: tasks settle push sent")
+
+
 def _tasks_tools(ctx):
     try:
-        tasks.register_tools(ctx, _tasks_store, _profile, _tasks_notify, goals.person_in)
+        tasks.register_tools(ctx, _tasks_store, _profile, _tasks_notify, goals.person_in, _tasks_settle)
         log.info("hermes-hq-push: tasks finish on their word on")   # 0.9.81: the restart's proof of load
     except Exception:
         log.warning("hermes-hq-push: tasks tools not registered", exc_info=True)
@@ -1160,6 +1186,10 @@ def register(ctx):
         on_unload(lambda o=owner: _unload(o))
     else:
         _guard_owner = None
+    try:
+        clarify_context.register(ctx, show_first)
+    except Exception:
+        log.debug("hermes-hq-push: clarify context not set up", exc_info=True)
     ctx.register_hook("pre_approval_request", pre_approval_request)
     ctx.register_hook("post_approval_response", post_approval_response)
     ctx.register_hook("pre_tool_call", pre_tool_call)
