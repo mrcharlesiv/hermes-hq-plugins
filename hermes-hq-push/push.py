@@ -59,6 +59,8 @@ sys.modules[_steps_spec.name] = live_steps  # its dataclass looks its module up 
 _steps_spec.loader.exec_module(live_steps)
 
 KINDS = ("turnDone", "approval", "outside", "input", "task")
+# Silent wake-ups a device asks for when it registers (never an alert): the shared task list changed somewhere.
+WAKES = ("tasks",)
 TOPIC = "com.charlesmcdowell.dispatch"
 APPROVAL_CATEGORY = "DISPATCH_APPROVAL"
 CHOICES = ("once", "deny")
@@ -162,7 +164,7 @@ class Device:
     account: str = ""  # the app's opaque account tag, echoed in alerts so it knows which gateway sent them
 
     def wants(self, kind: str) -> bool:
-        if kind == "outside":  # opt-in: a registration from before 0.9 never asked for these
+        if kind == "outside" or kind in WAKES:  # opt-in: an app that never asked for these wouldn't know them
             return self.kinds.get(kind) is True
         return self.kinds.get(kind, True) is not False
 
@@ -439,7 +441,7 @@ def registration(device_id: str, token: str, environment: str, topic: str,
     # The tag is opaque; one that isn't the app's hash is dropped, not refused (alerts then carry none).
     tag = account.lower() if account and re.fullmatch(r"[0-9a-fA-F]{64}", account) else ""
     return Device(device_id, token.lower(), environment, topic, profile,
-                  {k: bool(v) for k, v in (kinds or {}).items() if k in KINDS}, previews is not False, seal or "", tag)
+                  {k: bool(v) for k, v in (kinds or {}).items() if k in KINDS + WAKES}, previews is not False, seal or "", tag)
 
 
 def remove_device(root: Path, device_id: str) -> dict:
@@ -699,11 +701,13 @@ def status_body(root: Path, sender) -> dict:
     `viewing` (0.9.66): PUT /viewing/<device> says which chat a device has in front of its person; a reply written in
     that chat alerts no other device while it does (a tester: the iPhone buzzed for a reply being read on the Mac).
     dashboard-tile skill's template fits itself to its tile and its check draws the app's real windows (a tester's
-    status boards came out cut off and crowded); the app can offer an update to a plugin without it."""
+    status boards came out cut off and crowded); the app can offer an update to a plugin without it.
+    `taskChanges` (0.9.110): a device that registers kind "tasks" gets a silent push whenever the shared task list
+    changes, and connected apps the plugin event `tasks.changed` (TasksWatcher)."""
     store = Store(root / "devices.db")
     return {"ok": True, "version": 6, "plugin": NAME, "pluginVersion": PLUGIN_VERSION,
             "delivery": type(sender).__name__ if sender else None,
-            "kinds": list(KINDS), "seal": SEALS, "replies": "watcher", "desktopThemes": True, "tileFit": True, "restartGuard": True, "videoGenGuard": True, "perfLogs": True, "moments": True, "outside": True, "ownChats": True, "cronWorking": True, "passwordChats": True, "replyBack": True, "input": True, "sessionWorking": True, "quietStandIns": True, "desktopOpens": True, "askCards": True, "pagePreviews": True, "warmup": True, "desktopForward": True, "gatewayLogins": True, "namedSites": True, "deviceAccess": True, "serveWorking": True, "deviceAccessKinds": True, "deviceAccessHealthTypes": True, "liveSteps": True, "liveEnds": True, "liveQuick": True, "viewing": True, "viewingAll": True, "viewingWs": True, "shortTitles": True, "dashboardTile": True, "devices": len(store.devices()),
+            "kinds": list(KINDS), "taskChanges": True, "seal": SEALS, "replies": "watcher", "desktopThemes": True, "tileFit": True, "restartGuard": True, "videoGenGuard": True, "perfLogs": True, "moments": True, "outside": True, "ownChats": True, "cronWorking": True, "passwordChats": True, "replyBack": True, "input": True, "sessionWorking": True, "quietStandIns": True, "desktopOpens": True, "askCards": True, "pagePreviews": True, "warmup": True, "desktopForward": True, "gatewayLogins": True, "namedSites": True, "deviceAccess": True, "serveWorking": True, "deviceAccessKinds": True, "deviceAccessHealthTypes": True, "liveSteps": True, "liveEnds": True, "liveQuick": True, "viewing": True, "viewingAll": True, "viewingWs": True, "shortTitles": True, "dashboardTile": True, "devices": len(store.devices()),
             "health": Health(store.path).summary(), "predecessor": quiet_predecessor()}
 
 
@@ -1162,7 +1166,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.109"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.110"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
@@ -1847,6 +1851,112 @@ class ReplyWatcher:
             stop.wait(interval)
 
 
+class TasksWatcher:
+    """[tasks] The shared task list changed, by any route: the app on another device, a bot's tools in its own process,
+    a scheduled check. Every change raises the list's revision (tasks.py ``_bump_rev``), so watching that one number
+    covers them all. Connected apps hear of it at once (``tell``, start_task_events); a device that asked for "tasks"
+    gets one silent push (``submit``, start_reply_watcher) once the list has been still for ``QUIET_S``, so it reads
+    the list and sets its due reminders without being opened. iOS rations silent pushes, so a busy list sends one at
+    most every ``GAP_S``, the last change always included. Nothing about the tasks is in either."""
+
+    QUIET_S = 2.0
+    GAP_S = 30.0
+
+    def __init__(self, path: Path, store: Store, submit: Callable[[Push], None] | None,
+                 tell: Callable[[], None] | None = None,
+                 clock: Callable[[], float] = time.monotonic):
+        self.path, self.store, self.submit, self.tell, self.clock = Path(path), store, submit, tell, clock
+        self.seen: int | None = None
+        self.changed_at: float | None = None  # a change no push has told of yet
+        self.pushed_at = -1e9
+
+    def rev(self) -> int | None:
+        """The list's revision, read only; 0 while there is no list yet, None when it can't be read just now."""
+        if not self.path.is_file():
+            return 0
+        try:
+            with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2)) as db:
+                row = db.execute("select value from meta where key='rev'").fetchone()
+            return int(row[0]) if row else 0
+        except (sqlite3.Error, ValueError):
+            return None
+
+    def poll(self) -> bool:
+        """One look; True when it sent the push."""
+        now, rev = self.clock(), self.rev()
+        if rev is None:
+            return False
+        if self.seen is None:  # nothing from before it started
+            self.seen = rev
+            return False
+        if rev != self.seen:
+            self.seen, self.changed_at = rev, now
+            if self.tell:
+                try:
+                    self.tell()
+                except Exception:
+                    log.debug(f"{NAME} tasks event skipped", exc_info=True)
+        if self.submit is None:
+            return False
+        if self.changed_at is None or now - self.changed_at < self.QUIET_S or now - self.pushed_at < self.GAP_S:
+            return False
+        self.changed_at = None
+        if not any(device.wants("tasks") for device in self.store.devices()):
+            return False
+        self.pushed_at = now
+        # A request of its own: a withdrawal without one would drop waiting retries of reply alerts (Dispatcher.deliver).
+        self.submit(Push("tasks", request="tasks", settled=True))
+        return True
+
+    def run(self, interval: float = 1.0, stop: threading.Event | None = None) -> None:
+        stop = stop or threading.Event()
+        while not stop.is_set():
+            try:
+                self.poll()
+            except Exception:
+                log.debug(f"{NAME} tasks watcher pass failed", exc_info=True)
+            stop.wait(interval)
+
+
+def tell_apps_tasks_changed() -> None:
+    """`plugin.hermes-hq-push.tasks.changed` to every app connected to this process. An older Hermes has no plugin
+    events, and a process that never loaded the apps' server has no app to tell (never load it for this)."""
+    if "tui_gateway.server" not in sys.modules:
+        return
+    try:
+        from hermes_cli.plugin_events import broadcast_plugin_event
+    except ImportError:
+        return
+    broadcast_plugin_event(NAME, "tasks.changed")
+
+
+_events_lock = threading.Lock()
+
+
+def _task_event_threads() -> list:
+    return [t for t in threading.enumerate() if t.name == f"{NAME}-task-events"]
+
+
+def start_task_events() -> bool:
+    """Tell the apps connected to this process when the task list changes. An event reaches only its own process's
+    apps, and current Hermes hands the server's app connections to its gateway, so the server and the gateway each
+    run one (dashboard/plugin_api.py and register), not only the one that sends the pushes."""
+    with _events_lock:
+        if any(t.is_alive() and not t._events_stop.is_set() for t in _task_event_threads()):
+            return False
+        stop = threading.Event()
+        watcher = TasksWatcher(data_dir() / "tasks.db", None, None, tell=tell_apps_tasks_changed)
+        thread = threading.Thread(target=watcher.run, args=(1.0, stop), name=f"{NAME}-task-events", daemon=True)
+        thread._events_stop = stop
+        thread.start()
+    return True
+
+
+def stop_task_events() -> None:
+    for thread in _task_event_threads():
+        thread._events_stop.set()
+
+
 _watcher_started = False
 _STOP = object()
 
@@ -1875,6 +1985,8 @@ def start_reply_watcher(root: Path | None = None) -> bool:
     thread = threading.Thread(target=watcher.run, name=f"{NAME}-replies", daemon=True)
     thread._push_lock = lock  # held for the process's life
     thread.start()
+    changes = TasksWatcher(data_dir() / "tasks.db", dispatcher.store, dispatcher.submit)
+    threading.Thread(target=changes.run, name=f"{NAME}-tasks", daemon=True).start()
     return True
 
 
