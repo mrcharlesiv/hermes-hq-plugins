@@ -73,6 +73,22 @@ chat becomes its own, as Hermes does with any old chat, so the old password sign
 the setting, nothing changes. Turning the password sign-in back on (`dashboard.basic_auth`) and signing in with it
 also works, with no plugin at all.
 
+**Reply alerts only for chats you're using in Hermes HQ** (optional). By default every finished reply in an app chat
+alerts your phone, including a chat you're typing in at your desk in the Hermes desktop app or the web dashboard. To
+alert only when the chat was last typed in Hermes HQ (iPhone or Mac), set in `~/.hermes/config.yaml`:
+
+```yaml
+hermes_hq:
+  reply_alerts: app   # default: all
+```
+
+(or `HERMES_HQ_REPLY_ALERTS=app`), then restart `hermes serve` or `hermes dashboard`. It follows the app of the chat's last typed
+message: start a chat at your desk and carry on from your phone, and its replies alert from then on; go back to the
+desk, and they stop. A turn nobody typed (a scheduled job's report, a background result) follows the last typed one.
+Hermes records each message's app in its own queue (`session_admissions`), so nothing is guessed; a message the plugin
+can't place, on an older Hermes for example, still alerts. Approvals, questions and logins a bot is waiting on always
+alert.
+
 From version 0.9.4 Hermes HQ can send a bot's **answer back to the Telegram or Discord chat** a conversation came
 from. A chat under Sessions › Other Apps continues in the app when you write in it, so until now the bot answered in
 the app only. Turn on **Also Send Answers to Telegram** (or Discord) in that chat's ⋯ menu, and after each answer the

@@ -1357,6 +1357,114 @@ def _messaged(tool_calls, handles: set[str]) -> bool:
     return False
 
 
+# [reply-origin] Reply alerts can follow the app a chat was last typed in (``hermes_hq.reply_alerts: app`` in
+# config.yaml, or HERMES_HQ_REPLY_ALERTS=app): a chat typed in Hermes HQ alerts the phone, and the same chat typed in
+# the desktop app or the dashboard doesn't, from the turn it moved on. Hermes keeps each prompt's client in its
+# durable queue (``session_admissions.payload_json`` ``surface_v1.client.name``), and the user row the prompt became
+# names that admission (``messages.platform_message_id``, or ``display_metadata.submission_id`` = its request id).
+# A turn nobody typed (a scheduled job, a background result, a compaction note) follows the last typed turn. A typed
+# turn the plugin can't place, a chat never typed in, or a Hermes without the table: the reply alerts, as before.
+REPLY_ALERT_MODES = ("all", "app")
+APP_CLIENT_PREFIX = "hermes-hq-"
+_ORIGIN_LOOKBACK = 40  # user rows walked back from a reply to find the last typed one
+_mode_cache: list = [0.0, "all"]
+
+
+def reply_alerts_mode(raw=None) -> str:
+    """``app`` or ``all`` (the default) from a raw setting value; anything unknown is ``all``."""
+    value = str(raw or "").strip().lower()
+    return value if value in REPLY_ALERT_MODES else "all"
+
+
+def configured_reply_alerts(ttl: float = 30.0) -> str:
+    """The owner's setting: HERMES_HQ_REPLY_ALERTS, else ``hermes_hq.reply_alerts`` in config.yaml (read every
+    ``ttl`` seconds, so a change needs no restart). Unreadable config means ``all``."""
+    raw = os.environ.get("HERMES_HQ_REPLY_ALERTS")
+    if raw is not None:
+        return reply_alerts_mode(raw)
+    now = time.monotonic()
+    if _mode_cache[0] and now - _mode_cache[0] < ttl:
+        return _mode_cache[1]
+    try:
+        from hermes_cli.config import load_config
+        section = (load_config() or {}).get("hermes_hq") or {}
+        mode = reply_alerts_mode(section.get("reply_alerts") if isinstance(section, dict) else None)
+    except Exception:
+        mode = "all"
+    _mode_cache[:] = [now, mode]
+    return mode
+
+
+def _machine_prompt(content) -> bool:
+    """A user row nobody typed: Hermes's and jobs' bracketed notes, another bot's message (alerts.not_typed)."""
+    text = str(content or "").lstrip()
+    return text.startswith("[") or text.startswith("Message from ")
+
+
+def _admission_client(db: sqlite3.Connection, session: str, pmid, meta, content, cache: dict):
+    """(found, client) for one user row: its admission's client name ("" for a machine admission)."""
+    row = None
+    if pmid:
+        row = db.execute("SELECT payload_json FROM session_admissions WHERE admission_id = ?", (pmid,)).fetchone()
+    if row is None and meta:
+        try:
+            request = json.loads(meta).get("submission_id")
+        except (ValueError, AttributeError):
+            request = None
+        if request:
+            row = db.execute("SELECT payload_json FROM session_admissions WHERE target_session_id = ? AND request_id = ?",
+                             (session, request)).fetchone()
+    if row is None and content:
+        if "texts" not in cache:
+            cache["texts"] = db.execute("SELECT payload_json FROM session_admissions WHERE target_session_id = ?"
+                                        " ORDER BY seq DESC LIMIT 200", (session,)).fetchall()
+        for (payload,) in cache["texts"]:
+            try:
+                text = json.loads(payload).get("text")
+            except (ValueError, AttributeError):
+                continue
+            # The stored row may carry what Hermes appended on its own line (an attached image's path).
+            if isinstance(text, str) and text and (content == text or str(content).startswith(text + "\n")):
+                row = (payload,)
+                break
+    if row is None:
+        return False, ""
+    try:
+        client = json.loads(row[0])["surface_v1"]["client"]["name"]
+    except (ValueError, KeyError, TypeError):
+        client = ""
+    return True, str(client or "")
+
+
+def turn_client(db: sqlite3.Connection, session: str, reply_id: int) -> str | None:
+    """The client of the last typed turn before this reply (``hermes-hq-ios``, ``hermes-desktop``…), or None when
+    it can't be placed (no admissions table, an unrecorded typed row, nothing typed in reach)."""
+    try:
+        rows = db.execute("SELECT platform_message_id, display_metadata, content FROM messages"
+                          " WHERE session_id = ? AND role = 'user' AND id < ? ORDER BY id DESC LIMIT ?",
+                          (session, reply_id, _ORIGIN_LOOKBACK)).fetchall()
+    except sqlite3.Error:  # an older Hermes: no platform_message_id / display_metadata columns
+        return None
+    cache: dict = {}
+    try:
+        for pmid, meta, content in rows:
+            found, client = _admission_client(db, session, pmid, meta, content, cache)
+            if found and client:
+                return client
+            if found or _machine_prompt(content):
+                continue  # nobody typed this turn: the one before decides
+            return None  # typed, but Hermes kept no record of where
+    except sqlite3.Error:  # no session_admissions table
+        return None
+    return None
+
+
+def typed_elsewhere(db: sqlite3.Connection, session: str, reply_id: int) -> bool:
+    """[reply-origin] The reply's chat was last typed in an app other than Hermes HQ."""
+    client = turn_client(db, session, reply_id)
+    return bool(client) and not client.startswith(APP_CLIENT_PREFIX)
+
+
 def admitted_author(db: sqlite3.Connection, session: str, text) -> tuple[str, ...]:
     """The bot Hermes recorded as the author of this queued turn, for a request that came without the "Message from"
     label (a bot's scheduled job running the delivery itself): the app can't tell those from a background note, the
@@ -1479,8 +1587,11 @@ class ReplyWatcher:
 
     def __init__(self, root: Path, submit: Callable[[Push], None], sender: Callable[[str], str] = profile_sender,
                  health: Health | None = None, clock: Callable[[], float] = time.monotonic,
-                 turn_ended: Callable[[str, str], None] | None = None):
+                 turn_ended: Callable[[str, str], None] | None = None,
+                 reply_alerts: Callable[[], str] = configured_reply_alerts):
         self.root, self.submit, self.sender, self.health, self.clock = Path(root), submit, sender, health, clock
+        # [reply-origin] "app": a reply alerts only when its chat was last typed in Hermes HQ (typed_elsewhere).
+        self.reply_alerts = reply_alerts
         # [live-steps] (profile, session) of each chat whose turn just wrote its finished reply, silent ones too: its
         # Lock Screen card ends (LiveFeed.ended).
         self.turn_ended = turn_ended
@@ -1535,6 +1646,10 @@ class ReplyWatcher:
                                if not silent_reply(content) and written_to_bot(db, session, row_id, content)}
                     cards = {row_id: card for row_id, session, content, _ in rows
                              if says_nothing(content) and (card := shown_alert(db, session, row_id))}
+                    elsewhere: set = set()
+                    if rows and self.reply_alerts() == "app":
+                        elsewhere = {row_id for row_id, session, _, source in rows
+                                     if source in APP_PLATFORMS and typed_elsewhere(db, session, row_id)}
             except sqlite3.Error:
                 continue  # busy, or not a Hermes database yet: next pass
             for row_id, *_ in rows:
@@ -1562,6 +1677,10 @@ class ReplyWatcher:
                     continue
                 if row_id in to_bots:
                     continue  # for another bot: nothing new for the owner (a reply to them in the same burst alerts)
+                if row_id in elsewhere:
+                    if self.health:
+                        self.health.record("quiet:elsewhere", "A reply's chat was last typed in another app, so no alert was sent")
+                    continue
                 last[session] = (card or without_closing_marker(str(content)), source)  # a burst: its last reply
             for session, (content, source) in last.items():
                 self.submit(Push("turnDone", session=session, profile=profile, sender=self.sender(profile),
