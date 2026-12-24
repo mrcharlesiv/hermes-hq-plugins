@@ -1854,15 +1854,16 @@ class ReplyWatcher:
 class TasksWatcher:
     """[tasks] The shared task list changed, by any route: the app on another device, a bot's tools in its own process,
     a scheduled check. Every change raises the list's revision (tasks.py ``_bump_rev``), so watching that one number
-    covers them all. Connected apps hear of it at once (``tell``, the plugin event ``tasks.changed``); a device that
-    asked for "tasks" gets one silent push once the list has been still for ``QUIET_S``, so it reads the list and sets
-    its due reminders without being opened. iOS rations silent pushes, so a busy list sends one at most every ``GAP_S``,
-    the last change always included. Nothing about the tasks is in either."""
+    covers them all. Connected apps hear of it at once (``tell``, start_task_events); a device that asked for "tasks"
+    gets one silent push (``submit``, start_reply_watcher) once the list has been still for ``QUIET_S``, so it reads
+    the list and sets its due reminders without being opened. iOS rations silent pushes, so a busy list sends one at
+    most every ``GAP_S``, the last change always included. Nothing about the tasks is in either."""
 
     QUIET_S = 2.0
     GAP_S = 30.0
 
-    def __init__(self, path: Path, store: Store, submit: Callable[[Push], None], tell: Callable[[], None] | None = None,
+    def __init__(self, path: Path, store: Store, submit: Callable[[Push], None] | None,
+                 tell: Callable[[], None] | None = None,
                  clock: Callable[[], float] = time.monotonic):
         self.path, self.store, self.submit, self.tell, self.clock = Path(path), store, submit, tell, clock
         self.seen: int | None = None
@@ -1895,6 +1896,8 @@ class TasksWatcher:
                     self.tell()
                 except Exception:
                     log.debug(f"{NAME} tasks event skipped", exc_info=True)
+        if self.submit is None:
+            return False
         if self.changed_at is None or now - self.changed_at < self.QUIET_S or now - self.pushed_at < self.GAP_S:
             return False
         self.changed_at = None
@@ -1916,12 +1919,42 @@ class TasksWatcher:
 
 
 def tell_apps_tasks_changed() -> None:
-    """`plugin.hermes-hq-push.tasks.changed` to every connected app; an older Hermes has no plugin events."""
+    """`plugin.hermes-hq-push.tasks.changed` to every app connected to this process. An older Hermes has no plugin
+    events, and a process that never loaded the apps' server has no app to tell (never load it for this)."""
+    if "tui_gateway.server" not in sys.modules:
+        return
     try:
         from hermes_cli.plugin_events import broadcast_plugin_event
     except ImportError:
         return
     broadcast_plugin_event(NAME, "tasks.changed")
+
+
+_events_lock = threading.Lock()
+
+
+def _task_event_threads() -> list:
+    return [t for t in threading.enumerate() if t.name == f"{NAME}-task-events"]
+
+
+def start_task_events() -> bool:
+    """Tell the apps connected to this process when the task list changes. An event reaches only its own process's
+    apps, and current Hermes hands the server's app connections to its gateway, so the server and the gateway each
+    run one (dashboard/plugin_api.py and register), not only the one that sends the pushes."""
+    with _events_lock:
+        if any(t.is_alive() and not t._events_stop.is_set() for t in _task_event_threads()):
+            return False
+        stop = threading.Event()
+        watcher = TasksWatcher(data_dir() / "tasks.db", None, None, tell=tell_apps_tasks_changed)
+        thread = threading.Thread(target=watcher.run, args=(1.0, stop), name=f"{NAME}-task-events", daemon=True)
+        thread._events_stop = stop
+        thread.start()
+    return True
+
+
+def stop_task_events() -> None:
+    for thread in _task_event_threads():
+        thread._events_stop.set()
 
 
 _watcher_started = False
@@ -1952,7 +1985,7 @@ def start_reply_watcher(root: Path | None = None) -> bool:
     thread = threading.Thread(target=watcher.run, name=f"{NAME}-replies", daemon=True)
     thread._push_lock = lock  # held for the process's life
     thread.start()
-    changes = TasksWatcher(data_dir() / "tasks.db", dispatcher.store, dispatcher.submit, tell=tell_apps_tasks_changed)
+    changes = TasksWatcher(data_dir() / "tasks.db", dispatcher.store, dispatcher.submit)
     threading.Thread(target=changes.run, name=f"{NAME}-tasks", daemon=True).start()
     return True
 

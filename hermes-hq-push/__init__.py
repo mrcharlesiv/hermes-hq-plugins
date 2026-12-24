@@ -93,7 +93,8 @@ and what to do; clarify_context.py adds an optional ``context`` to clarify throu
 session id in the silent read receipt. Exact matches need no state.db read; heartbeats do not repeat receipts.
 0.9.109: include recent read cutoffs in sealed alerts without changing the per-chat collapse id.
 0.9.110: any change to the shared task list reaches every device: connected apps hear the plugin event ``tasks.changed``
-at once, and a device that asked for "tasks" gets one silent push so it sets its due reminders unopened (push.TasksWatcher).
+at once (push.start_task_events), and a device that asked for "tasks" gets one silent push so it sets
+its due reminders unopened (push.TasksWatcher).
 """
 import importlib.util
 import logging
@@ -291,6 +292,7 @@ def _unload(owner: object) -> None:
                 to_close.extend(rt["dispatchers"].values())
                 rt["live_feeds"].clear()
                 rt["dispatchers"].clear()
+                push.stop_task_events()
     for item in to_close:
         close = getattr(item, "close", None)
         if callable(close):
@@ -1176,6 +1178,14 @@ def _tasks_prep_job():
         log.debug("hermes-hq-push: goal check-in job not reconciled at load", exc_info=True)
 
 
+def _task_events() -> None:
+    """[tasks] Apps connected to this process hear of a change to the task list at once."""
+    try:
+        push.start_task_events()
+    except Exception:
+        log.debug("hermes-hq-push: task events not started", exc_info=True)
+
+
 def register(ctx):
     global _guard_owner
     on_unload = getattr(ctx, "on_unload", None)
@@ -1228,3 +1238,4 @@ def register(ctx):
     _onepassword_allow()
     _serve_warmup()
     _tasks_prep_job()
+    _task_events()

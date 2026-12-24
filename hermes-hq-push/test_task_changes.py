@@ -4,6 +4,8 @@ connected apps. Needs only Python: `python3 -m unittest test_task_changes.py` fr
 import secrets
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -106,13 +108,34 @@ class TaskChanges(unittest.TestCase):
         self.assertEqual(len(dispatcher.retries), 1)
 
     def test_an_older_hermes_without_plugin_events_is_fine(self):
-        with mock.patch.dict(sys.modules, {"hermes_cli": None, "hermes_cli.plugin_events": None}):
+        server = {"tui_gateway.server": types.SimpleNamespace()}
+        with mock.patch.dict(sys.modules, {**server, "hermes_cli": None, "hermes_cli.plugin_events": None}):
             push.tell_apps_tasks_changed()
         calls = []
         fake = types.SimpleNamespace(broadcast_plugin_event=lambda *args: calls.append(args))
         with mock.patch.dict(sys.modules, {"hermes_cli": types.SimpleNamespace(), "hermes_cli.plugin_events": fake}):
+            sys.modules.pop("tui_gateway.server", None)
+            push.tell_apps_tasks_changed()
+            self.assertEqual(calls, [])  # a process without the apps' server has no app to tell
+            sys.modules.update(server)
             push.tell_apps_tasks_changed()
         self.assertEqual(calls, [("hermes-hq-push", "tasks.changed")])
+
+    def test_every_process_tells_its_own_apps(self):
+        told = threading.Event()
+        with mock.patch.object(push, "data_dir", return_value=self.root), \
+                mock.patch.object(push, "tell_apps_tasks_changed", told.set):
+            store = tasks.Store(self.root / "tasks.db")
+            push.stop_task_events()  # one another test file started
+            self.assertTrue(push.start_task_events())
+            self.addCleanup(push.stop_task_events)
+            self.assertFalse(push.start_task_events())  # one per process
+            time.sleep(0.3)
+            store.create({"title": "Water the plants"}, "you", {"kind": "app"})
+            self.assertTrue(told.wait(5))
+            push.stop_task_events()
+            self.assertTrue(push.start_task_events())  # a reload gets a fresh one at once
+            push.stop_task_events()
 
     def test_status_says_so(self):
         self.assertIs(push.status_body(self.root, None)["taskChanges"], True)
