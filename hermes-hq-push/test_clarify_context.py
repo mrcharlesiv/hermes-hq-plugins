@@ -3,6 +3,9 @@ the operator's consent; the show-first guard, its two refusals and the card sent
 ``python -m pytest -q test_clarify_context.py``."""
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,6 +67,7 @@ def core_registry(monkeypatch):
     module = types.ModuleType("tools.registry")
     module.registry = registry
     monkeypatch.setitem(sys.modules, "tools.registry", module)
+    monkeypatch.setitem(sys.modules, "tools.clarify_tool", types.ModuleType("tools.clarify_tool"))
     return entry
 
 
@@ -80,6 +84,28 @@ def test_the_override_adds_only_an_optional_context_string(core_registry):
     assert call["schema"]["description"].startswith("Ask the user.") and "`context`" in call["schema"]["description"]
     assert call["check_fn"] is core_registry.check_fn
     assert show_first._context_arg is True
+
+
+def test_context_is_offered_when_the_plugin_loads_before_hermes_own_tools(tmp_path):
+    """A fresh process with Hermes's real registry, where nothing has imported clarify yet."""
+    script = tmp_path / "early.py"
+    script.write_text(
+        "import importlib.util, sys\n"
+        "from types import SimpleNamespace\n"
+        "agent, plugin = sys.argv[1:]\n"
+        "sys.path[:0] = [agent, plugin]\n"
+        "from tools.registry import registry\n"
+        "assert registry.get_entry('clarify') is None, 'clarify is already registered: this test proves nothing'\n"
+        "import clarify_context, show_first\n"
+        "calls = []\n"
+        "ctx = SimpleNamespace(register_tool=lambda **kw: calls.append(kw) or object())\n"
+        "assert clarify_context.register(ctx, show_first) is True\n"
+        "assert 'context' in calls[0]['schema']['parameters']['properties']\n"
+        "assert show_first._context_arg is True\n", encoding="utf-8")
+    agent = os.environ.get("HERMES_AGENT", os.path.expanduser("~/.hermes/hermes-agent"))
+    done = subprocess.run([sys.executable, str(script), agent, str(Path(__file__).parent)],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
 
 
 def test_without_consent_clarify_is_left_alone_and_it_is_logged_once(core_registry, caplog):
@@ -125,6 +151,14 @@ def test_a_context_nobody_offered_does_not_count():
     show_first.note_turn("s")
     verdict = show_first.check("clarify", _ask(context=CONTEXT), "s")
     assert verdict and verdict["action"] == "block" and show_first.take_clarify_context("s") == ""
+
+
+def test_context_on_the_second_try_gets_the_card_through():
+    show_first.set_context_arg(True)
+    show_first.note_turn("s", user_message="Have a look at this", conversation_history=[])
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    assert show_first.check("clarify", _ask(context=CONTEXT), "s") is None
+    assert show_first.take_clarify_context("s") == CONTEXT
 
 
 def test_context_does_not_reopen_a_turn_after_skip_or_explain():
