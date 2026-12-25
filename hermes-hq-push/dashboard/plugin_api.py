@@ -189,6 +189,21 @@ else:
     goals = importlib.util.module_from_spec(_goals_spec)
     sys.modules["hermes_hq_goals"] = goals
     _goals_spec.loader.exec_module(goals)
+# [watch] 0.9.112: the Apple Watch without its iPhone (hermes-hq-app#1149): /watch/v1/... (watch_api.py). Its own
+# failure to load only leaves those routes out (the app then keeps the relay through the iPhone).
+try:
+    if "hermes_hq_watch_api" in sys.modules:
+        watch_api = sys.modules["hermes_hq_watch_api"]
+    else:
+        _watch_spec = importlib.util.spec_from_file_location("hermes_hq_watch_api",
+                                                             Path(__file__).parents[1] / "watch_api.py")
+        watch_api = importlib.util.module_from_spec(_watch_spec)
+        sys.modules["hermes_hq_watch_api"] = watch_api
+        _watch_spec.loader.exec_module(watch_api)
+except Exception:
+    sys.modules.pop("hermes_hq_watch_api", None)
+    watch_api = None
+    push.log.warning("hermes-hq-push: the watch routes did not load", exc_info=True)
 
 _warm_spec = importlib.util.spec_from_file_location("hermes_hq_serve_warmup", Path(__file__).parents[1] / "serve_warmup.py")
 serve_warmup = importlib.util.module_from_spec(_warm_spec)
@@ -287,6 +302,10 @@ def status():
             **onepassword_allow.status(), "sessionPRStatus": session_pr_status.supported(),
             # 0.9.70: the owner's "closed" mark on a chat, and repositories linked per project from the app.
             "sessionPRMarks": session_pr_status.supported(), "sessionPRRepos": session_pr_status.supported(),
+            # 0.9.112: the watch's own HTTP routes; what this gateway offers there is GET watch/v1/capabilities.
+            "watchAPI": watch_api.API_VERSION if watch_api is not None else 0,
+            # 0.9.112: GET/POST watch/asks, the questions and approvals a chat waits on, answered from the watch.
+            "watchAsks": bool(watch_api is not None and watch_api.probe()["features"].get("questions")),
             # 0.9.105: who gives a CLI-made Kanban card its chat: "native" (Hermes), "plugin" (card_stamping.py), "none".
             "chatCardStamping": card_stamping.mode(),
             "sessionUnread": session_unread.supported()}
@@ -1544,3 +1563,13 @@ def grok_live_session(profile: str = ""):
         return grok_live.mint_session(profile)
     except grok_live.GrokLiveError as error:
         return JSONResponse(status_code=error.status_code, content={"ok": False, "detail": error.detail})
+
+
+# ---------------------------------------------------------------------------
+# The Apple Watch without its iPhone (0.9.112, hermes-hq-app#1149): /watch/v1/... (watch_api.py), behind the same
+# sign-in as every route here, and /watch/asks, the bot's questions and approvals a chat waits on.
+# ---------------------------------------------------------------------------
+
+if watch_api is not None:
+    router.include_router(watch_api.router)
+    router.include_router(watch_api.asks_router)
