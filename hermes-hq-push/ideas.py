@@ -42,6 +42,14 @@ else:
     sys.modules["hermes_hq_tasks"] = tasks
     _spec.loader.exec_module(tasks)
 
+if "hermes_hq_config_yaml" in sys.modules:
+    config_yaml = sys.modules["hermes_hq_config_yaml"]
+else:
+    _spec = importlib.util.spec_from_file_location("hermes_hq_config_yaml", Path(__file__).with_name("config_yaml.py"))
+    config_yaml = importlib.util.module_from_spec(_spec)
+    sys.modules["hermes_hq_config_yaml"] = config_yaml
+    _spec.loader.exec_module(config_yaml)
+
 log = logging.getLogger("hermes-hq-push")
 
 JOB_NAME = "Task ideas"
@@ -203,12 +211,11 @@ def _load_yaml_dict(path: Path) -> dict:
     except OSError:
         return {}
     try:
-        import yaml
-        data = yaml.safe_load(text)
+        data = config_yaml.safe_load(text)
         return data if isinstance(data, dict) else {}
     except Exception:
         pass
-    # Minimal indentation-based fallback for mcp_servers when PyYAML isn't installed in test envs.
+    # Minimal indentation-based fallback for mcp_servers when no YAML reader is installed or the file can't be parsed.
     servers: dict[str, dict] = {}
     in_mcp = False
     current = None
