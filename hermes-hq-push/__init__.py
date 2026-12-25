@@ -95,6 +95,8 @@ session id in the silent read receipt. Exact matches need no state.db read; hear
 0.9.110: any change to the shared task list reaches every device: connected apps hear the plugin event ``tasks.changed``
 at once (push.start_task_events), and a device that asked for "tasks" gets one silent push so it sets
 its due reminders unopened (push.TasksWatcher).
+0.9.111: plan_usage.py fills the plan-limit gauges for a Claude login that may chat but may not ask for its usage (a
+``claude setup-token``), from what each reply says, and tells apps why another provider has no number.
 """
 import importlib.util
 import logging
@@ -113,6 +115,9 @@ _guard_spec.loader.exec_module(restart_guard)
 _video_guard_spec = importlib.util.spec_from_file_location("hermes_hq_push_video_gen_guard", Path(__file__).with_name("video_gen_guard.py"))
 video_gen_guard = importlib.util.module_from_spec(_video_guard_spec)
 _video_guard_spec.loader.exec_module(video_gen_guard)
+_plan_spec = importlib.util.spec_from_file_location("hermes_hq_push_plan_usage", Path(__file__).with_name("plan_usage.py"))
+plan_usage = importlib.util.module_from_spec(_plan_spec)
+_plan_spec.loader.exec_module(plan_usage)
 _own_spec = importlib.util.spec_from_file_location("hermes_hq_push_own_chats", Path(__file__).with_name("own_chats.py"))
 own_chats = importlib.util.module_from_spec(_own_spec)
 _own_spec.loader.exec_module(own_chats)
@@ -844,6 +849,13 @@ def _video_gen_guard():
         log.debug("hermes-hq-push: video_gen reload guard not installed", exc_info=True)
 
 
+def _plan_usage():
+    try:
+        log.info("hermes-hq-push: plan usage %s", plan_usage.install(push.data_dir))
+    except Exception:
+        log.debug("hermes-hq-push: plan usage not installed", exc_info=True)
+
+
 def _own_chats():
     try:
         log.info("hermes-hq-push: own chats %s", own_chats.install())
@@ -1230,6 +1242,7 @@ def register(ctx):
     _desktop_theme()
     _restart_guard()
     _video_gen_guard()
+    _plan_usage()
     _own_chats()
     _page_previews()
     _short_titles()
