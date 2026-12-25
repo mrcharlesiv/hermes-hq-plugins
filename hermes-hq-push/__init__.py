@@ -97,7 +97,9 @@ at once (push.start_task_events), and a device that asked for "tasks" gets one s
 its due reminders unopened (push.TasksWatcher).
 0.9.111: plan_usage.py fills the plan-limit gauges for a Claude login that may chat but may not ask for its usage (a
 ``claude setup-token``), from what each reply says, and tells apps why another provider has no number.
-0.9.112: watch_api.py adds the Apple Watch's HTTP routes, /watch/v1/... and /watch/asks (hermes-hq-app#1149): send into
+0.9.112: config_yaml.py reads config.yaml with the reader Hermes itself uses, so a connector tool set to Needs approval
+or Auto-review asks on an install without PyYAML too (it ran without asking there).
+0.9.113: watch_api.py adds the Apple Watch's HTTP routes, /watch/v1/... and /watch/asks (hermes-hq-app#1149): send into
 a chat, follow the reply and answer the bot's questions and command approvals behind the dashboard's sign-in.
 """
 import importlib.util

@@ -1,7 +1,7 @@
 # Watch API (v1): the Apple Watch without its iPhone
 
 Plain HTTP routes for the Hermes HQ watch app when its iPhone is away (the watch on its own LTE or Wi-Fi), so it can
-send into a chat, follow the reply and answer what the bot asks (hermes-hq-app#1149), from plugin version 0.9.112. The code
+send into a chat, follow the reply and answer what the bot asks (hermes-hq-app#1149), from plugin version 0.9.113. The code
 is `watch_api.py`; its tests are `test_watch_api.py`.
 
 The routes run inside the Hermes process that owns the chats (`hermes gateway run`, or `hermes serve` with its
@@ -35,7 +35,7 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 `false` flag means: keep relaying through the iPhone.
 
 ```json
-{"ok": true, "api": 1, "plugin": "0.9.112", "hermes": "1.0.8", "authority": true,
+{"ok": true, "api": 1, "plugin": "0.9.113", "hermes": "1.0.8", "authority": true,
  "features": {"send": true, "steer": true, "events_poll": true, "events_sse": true,
               "approvals": false, "questions": false, "model": false, "reasoning": false, "favorites": false},
  "limits": {"text_max": 16000, "wait_max": 25.0, "queue_max": 512, "streams_per_caller": 2,
@@ -252,7 +252,7 @@ waiting turn and publishes `approval.settled` / `clarify.settled`, so the card g
 - 410 `ask_gone`: it isn't waiting any more (answered on the iPhone, timed out, or the turn ended). Drop the card.
 - 400 `wrong_kind` (an `answer` for an approval or a `choice` for a question), `invalid_choice` (not one Hermes
   offers), `invalid_params`; 413 `text_too_long`; 422 `command_too_long` (approving a cut command or description).
-- A plugin older than 0.9.112 answers 404 (no such route): show no cards, as before.
+- A plugin older than 0.9.113 answers 404 (no such route): show no cards, as before.
 
 ## Errors
 

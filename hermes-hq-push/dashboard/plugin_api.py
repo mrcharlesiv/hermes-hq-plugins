@@ -189,7 +189,7 @@ else:
     goals = importlib.util.module_from_spec(_goals_spec)
     sys.modules["hermes_hq_goals"] = goals
     _goals_spec.loader.exec_module(goals)
-# [watch] 0.9.112: the Apple Watch without its iPhone (hermes-hq-app#1149): /watch/v1/... (watch_api.py). Its own
+# [watch] 0.9.113: the Apple Watch without its iPhone (hermes-hq-app#1149): /watch/v1/... (watch_api.py). Its own
 # failure to load only leaves those routes out (the app then keeps the relay through the iPhone).
 try:
     if "hermes_hq_watch_api" in sys.modules:
@@ -302,9 +302,9 @@ def status():
             **onepassword_allow.status(), "sessionPRStatus": session_pr_status.supported(),
             # 0.9.70: the owner's "closed" mark on a chat, and repositories linked per project from the app.
             "sessionPRMarks": session_pr_status.supported(), "sessionPRRepos": session_pr_status.supported(),
-            # 0.9.112: the watch's own HTTP routes; what this gateway offers there is GET watch/v1/capabilities.
+            # 0.9.113: the watch's own HTTP routes; what this gateway offers there is GET watch/v1/capabilities.
             "watchAPI": watch_api.API_VERSION if watch_api is not None else 0,
-            # 0.9.112: GET/POST watch/asks, the questions and approvals a chat waits on, answered from the watch.
+            # 0.9.113: GET/POST watch/asks, the questions and approvals a chat waits on, answered from the watch.
             "watchAsks": bool(watch_api is not None and watch_api.probe()["features"].get("questions")),
             # 0.9.105: who gives a CLI-made Kanban card its chat: "native" (Hermes), "plugin" (card_stamping.py), "none".
             "chatCardStamping": card_stamping.mode(),
@@ -1566,7 +1566,7 @@ def grok_live_session(profile: str = ""):
 
 
 # ---------------------------------------------------------------------------
-# The Apple Watch without its iPhone (0.9.112, hermes-hq-app#1149): /watch/v1/... (watch_api.py), behind the same
+# The Apple Watch without its iPhone (0.9.113, hermes-hq-app#1149): /watch/v1/... (watch_api.py), behind the same
 # sign-in as every route here, and /watch/asks, the bot's questions and approvals a chat waits on.
 # ---------------------------------------------------------------------------
 
