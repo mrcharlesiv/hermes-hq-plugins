@@ -14,6 +14,13 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.115, usage widgets work for Claude logins that may chat but may not ask for their usage, such as a
+one-year `claude setup-token`. Every Claude reply says how full the plan is; the plugin keeps that number per login and
+fills the gauge from it, in every app connected to the gateway. The first number appears after that login's next reply.
+When a provider has no number, updated apps say why (a rejected key, a provider that can't be reached, or one that
+doesn't report limits). Only percentages and reset times are stored, never a token or message. Restart Hermes after
+updating.
+
 With version 0.9.114, a change to the shared task list also tells the apps that are connected at once, and a device
 that asks for `tasks` wake-ups gets that one silent push in place of `tasks.changed`, at most one every 30 seconds.
 
