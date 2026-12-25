@@ -12,6 +12,9 @@
      ``delegate_task``, etc.) clears ``explained_since_work`` so findings gathered mid-turn must be explained before
      opening a ``clarify`` card. ``take_gateway_context`` also hands that text to ``gateway_logins`` so a gateway turn
      (which doesn't stream interim bubbles to the app) carries the explanation right on the card.
+   - A second ``clarify`` in the turn with still nothing visible (some models return what they write between tools as
+     thinking, which no one sees) is refused too, and the bot is told to end the turn in plain text with the question.
+     It can't get stuck: only ``clarify`` is refused, only for this turn, and a reply's final text is always shown.
    - When the person skips a ``clarify`` card, taps **Explain first** / answers asking to explain, or sends a chat
      message asking for context, ``no_clarify_this_turn`` blocks **every** ``clarify`` call for the rest of that turn
      so the bot finishes with a plain-text explanation in chat and leaves the composer uncovered.
@@ -426,8 +429,12 @@ def check(tool_name, args, session_id) -> dict | None:
             s["clarify_context"] = context.strip()
             return None
 
-        if s["held_context"]:
-            return None
+        if s["held_context"] and not s["explained_since_work"]:
+            # Refused once and still nothing the person can see: end the turn in plain text, which always shows.
+            s["no_clarify_this_turn"] = True
+            return {"action": "block", "message": (
+                "Context still not shown. Do not call clarify again in this turn: finish with a plain-text message that "
+                "says what you found, what each option means and your recommendation, and end with the question.")}
 
         if s["needs_explanation"] and not s["explained_since_work"]:
             s["held_context"] = True
