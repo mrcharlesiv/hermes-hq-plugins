@@ -103,6 +103,8 @@ gets one silent "tasks" push (push.TasksWatcher) in place of the "tasks.changed"
 rule held the card.
 0.9.115: plan_usage.py fills the plan-limit gauges for a Claude login that may chat but may not ask for its usage (a
 ``claude setup-token``), from what each reply says, and tells apps why another provider has no number.
+0.9.116: config_yaml.py reads config.yaml with the reader Hermes itself uses, so a connector tool set to Needs approval
+or Auto-review asks on an install without PyYAML too (it ran without asking there).
 """
 import importlib.util
 import logging

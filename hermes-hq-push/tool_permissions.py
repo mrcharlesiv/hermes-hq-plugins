@@ -28,6 +28,7 @@ looks like a secret reaches the approval's summary, and nothing is logged.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -35,6 +36,14 @@ import re
 import sys
 import threading
 from pathlib import Path
+
+if "hermes_hq_config_yaml" in sys.modules:
+    config_yaml = sys.modules["hermes_hq_config_yaml"]
+else:
+    _spec = importlib.util.spec_from_file_location("hermes_hq_config_yaml", Path(__file__).with_name("config_yaml.py"))
+    config_yaml = importlib.util.module_from_spec(_spec)
+    sys.modules["hermes_hq_config_yaml"] = config_yaml
+    _spec.loader.exec_module(config_yaml)
 
 LEVELS = ("always_allow", "auto_review", "needs_approval")
 ASKING = ("auto_review", "needs_approval")
@@ -65,6 +74,7 @@ _log = logging.getLogger("hermes-hq-push")
 _lock = threading.Lock()
 # config.yaml path -> (mtime_ns, size, {registered tool name: (server, tool, level)})
 _cache: dict[str, tuple[int, int, dict]] = {}
+_unread: dict[str, tuple[int, int]] = {}     # config.yaml path -> the (mtime_ns, size) whose failed read was logged
 
 
 def status() -> dict:
@@ -166,14 +176,22 @@ def index_of(config) -> dict:
     return out
 
 
-def _load(path: Path) -> dict:
+def _load(path: Path) -> dict | None:
+    """The index, or None when config.yaml could not be read."""
     try:
-        import yaml
-        with open(path, encoding="utf-8") as handle:
-            return index_of(yaml.safe_load(handle))
-    except Exception:
-        _log.debug("hermes-hq-push: connector levels not read from config.yaml")
-        return {}
+        return index_of(config_yaml.safe_load(Path(path).read_text(encoding="utf-8")))
+    except Exception as error:
+        try:
+            info = os.stat(path)
+            stamp = (info.st_mtime_ns, info.st_size)
+        except OSError:
+            stamp = (0, 0)
+        if _unread.get(str(path)) != stamp:
+            _unread[str(path)] = stamp
+            # The kind of error only: a parser's own words can quote the file.
+            _log.warning("hermes-hq-push: connector approval levels could not be read from config.yaml (%s); using the "
+                         "ones read last, or none", type(error).__name__)
+        return None
 
 
 def levels(path: Path | None = None) -> dict:
@@ -191,6 +209,8 @@ def levels(path: Path | None = None) -> dict:
     if found is not None and found[0] == info.st_mtime_ns and found[1] == info.st_size:
         return found[2]
     index = _load(path)
+    if index is None:       # not kept as read: the next call tries again, on the levels read last
+        return found[2] if found is not None else {}
     with _lock:
         _cache[key] = (info.st_mtime_ns, info.st_size, index)
     return index

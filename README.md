@@ -14,6 +14,10 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.116, a connector tool set to **Needs approval** or **Auto-review** asks on every Hermes install. Before,
+on an install without the PyYAML package (Hermes only adds it with some extras, such as voice), those settings were
+silently ignored and the tool ran without asking. Update and restart Hermes if you use them.
+
 With version 0.9.115, usage widgets work for Claude logins that may chat but may not ask for their usage, such as a
 one-year `claude setup-token`. Every Claude reply says how full the plan is; the plugin keeps that number per login and
 fills the gauge from it, in every app connected to the gateway. The first number appears after that login's next reply.
