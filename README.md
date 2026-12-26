@@ -680,6 +680,48 @@ Hermes closes its own headless browser when the bot's turn ends. A bot connected
 browser, and its sign-ins, between turns. Hermes HQ lists it whenever it's running, so you can open it, take it over
 and sign in to sites before the bot needs them.
 
+### Chrome refresh and sign-ins
+
+The plugin refreshes an old Chrome only while its browser is unused. These environment settings are read when a
+refresh is considered (the older `DISPATCH_BROWSER_` prefix is also accepted):
+
+- `HERMES_HQ_BROWSER_REFRESH_IDLE_MINUTES`: quiet time before refresh, default **20 minutes**. **0** disables
+  age-based refresh; an outdated installed Chrome still refreshes after the default 20 minutes idle. This is separate
+  from on-demand idle shutdown.
+- `HERMES_HQ_BROWSER_REFRESH_AGE_HOURS`: minimum Chrome age, default **1 hour**. Negative, invalid or NaN values
+  for either threshold use the default. Refreshes stay staggered; a never-used Chrome keeps its longer four-hour grace.
+
+For example, to wait three hours after the last browser use, add this to `~/.hermes/.env` (or the active profile's `.env`):
+
+```dotenv
+HERMES_HQ_BROWSER_REFRESH_IDLE_MINUTES=180
+```
+
+Restart the dashboard (`hermes serve` / `hermes dashboard`, or the Hermes app) and messaging gateway after changing
+these settings. Longer intervals reduce interruptions, but an old headless Chrome can freeze on macOS, especially
+when typing; disabling age refresh gives up that preventive restart. Frozen-process recovery remains enabled.
+
+With `HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES=1` (opt-in, off by default), the plugin keeps session cookies across its
+own Chrome restarts, using Chrome's native **Continue where
+you left off** preference (`session.restore_on_startup=1`) and `--restore-last-session` (needed in headless mode).
+The preference is applied before every launch, including existing bot profiles. Chrome can restore the previous tabs;
+the plugin gives native restore a short grace period before reopening tracked pages only if Chrome remains blank.
+There is no extra cookie export or copy. Sites can still expire or revoke a login, and Chrome must be able to access
+its normal OS cookie encryption key (for example, the macOS login Keychain).
+
+Set `HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES=0` (or remove it) and restart the dashboard/gateway to turn this off. At the next bot Chrome
+launch it uses the new-tab startup preference (`5`) and no restore switch, including profiles previously seeded with
+`1`. This does not erase persistent cookies, and it is not a sign-out command. The default is **OFF**; accepted ON
+values are `1`, `true`, `yes`, `on` (case-insensitive, surrounding whitespace ignored). Any other non-empty value
+turns it off; an unset/blank value uses the legacy prefix if set, otherwise the default. The supervisor logs the
+effective thresholds and cookie setting once on startup and again when their effective values change; it never logs
+raw environment values.
+
+The supervisor runs inside the **dashboard process**, not a separate Chrome daemon. Restarting that process loads
+refresh changes. Restart the messaging gateway too when changing cookie keeping, since an agent there can also launch
+a stopped Chrome before the dashboard does (particularly in on-demand mode). Restarting both keeps their launch
+preferences and flags consistent; no immediate restart of a live bot Chrome is forced by changing these settings.
+
 ### How it works
 
 The bot's browser is never exposed: the plugin reads Chrome's own screencast on this computer and relays it to Hermes HQ

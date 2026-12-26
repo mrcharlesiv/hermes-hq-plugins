@@ -86,6 +86,7 @@ COPY_SKIP = {".git", "tests", "__pycache__", ".DS_Store"}
 SEEDED_PREFERENCES = {
     "credentials_enable_service": False, "credentials_enable_autosignin": False,
     "profile": {"password_manager_enabled": False}, "browser": {"has_seen_welcome_page": True},
+    "session": {"restore_on_startup": 1},  # continue the session, including cookies without an expiry
 }
 
 
@@ -116,6 +117,34 @@ def idle_limit() -> float:
     if minutes < 0 or minutes != minutes:  # negative or NaN
         minutes = IDLE_MINUTES
     return minutes * 60.0 if minutes else float("inf")
+
+
+def refresh_idle() -> float:
+    """Quiet seconds before refresh; 0 disables age refresh, not installed-Chrome updates."""
+    try:
+        minutes = float(setting("REFRESH_IDLE_MINUTES", str(REFRESH_IDLE / 60.0)))
+    except ValueError:
+        minutes = REFRESH_IDLE / 60.0
+    if minutes < 0 or minutes != minutes:  # negative or NaN
+        minutes = REFRESH_IDLE / 60.0
+    return minutes * 60.0
+
+
+def refresh_age() -> float:
+    """Age in seconds before refresh (``HERMES_HQ_BROWSER_REFRESH_AGE_HOURS``, default 1)."""
+    try:
+        hours = float(setting("REFRESH_AGE_HOURS", str(REFRESH_AGE / 3600.0)))
+    except ValueError:
+        hours = REFRESH_AGE / 3600.0
+    if hours < 0 or hours != hours:  # negative or NaN
+        hours = REFRESH_AGE / 3600.0
+    return hours * 3600.0
+
+
+def keep_session_cookies() -> bool:
+    """Keep session sign-ins across Chrome restarts (opt-in: ``HERMES_HQ_BROWSER_KEEP_SESSION_COOKIES=1``). Off by
+    default because it changes how every bot's Chrome starts (native session restore); see README."""
+    return setting("KEEP_SESSION_COOKIES", "0").lower() in ("1", "true", "yes", "on")
 
 
 def state_home(root: Path) -> Path:
@@ -650,9 +679,29 @@ def chrome_processes() -> list[tuple[int, str, int | None]]:
 def seed(folder: Path) -> None:
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     preferences = folder / "Default" / "Preferences"
-    if not preferences.exists():
+    if preferences.exists():
+        value = json.loads(preferences.read_text())
+        if not isinstance(value, dict):
+            raise ValueError(f"Chrome Preferences is not an object: {preferences}")
+    else:
+        value = copy.deepcopy(SEEDED_PREFERENCES)
+    before = copy.deepcopy(value)
+    session = value.get("session")
+    if not isinstance(session, dict):
+        session = value["session"] = {}
+    # Chrome is stopped here. Upgrade existing profiles too, without replacing unrelated preferences.
+    # Explicitly reset 1 to 5 on opt-out: merely not seeding it would leave cookie keeping enabled.
+    session["restore_on_startup"] = 1 if keep_session_cookies() else 5
+    if not preferences.exists() or value != before:
         preferences.parent.mkdir(mode=0o700, exist_ok=True)
-        preferences.write_text(json.dumps(SEEDED_PREFERENCES))
+        temp = preferences.with_name(f".Preferences.{os.getpid()}.{threading.get_ident()}.tmp")
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(descriptor, "w") as file:
+                json.dump(value, file)
+            os.replace(temp, preferences)
+        finally:
+            temp.unlink(missing_ok=True)
     # A copied profile folder (a clone) can carry Chrome's lock from the Chrome it came from; this folder has no
     # Chrome now (checked by the caller), so the lock is stale and would make the new Chrome hand off and quit.
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
@@ -696,7 +745,12 @@ def launch_arguments(binary: str, folder: Path, port: int, window: str = "hidden
         arguments.append("--disable-dev-shm-usage")
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             arguments.append("--no-sandbox")
-    arguments.append("about:blank")
+    if keep_session_cookies():
+        # New headless Chrome overrides the startup preference unless this switch is explicit.
+        # No URL argument: otherwise Chrome opens an extra blank tab alongside the restored tabs.
+        arguments.append("--restore-last-session")
+    else:
+        arguments.append("about:blank")
     return arguments
 
 
@@ -928,10 +982,21 @@ class Supervisor:
         self.idle_for = None  # profile -> seconds nobody has used its browser (0 while in use); set by the dashboard
         self.refreshed_at = 0.0  # when a Chrome was last started afresh (one at a time, REFRESH_SPACING apart)
         self.hold_until = 0.0    # no bot is given a Chrome before this (begin: a first install waits a minute)
+        self._effective_settings = None
+
+    def log_settings(self) -> None:
+        effective = (refresh_idle(), refresh_age(), keep_session_cookies())
+        if effective != self._effective_settings:
+            self._effective_settings = effective
+            quiet, age, cookies = effective
+            log.info("hermes-hq-browser: refresh after %g min idle / %.1f h age; keep session cookies: %s%s",
+                     quiet / 60, age / 3600, "on" if cookies else "off",
+                     " (age refresh disabled; installed-Chrome updates wait 20 min idle)" if quiet == 0 else "")
 
     after_pass = None  # a callable run after each pass, set by the dashboard
 
     def pass_once(self, now: float | None = None) -> dict:
+        self.log_settings()
         now = time.time() if now is None else now
         reap()
         try:
@@ -1015,7 +1080,7 @@ class Supervisor:
                     fresh = read_state(self.root, profile)
                     checked_at = time.time()
                     if (call_claimed(fresh, checked_at) or starting_grace(fresh, checked_at)
-                            or self.idle_seconds(profile) < REFRESH_IDLE):
+                            or self.idle_seconds(profile) < (refresh_idle() or REFRESH_IDLE)):
                         return {"profile": profile, "status": "ready", "port": port}
                     end_politely(port, mine[0], folder)
                 if on_demand_mode:  # an old Chrome nobody uses: the bot's next browser call starts a fresh one
@@ -1122,10 +1187,12 @@ class Supervisor:
         if now - self.refreshed_at < REFRESH_SPACING:
             return False  # one at a time, spread out
         outdated = installed_version() not in (None, running_version(port))
-        if age < REFRESH_AGE and not outdated:
+        quiet = refresh_idle()
+        if not outdated and (quiet == 0 or age < refresh_age()):
             return False
         idle = self.idle_seconds(profile)
-        if idle < REFRESH_IDLE or (idle == float("inf") and age < REFRESH_UNUSED and not outdated):
+        # Disabling age refresh does not disable installed-Chrome updates or their normal quiet-time guard.
+        if idle < (quiet or REFRESH_IDLE) or (idle == float("inf") and age < REFRESH_UNUSED and not outdated):
             return False
         self.refreshed_at = now
         log.info("hermes-hq-browser: starting %s's Chrome afresh (%s, %s)", profile,
@@ -1158,6 +1225,7 @@ class Supervisor:
                 self.hold_until = time.time() + HOSTED_HOLD
         except Exception:  # noqa: BLE001
             pass
+        self.log_settings()
         self.thread = threading.Thread(target=self.run, name="hermes-hq-browser-chromes", daemon=True)
         self.thread.start()
         return True
