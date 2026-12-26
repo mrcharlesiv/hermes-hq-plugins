@@ -12,6 +12,9 @@
      ``delegate_task``, etc.) clears ``explained_since_work`` so findings gathered mid-turn must be explained before
      opening a ``clarify`` card. ``take_gateway_context`` also hands that text to ``gateway_logins`` so a gateway turn
      (which doesn't stream interim bubbles to the app) carries the explanation right on the card.
+   - A second ``clarify`` with no visible context is refused too, including after a picture hold. The bot ends
+     in plain chat text; only the card is blocked, and the next turn resets the refusal. Explicit ``context``
+     can recover a context-only retry because it is delivered as a real assistant message before the card.
    - When the person skips a ``clarify`` card, taps **Explain first** / answers asking to explain, or sends a chat
      message asking for context, ``no_clarify_this_turn`` blocks **every** ``clarify`` call for the rest of that turn
      so the bot finishes with a plain-text explanation in chat and leaves the composer uncovered.
@@ -431,9 +434,7 @@ def check(tool_name, args, session_id) -> dict | None:
                 s["no_clarify_this_turn"] = False
             return None
 
-        if s["held_context"]:
-            if s["explained_since_work"] or s["held"]:
-                return None
+        if s["held_context"] and not s["explained_since_work"]:
             s["no_clarify_this_turn"] = True
             s["context_retry_only"] = True
             return {"action": "block", "message": (

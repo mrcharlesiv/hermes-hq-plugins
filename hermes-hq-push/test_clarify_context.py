@@ -302,3 +302,211 @@ def test_a_refusal_says_which_rule_held_the_card(offered):
     assert tools.startswith("Context not shown yet. You ran tools after your last explanation")
     for message in (no_text, tools):
         assert ("`context`" in message) is offered
+
+# Upstream guard/registration contracts, exercised through the transcript adapter.
+import subprocess
+from copy import deepcopy
+show_first = guard
+clarify_context = context
+CORE = deepcopy(core.CLARIFY_SCHEMA)
+CONTEXT = "Found two runners: A is shared and free, B is dedicated and faster. I recommend B."
+_CANCELLED = json.dumps({"outcome": "cancelled"})
+NO_TEXT = "No visible text in this turn yet"
+TOOLS = "You ran tools after your last explanation"
+
+class Ctx:
+    def __init__(self, allowed):
+        self.allowed, self.calls = allowed, []
+
+    def register_tool(self, **kwargs):
+        if kwargs.get("override") and not self.allowed:
+            raise PermissionError("allow_tool_override is required")
+        self.calls.append(kwargs)
+        return object()
+
+
+@pytest.fixture
+def core_registry(monkeypatch):
+    monkeypatch.setattr(context, "_install_stage", lambda: None)
+    return NS(check_fn=core.check_clarify_requirements)
+
+
+def _register(ctx):
+    offered = clarify_context.register(ctx)
+    show_first.set_context_arg(offered)
+    return offered
+
+
+@pytest.fixture(autouse=True)
+def _upstream_clean(monkeypatch):
+    show_first.set_context_arg(False)
+    monkeypatch.setattr(context, "_warned", False)
+    yield
+    show_first.set_context_arg(False)
+
+
+def _ask(**extra):
+    return {"questions": [{"question": "A or B?", "choices": ["A", "B"]}], **extra}
+
+
+def test_the_override_adds_only_an_optional_context_string(core_registry):
+    ctx = Ctx(allowed=True)
+    assert _register(ctx) is True
+    (call,) = ctx.calls
+    assert call["name"] == "clarify" and call["override"] is True and call["toolset"] == "clarify"
+    params = call["schema"]["parameters"]
+    assert params["properties"]["context"]["type"] == "string"
+    assert params["properties"]["questions"] == CORE["parameters"]["properties"]["questions"]
+    assert params["required"] == ["questions"], "context stays optional"
+    assert "context" not in CORE["parameters"]["properties"], "core's own schema is never mutated"
+    assert call["schema"]["description"].startswith(CORE["description"]) and "context" in call["schema"]["description"]
+    assert call["check_fn"] is core_registry.check_fn
+    assert show_first._context_arg is True
+
+
+def test_context_is_offered_when_the_plugin_loads_before_hermes_own_tools(tmp_path):
+    """A fresh process with Hermes's real registry, where nothing has imported clarify yet."""
+    script = tmp_path / "early.py"
+    script.write_text(
+        "import importlib.util, sys\n"
+        "from types import SimpleNamespace\n"
+        "agent, plugin = sys.argv[1:]\n"
+        "sys.path[:0] = [agent, plugin]\n"
+        "from tools.registry import registry\n"
+        "assert registry.get_entry('clarify') is None, 'clarify is already registered: this test proves nothing'\n"
+        "import clarify_context, show_first\n"
+        "calls = []\n"
+        "ctx = SimpleNamespace(register_tool=lambda **kw: calls.append(kw) or object())\n"
+        "offered = clarify_context.register(ctx)\n"
+        "show_first.set_context_arg(offered)\n"
+        "assert offered is True\n"
+        "assert 'context' in calls[0]['schema']['parameters']['properties']\n"
+        "assert show_first._context_arg is True\n", encoding="utf-8")
+    agent = os.environ.get("HERMES_AGENT", os.path.expanduser("~/.hermes/hermes-agent"))
+    done = subprocess.run([sys.executable, str(script), agent, str(Path(__file__).parent)],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+
+
+def test_without_consent_clarify_is_left_alone_and_it_is_logged_once(core_registry, caplog):
+    ctx = Ctx(allowed=False)
+    with caplog.at_level("WARNING", logger="hermes-hq-push"):
+        assert _register(ctx) is False
+        assert _register(ctx) is False
+    assert ctx.calls == [] and show_first._context_arg is False
+    warnings = [r for r in caplog.records if "allow_tool_override" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_the_handler_runs_core_clarify_and_ignores_context(monkeypatch, core_registry):
+    # Unlike upstream, a direct registry call must not pretend it delivered context.
+    ctx = Ctx(allowed=True)
+    assert _register(ctx)
+    handler = ctx.calls[0]["handler"]
+    events = []
+    assert json.loads(handler(ASK, callback=agent(events).clarify_callback))["outcome"] == "submitted"
+    events.clear()
+    result = json.loads(handler({**ASK, "context": "x"}, callback=agent(events).clarify_callback))
+    assert "error" in result and events == []
+
+
+
+def test_context_in_the_call_counts_as_shown_when_offered():
+    show_first.set_context_arg(True)
+    show_first.note_turn("s", user_message="[IMPORTANT: Background process p completed]", conversation_history=[])
+    show_first.check("terminal", {"command": "ls"}, "s")
+    assert show_first.check("clarify", _ask(context=CONTEXT), "s") is None
+    assert show_first.take_gateway_message("s") == CONTEXT
+    assert show_first.take_gateway_message("s") == "", "handed over once"
+
+
+def test_a_blank_context_does_not_count():
+    show_first.set_context_arg(True)
+    show_first.note_turn("s")
+    verdict = show_first.check("clarify", _ask(context="   "), "s")
+    assert verdict and verdict["action"] == "block"
+
+
+def test_a_context_nobody_offered_does_not_count(monkeypatch):
+    # Offering is gated by the real plugin hook, not a second schema flag in the guard.
+    plugin = load("__init__")
+    monkeypatch.setattr(plugin, "show_first", guard)
+    monkeypatch.setattr(plugin, "clarify_context", context)
+    monkeypatch.setattr(context, "_enabled", lambda: False)
+    show_first.note_turn("s")
+    verdict = plugin._show_first("clarify", _ask(context=CONTEXT), {"session_id": "s"})
+    assert verdict and verdict["action"] == "block" and show_first.take_gateway_message("s") == ""
+
+
+
+def test_context_on_the_second_try_gets_the_card_through():
+    show_first.set_context_arg(True)
+    show_first.note_turn("s", user_message="Have a look at this", conversation_history=[])
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    assert show_first.check("clarify", _ask(context=CONTEXT), "s") is None
+    assert show_first.take_gateway_message("s") == CONTEXT
+
+
+def test_context_does_not_reopen_a_turn_after_skip_or_explain():
+    show_first.set_context_arg(True)
+    show_first.note_turn("s")
+    show_first.note_clarify_result("s", _CANCELLED)
+    verdict = show_first.check("clarify", _ask(context=CONTEXT), "s")
+    assert verdict and verdict["action"] == "block" and verdict["message"].startswith("Do not open a clarify card")
+
+
+def test_context_satisfies_explain_first_on_a_later_turn():
+    show_first.set_context_arg(True)
+    show_first._turns["s"] = show_first._new_state(needs_explanation=True)
+    assert show_first.check("clarify", _ask(context=CONTEXT), "s") is None
+
+
+def _no_text_turn():
+    show_first.note_turn("s", user_message="[IMPORTANT: Background process p completed]", conversation_history=[
+        {"role": "assistant", "content": "Earlier I explained both options and recommend the first one."}])
+    show_first.check("terminal", {"command": "ls"}, "s")
+
+
+def _tools_after_text_turn():
+    show_first.note_turn("s", user_message="Pick a runner", conversation_history=[])
+    show_first.note_text("s", "Option A keeps the shared queue with zero setup; Option B starts a dedicated worker.")
+    show_first.check("terminal", {"command": "ls"}, "s")
+
+
+def test_no_text_this_turn_refusal_says_so_and_points_to_context():
+    show_first.set_context_arg(True)
+    _no_text_turn()
+    message = show_first.check("clarify", _ask(), "s")["message"]
+    assert message.startswith("Context not shown yet. " + NO_TEXT)
+    assert "earlier turn doesn't count" in message and "notification" in message
+    assert "clarify's `context` argument" in message and "call clarify again" in message
+    assert TOOLS not in message
+
+
+def test_tools_since_explanation_refusal_says_so_and_points_to_context():
+    show_first.set_context_arg(True)
+    _tools_after_text_turn()
+    message = show_first.check("clarify", _ask(), "s")["message"]
+    assert message.startswith("Context not shown yet. " + TOOLS)
+    assert "`context`" in message and "call clarify again" in message
+    assert NO_TEXT not in message
+
+
+def test_without_the_context_argument_both_refusals_ask_for_a_plain_message():
+    _no_text_turn()
+    no_text = show_first.check("clarify", _ask(), "s")["message"]
+    show_first._turns.clear()
+    _tools_after_text_turn()
+    tools = show_first.check("clarify", _ask(), "s")["message"]
+    assert no_text.startswith("Context not shown yet. " + NO_TEXT) and tools.startswith("Context not shown yet. " + TOOLS)
+    for message in (no_text, tools):
+        assert "`context`" not in message and "plain-text message in chat first" in message
+
+
+def test_the_other_blocks_are_unchanged():
+    show_first.set_context_arg(True)
+    show_first.note_turn("s")
+    show_first.note_clarify_result("s", _CANCELLED)
+    assert show_first.check("clarify", _ask(), "s")["message"].startswith("Do not open a clarify card in this turn.")
+    show_first._turns["t"] = show_first._new_state(needs_explanation=True)
+    assert show_first.check("clarify", _ask(), "t")["message"].startswith("Explanation needed first.")

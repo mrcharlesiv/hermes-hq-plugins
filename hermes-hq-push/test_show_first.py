@@ -38,15 +38,23 @@ def test_clarify_after_looking_at_own_mock_is_held_with_the_media_line(mock):
     assert f"MEDIA:{mock}" in verdict["message"]
 
 
-def test_held_only_once_per_turn(mock):
+def _context():
+    return "Option A keeps the shared queue with zero setup; Option B starts a dedicated fast worker."
+
+
+def test_a_second_try_after_a_picture_hold_needs_visible_words(mock):
     show_first.check("vision_analyze", {"image_url": mock}, "s")
     assert show_first.check("clarify", _ask(), "s")["action"] == "block"
     show_first.check("vision_analyze", {"image_url": mock}, "s")
+    verdict = show_first.check("clarify", _ask(), "s")
+    assert verdict["action"] == "block" and "Still no visible context" in verdict["message"]
+
+    # Posting the picture with an explanation after the hold lets the question through.
+    show_first.note_turn("s")
+    show_first.check("vision_analyze", {"image_url": mock}, "s")
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    show_first.note_text("s", f"{_context()}\nMEDIA:{mock}")
     assert show_first.check("clarify", _ask(), "s") is None
-
-
-def _context():
-    return "Option A keeps the shared queue with zero setup; Option B starts a dedicated fast worker."
 
 
 def test_media_line_and_context_in_the_bots_words_lets_the_question_through(mock):
@@ -150,7 +158,7 @@ def test_clarify_after_bot_exchange_requires_context_first():
     assert show_first.check("clarify", _ask(), "s")["action"] == "block"
 
 
-def test_cold_explain_choice_or_disagreement_requires_visible_context():
+def test_cold_explain_choice_or_disagreement_is_held_until_explained():
     show_first.note_turn("s", user_message="Set up the runner", conversation_history=[])
     explain_choice_args = {
         "questions": [{
@@ -160,10 +168,46 @@ def test_cold_explain_choice_or_disagreement_requires_visible_context():
     }
     verdict = show_first.check("clarify", explain_choice_args, "s")
     assert verdict and verdict["action"] == "block"
-    # Rocky's server-side second-miss fix: silent retries must not bypass context.
-    assert "Still no visible context" in show_first.check("clarify", explain_choice_args, "s")["message"]
-    # Explicit context now supplies a real assistant message even after that block.
-    assert show_first.check("clarify", {**explain_choice_args, "context": "Here are the options."}, "s") is None
+    # Asking again with nothing new to read doesn't get the card through.
+    again = show_first.check("clarify", explain_choice_args, "s")
+    assert again and again["action"] == "block" and "Still no visible context" in again["message"]
+
+
+def test_a_second_try_without_new_words_ends_the_turn_in_plain_text():
+    show_first.note_turn("s", user_message="Have a look at this", conversation_history=[])
+    show_first.note_text("s", "The result is clear. I'll just verify two more things in today's code.")
+    show_first.check("terminal", {"command": "ls"}, "s")
+    assert "Context not shown yet" in show_first.check("clarify", _ask(), "s")["message"]
+    # The bot's explanation stayed in its thinking, so nothing visible came between the two tries.
+    second = show_first.check("clarify", _ask(), "s")
+    assert second["action"] == "block"
+    assert "Do not call clarify again in this turn" in second["message"] and "normal reply in chat" in second["message"]
+
+
+def test_the_bot_is_never_stuck_after_the_second_refusal():
+    show_first.note_turn("s", user_message="Have a look at this", conversation_history=[])
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    # Only the card is refused: other tools still run and the bot can finish its reply in text.
+    assert show_first.check("terminal", {"command": "ls"}, "s") is None
+    assert show_first.check("read_file", {"path": "/tmp/x"}, "s") is None
+    show_first.note_text("s", _context() + " I recommend B. Which one do you want?")
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block", "the question is already in the text"
+    # The refusal ends with the turn: once the person replies, an explained question gets its card again.
+    show_first.note_turn("s", user_message="B, please", conversation_history=[])
+    show_first.note_text("s", "B needs a region: US East is closest to your server, EU West is cheaper.")
+    assert show_first.check("clarify", _ask(), "s") is None
+
+
+def test_explaining_after_the_first_refusal_still_gets_the_card():
+    show_first.note_turn("s", user_message="Have a look at this", conversation_history=[])
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    show_first.note_text("s", _context())
+    # More work after the explanation is a first refusal again, not the final one.
+    show_first.check("terminal", {"command": "ls"}, "s")
+    assert "Context not shown yet" in show_first.check("clarify", _ask(), "s")["message"]
+    show_first.note_text("s", "The check passed, so both options work; B is faster and costs nothing extra.")
+    assert show_first.check("clarify", _ask(), "s") is None
 
 
 def test_skipped_or_explain_clarify_result_blocks_chained_clarify_across_turns():
@@ -300,3 +344,10 @@ def test_second_clarify_in_same_turn_requires_context_again():
 
     show_first.note_text("s", "Next, pick which region to store the synced data in — US East is closest to your server.")
     assert show_first.check("clarify", followup, "s") is None
+
+
+def test_explicit_context_recovers_even_after_second_context_refusal():
+    show_first.note_turn("s", user_message="Set up the runner", conversation_history=[])
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    assert show_first.check("clarify", _ask(), "s")["action"] == "block"
+    assert show_first.check("clarify", {**_ask(), "context": "Here are the options."}, "s") is None

@@ -105,6 +105,8 @@ rule held the card.
 ``claude setup-token``), from what each reply says, and tells apps why another provider has no number.
 0.9.116: config_yaml.py reads config.yaml with the reader Hermes itself uses, so a connector tool set to Needs approval
 or Auto-review asks on an install without PyYAML too (it ran without asking there).
+0.9.117: upstream explain-before-asking rules join transcript context: a silent second try stays refused, including
+after a picture hold; explaining before more work resets the first refusal, and the next turn starts clean.
 """
 import importlib.util
 import logging
@@ -644,7 +646,7 @@ def _connector_level(tool_name, args):
 
 
 def _show_first(tool_name, args, kwargs):
-    """[show-first] A clarify while a picture or context it depends on is still unseen is held once (show_first.py)."""
+    """[show-first] A clarify while a picture or context it depends on is still unseen is held (show_first.py)."""
     try:
         if tool_name == "clarify" and isinstance(args, dict) and "context" in args and not clarify_context._enabled():
             args = {k: v for k, v in args.items() if k != "context"}

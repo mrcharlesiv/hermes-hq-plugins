@@ -14,6 +14,10 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.117, question cards still wait for visible context on a second try, including after a picture hold.
+An explanation followed by more work starts a fresh context check, and a new turn clears the refusal. Explicit
+`context` still arrives as a normal chat message before the card, with Markdown and attachments intact.
+
 With version 0.9.116, a connector tool set to **Needs approval** or **Auto-review** asks on every Hermes install. Before,
 on an install without the PyYAML package (Hermes only adds it with some extras, such as voice), those settings were
 silently ignored and the tool ran without asking. Update and restart Hermes if you use them.
@@ -156,6 +160,8 @@ only; the chat still shows what you typed. To turn it off for every bot on the c
 Version 0.9.109 says **why a question card was refused** and adds an optional **`context` on `clarify`**. A card is
 held when the bot wrote no visible text in this turn (an explanation from an earlier turn doesn't count, e.g. a turn a
 notification started) or ran tools after its last explanation; the refusal now names which, and tells the bot what to do.
+If the bot asks again and there is still nothing you can read, that card is refused too and the bot is told to finish its
+reply in plain text: what it found, what each option means, its recommendation and the question. You answer in the chat.
 With `plugins.entries.hermes-hq-push.allow_tool_override: true` in `config.yaml` the plugin re-registers Hermes's own
 `clarify` through the public plugin API (`register_tool(..., override=True)`) with one extra optional string,
 `context`: the bot's explanation (what it found, the options, its recommendation). A non-empty `context` counts as
@@ -413,7 +419,7 @@ the updated plugin, and the companion app must support the status display.
 
 Version 0.9.66 keeps your other devices quiet about a reply you are already reading. The app on the device that has a chat in front of you tells the add-on so (the chat's id and the bot's name, nothing else), again every 20 seconds while that stays true; a reply written in that chat then alerts no device. Each report runs out after 45 seconds, so a device that sleeps or loses its link stops counting by itself, and a Mac nobody has touched for two minutes stops reporting. Approvals, questions and tasks still alert everywhere, because a bot is waiting on them. An app older than this change reports nothing and is alerted as before.
 
-Version 0.9.64 shows you the picture before the question. A bot that made a mock-up or screenshot for a choice and looked at it itself, then asked you to pick, used to put up the question card without ever posting the picture (the card can't show one), so you chose between pictures you hadn't seen. Now that question is held once, and the bot is told to post the picture (its `MEDIA:` lines) first and ask again. A picture you sent, an old file or a web image doesn't count, and a second try in the same turn always goes through (show_first.py).
+Version 0.9.64 shows you the picture before the question. A bot that made a mock-up or screenshot for a choice and looked at it itself, then asked you to pick, used to put up the question card without ever posting the picture (the card can't show one), so you chose between pictures you hadn't seen. Now that question is held once, and the bot is told to post the picture (its `MEDIA:` lines) first and ask again. A picture you sent, an old file or a web image doesn't count, and a second try in the same turn goes through once the bot has written an explanation you can see (show_first.py).
 
 Version 0.9.63 adds **ask-to-act cards**. Before a bot does something for you (answers someone, replies in a thread, books, files or changes something) it asks with `ask_to_act`, and the app draws one card: who asked and their words, a link to the conversation, a button per choice, and the reply it would send for each choice with Send and Edit. Nothing is sent until you tap Send. It works when a scheduled job's report reaches the bot's chat too (asks.py).
 

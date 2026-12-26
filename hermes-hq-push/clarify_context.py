@@ -109,6 +109,7 @@ def register(ctx) -> bool:
     """No opt-in/older Hermes: warn once and leave clarify and the guard unchanged."""
     global _warned
     try:
+        # Import before registry access: plugins can load before Hermes registers its own tools.
         from tools.clarify_tool import CLARIFY_SCHEMA, check_clarify_requirements, clarify_tool
         from tools.registry import registry, tool_error
         schema = deepcopy(CLARIFY_SCHEMA)
