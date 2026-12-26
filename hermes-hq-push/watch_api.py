@@ -5,7 +5,7 @@ A watch on LTE can't open a WebSocket, and Hermes takes a typed message and send
 (``/api/ws``). These routes give the watch the same verbs over HTTP, in the gateway's own process, behind the dashboard's
 own sign-in (cookie, bearer, Cloudflare Access): no new secret, no new login.
 
-Phase 1 is the chat: ``capabilities``, ``bots`` and a bot's ``avatar``, sending a message (queued, or steered into the
+Phase 1 is the chat: ``capabilities``, sending a message (queued, or steered into the
 running turn), a chat's ``state`` and its turn ``events`` (long-poll JSON, or SSE). Phase 2 (0.9.105) is the bot's
 questions (``clarify``) and command approvals waiting in a chat: ``GET /watch/asks`` lists them and
 ``POST /watch/asks/{id}`` answers one through Hermes's own ``SessionAuthority.respond``, as the iPhone's
@@ -44,7 +44,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 log = logging.getLogger("hermes-hq-push")
 
@@ -59,35 +59,31 @@ SSE_HEARTBEAT = 15.0
 SSE_MAX_SECONDS = 300.0      # one SSE response's life; the watch reconnects with Last-Event-ID
 BATCH_WINDOW = 0.25          # a long-poll that got a frame waits this long for more (fewer LTE round trips)
 DONE_TEXT_MAX = 32_000       # characters of the final reply in ``turn.done``
-AVATAR_MAX = 5 * 1024 * 1024
 MEMO_TTL = 900.0             # seconds a send's answer is kept for an exact retry (a steer has no durable receipt)
 MEMO_MAX = 512
 SEND_TIMEOUT = 20.0          # seconds a send waits for Hermes's admission (it still commits after; retry the client_id)
 
-PHASE_1 = ("send", "steer", "events_poll", "events_sse", "bots", "avatars")
-PHASE_2 = ("approvals", "questions")
+CHAT_FEATURES = ("send", "steer", "events_poll", "events_sse")
+ASK_FEATURES = ("approvals", "questions")
 LATER = ("model", "reasoning", "favorites")
 _CAPABILITIES = frozenset({"session:read", "session:submit", "session:control"})   # never session:operator
 _CLIENT_ID = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,255}$")
-_BOT_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _CURSOR = re.compile(r"^([A-Za-z0-9]{1,64}):(\d{1,18})$")
 _ORIGIN_KINDS = {"watch": "Apple Watch"}
-# The same marks the app's MessageOrigin strips from a device name (#1158), so a name can't close the bracket.
+# The same marks the app's MessageOrigin strips from a device name (hermes-hq-app#1158),
+# so a name can't close the bracket.
 _ORIGIN_FORBIDDEN = set("[]{}<>\"'\u201c\u201d\u2018\u2019")
 _ORIGIN_GENERIC = {"apple watch", "iphone", "ipad", "mac"}   # the kind's own name and the app's generic ones
-_AVATAR_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}   # Hermes's own asset types
-_AVATAR_MAGIC = {"png": [(0, 8, b"\x89PNG\r\n\x1a\n")], "jpg": [(0, 3, b"\xff\xd8\xff")],
-                 "webp": [(0, 4, b"RIFF"), (8, 12, b"WEBP")]}
 
 _STATUS = {
     "unauthorized": 401, "permission_denied": 403, "profile_mismatch": 403, "not_found": 404,
     "profile_not_found": 404, "invalid_params": 400, "invalid_profile": 400, "profile_required": 400,
-    "invalid_cursor": 400, "invalid_name": 400, "unsupported_media_type": 415, "text_too_long": 413,
+    "invalid_cursor": 400, "unsupported_media_type": 415, "text_too_long": 413,
     "body_too_large": 413, "runtime_draining": 409, "admission_conflict": 409, "stale_generation": 409,
     "too_many_streams": 429, "internal_error": 500, "feature_unavailable": 501, "authority_unavailable": 503,
     "storage_unavailable": 503, "runtime_retired": 503, "send_timeout": 504,
-    # phase 2: a question or approval no longer waiting, or answered with something it doesn't take
+    # a question or approval no longer waiting, or answered with something it doesn't take
     "ask_gone": 410, "already_answered": 409, "invalid_choice": 400, "wrong_kind": 400, "command_too_long": 422,
     "jobs_need_iphone": 422,
 }
@@ -166,9 +162,16 @@ def _checks():
         from hermes_cli.web_server_sessions import _session_mutation_context
         return _params(_session_mutation_context)[:2] == ["request", "profile"]
 
+    def consent():
+        from hermes_cli.web_server import _get_dashboard_plugins
+        from hermes_cli.web_server_dashboard import _plugin_consent_withheld
+        from hermes_cli.web_server_profiles import _config_profile_scope
+        return (callable(_get_dashboard_plugins) and _params(_plugin_consent_withheld)[:1] == ["plugin"]
+                and _params(_config_profile_scope)[:1] == ["profile"])
+
     def contract():
         from gateway.session_contract import AdmissionReceipt, SessionActor, SessionHandle, SessionRef, Submission
-        # ``Submission.interrupt_admission_id`` (17 Dec) stays unset: a watch's send never interrupts a turn.
+        # ``Submission.interrupt_admission_id`` (newer Hermes) stays unset: a watch's send never interrupts a turn.
         return (_takes(SessionActor, "subject", "profile_id", "capabilities", "transport_id")
                 and _takes(SessionRef, "profile_id", "session_id")
                 and _takes(Submission, "request_id", "ref", "payload", "intent")
@@ -204,11 +207,6 @@ def _checks():
                 and _params(SessionEvents.publish)[:3] == ["self", "session_id", "payload"]
                 and _params(SessionEvents.progress_for)[:2] == ["self", "generation"])
 
-    def profiles():
-        from hermes_cli import profiles as p
-        return all(callable(getattr(p, name, None)) for name in
-                   ("list_profiles", "get_profile_dir", "validate_profile_name", "profile_exists"))
-
     def prompts():
         # Phase 2: the waiting questions and approvals (``PendingControls``, what ``attach`` snapshots) and the
         # socket's own answer (``SessionAuthority.respond``), reached as Hermes's ``/v1/runs`` answers them.
@@ -226,8 +224,8 @@ def _checks():
                 and {"subscription_id", "prompts"} <= set(_fields(SubscriptionSnapshot))
                 and _params(PendingControls.snapshot)[:3] == ["self", "session_id", "generation"])
 
-    for name, test in (("context", context), ("contract", contract), ("authority", authority), ("submit", submit),
-                       ("steer", steer), ("events", events), ("profiles", profiles), ("prompts", prompts)):
+    for name, test in (("context", context), ("consent", consent), ("contract", contract), ("authority", authority),
+                       ("submit", submit), ("steer", steer), ("events", events), ("prompts", prompts)):
         check(name, test)
     return found
 
@@ -238,11 +236,10 @@ def probe(refresh=False):
     with _probe_lock:
         if _probed is None or refresh:
             c = _checks()
-            chat = c["context"] and c["contract"] and c["authority"]
+            chat = c["context"] and c["consent"] and c["contract"] and c["authority"]
             send = chat and c["submit"]
             events = chat and c["events"]
             features = {"send": send, "steer": send and c["steer"], "events_poll": events, "events_sse": events,
-                        "bots": c["profiles"], "avatars": c["profiles"],
                         "approvals": chat and c["prompts"], "questions": chat and c["prompts"]}
             features.update({name: False for name in LATER})
             failed = sorted(name for name, ok in c.items() if not ok)
@@ -300,7 +297,7 @@ def _caller(request, profile, *, need_authority=True):
     """``(authority, http_actor)`` for a signed-in caller, through Hermes's own ``_session_mutation_context`` (the
     principal from the dashboard's cookie or bearer, a native grant, or the loopback token; the profile's own authority).
 
-    ``need_authority=False`` (capabilities, bots, avatars): signed in is enough, ``authority`` may be None."""
+    ``need_authority=False`` (capabilities): signed in is enough, ``authority`` may be None."""
     state = request.state
     if (getattr(state, "hosted_http_authenticated", None) is True
             and getattr(state, "native_http_principal", None) is None and getattr(state, "session", None) is None):
@@ -347,14 +344,19 @@ def _require_plugin_consent(profile):
     native grant cannot use bot= to escape its profile. Missing consent never becomes a capability
     downgrade or a fallback to the launch profile.
     """
-    from hermes_cli.web_server import _get_dashboard_plugins
-    from hermes_cli.web_server_dashboard import _plugin_consent_withheld
-    from hermes_cli.web_server_profiles import _config_profile_scope
-    with _config_profile_scope(profile):
-        plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == "hermes-hq-push"),
-                      {"name": "hermes-hq-push", "source": "user"})
-        if _plugin_consent_withheld(plugin):
-            raise WatchError("plugin_consent_withheld", 403)
+    try:
+        from hermes_cli.web_server import _get_dashboard_plugins
+        from hermes_cli.web_server_dashboard import _plugin_consent_withheld
+        from hermes_cli.web_server_profiles import _config_profile_scope
+        with _config_profile_scope(profile):
+            plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == "hermes-hq-push"),
+                          {"name": "hermes-hq-push", "source": "user"})
+            withheld = _plugin_consent_withheld(plugin)
+    except (ImportError, AttributeError, TypeError):
+        # A Hermes without this gate, or with another one: consent can't be checked, so nothing is served.
+        raise WatchError("feature_unavailable") from None
+    if withheld:
+        raise WatchError("plugin_consent_withheld", 403)
 
 
 def _actor(authority, http_actor):
@@ -473,10 +475,15 @@ async def capabilities(request: Request, profile: str = "", bot: str = ""):
     a true flag; a 404 here (an older plugin) or a false flag keeps the relay through the iPhone."""
     # Keep owner lookup in the gateway process, as /watch/asks does. Core forwards
     # ?profile= to an isolated plugin host without a session authority.
-    authority, _ = _caller(request, bot or profile, need_authority=False)
     found = probe()["features"]
+    try:
+        authority, _ = _caller(request, bot or profile, need_authority=False)
+    except WatchError as error:
+        if error.reason != "feature_unavailable":
+            raise
+        authority, found = None, {}   # this Hermes can't check the caller or the consent: everything is off
     live = authority is not None
-    features = {name: bool(found.get(name)) and (live or name in ("bots", "avatars")) for name in PHASE_1 + PHASE_2}
+    features = {name: bool(found.get(name)) and live for name in CHAT_FEATURES + ASK_FEATURES}
     features.update({name: False for name in LATER})
     return {"ok": True, "api": API_VERSION, "plugin": _plugin_version(),
             "hermes": await asyncio.to_thread(_hermes_version),
@@ -484,129 +491,6 @@ async def capabilities(request: Request, profile: str = "", bot: str = ""):
             "limits": {"text_max": TEXT_MAX, "wait_max": WAIT_MAX, "queue_max": QUEUE_MAX,
                        "streams_per_caller": STREAMS_PER_CALLER, "sse_max_seconds": SSE_MAX_SECONDS,
                        "sse_heartbeat": SSE_HEARTBEAT}}
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# bots and avatars
-# ---------------------------------------------------------------------------------------------------------------------
-
-_avatar_cache = {}   # path -> (size, mtime_ns, etag)
-_avatar_cache_lock = threading.Lock()
-
-
-def _avatar_file(profile_dir):
-    """``(path, ext)`` of a bot's avatar inside its own ``assets`` folder, or None. A link pointing out of the bot's
-    folder is not followed."""
-    base = Path(profile_dir).resolve()
-    for ext in _AVATAR_TYPES:
-        candidate = base / "assets" / f"avatar.{ext}"
-        try:
-            if not candidate.is_file():
-                continue
-            real = candidate.resolve()
-            real.relative_to(base)
-        except (OSError, ValueError, RuntimeError):
-            continue
-        return real, ext
-    return None
-
-
-def _sniffed(blob, ext):
-    return all(blob[start:end] == magic for start, end, magic in _AVATAR_MAGIC[ext])
-
-
-def _avatar_etag(path, blob=None):
-    """A strong ETag (content hash), cached per file while its size and mtime stay."""
-    st = path.stat()
-    with _avatar_cache_lock:
-        hit = _avatar_cache.get(str(path))
-        if hit and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
-            return hit[2]
-    if blob is None:
-        blob = path.read_bytes()
-    etag = '"' + hashlib.sha256(blob).hexdigest()[:32] + '"'
-    with _avatar_cache_lock:
-        if len(_avatar_cache) > 256:
-            _avatar_cache.clear()
-        _avatar_cache[str(path)] = (st.st_size, st.st_mtime_ns, etag)
-    return etag
-
-
-def _bot_rows():
-    from hermes_cli.profiles import list_profiles
-    try:
-        found = list_profiles(lazy_skill_count=True)   # the polled form (GET /api/profiles): never walks skills
-    except TypeError:
-        found = list_profiles()
-    rows = []
-    for info in found:
-        name = str(getattr(info, "name", "") or "")
-        if not name:
-            continue
-        row = {"name": name, "display_name": str(getattr(info, "display_name", "") or ""),
-               "bot_title": str(getattr(info, "bot_title", "") or ""),
-               "is_default": bool(getattr(info, "is_default", False)),
-               "model": getattr(info, "model", None), "provider": getattr(info, "provider", None),
-               "gateway_running": bool(getattr(info, "gateway_running", False)),
-               "has_avatar": False, "avatar_etag": None}
-        try:
-            found = _avatar_file(getattr(info, "path"))
-            if found is not None and found[0].stat().st_size <= AVATAR_MAX:
-                row["has_avatar"], row["avatar_etag"] = True, _avatar_etag(found[0])
-        except Exception:
-            log.debug("hermes-hq-push: watch avatar check failed for a bot", exc_info=True)
-        rows.append(row)
-    return rows
-
-
-@router.get("/bots")
-@_route
-async def bots(request: Request, profile: str = ""):
-    """This Hermes's bots (profiles) for the watch's bot picker, each with ``has_avatar`` and its ``avatar_etag``."""
-    _require("bots")
-    _caller(request, profile, need_authority=False)
-    return {"ok": True, "bots": await asyncio.to_thread(_bot_rows)}
-
-
-def _read_avatar(name):
-    """``(bytes, mime, etag)`` or None. The name is a profile name Hermes accepts; the file must be the bot's own
-    avatar, a real image of its declared type, and not over AVATAR_MAX."""
-    from hermes_cli import profiles
-    try:
-        profiles.validate_profile_name(name)
-    except Exception:
-        raise WatchError("invalid_name") from None
-    if not profiles.profile_exists(name):
-        return None
-    found = _avatar_file(profiles.get_profile_dir(name))
-    if found is None:
-        return None
-    path, ext = found
-    if path.stat().st_size > AVATAR_MAX:
-        return None
-    blob = path.read_bytes()
-    if not _sniffed(blob, ext):
-        return None
-    return blob, _AVATAR_TYPES[ext], _avatar_etag(path, blob)
-
-
-@router.get("/bots/{name}/avatar")
-@_route
-async def bot_avatar(name: str, request: Request, profile: str = ""):
-    """A bot's avatar image with a strong ``ETag``; ``If-None-Match`` answers 304."""
-    _require("avatars")
-    _caller(request, profile, need_authority=False)
-    if not _BOT_NAME.match(name or ""):
-        raise WatchError("invalid_name")
-    found = await asyncio.to_thread(_read_avatar, name)
-    if found is None:
-        raise WatchError("not_found")
-    blob, mime, etag = found
-    headers = {"ETag": etag, "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"}
-    wanted = [tag.strip() for tag in request.headers.get("if-none-match", "").split(",")]
-    if etag in wanted or "*" in wanted:
-        return Response(status_code=304, headers=headers)
-    return Response(content=blob, media_type=mime, headers=headers)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -681,14 +565,14 @@ def _origin_name(name):
 
 
 def origin_line(origin):
-    """The model-only attribution line the app adds (#1158): ``[Sent from HQ on Apple Watch “Name”]``."""
+    """The model-only attribution line the app adds (hermes-hq-app#1158): ``[Sent from HQ on Apple Watch “Name”]``."""
     kind = _ORIGIN_KINDS[origin["kind"]]
     name = _origin_name(origin.get("name"))
     return f"[Sent from HQ on {kind}" + (f" \u201c{name}\u201d" if name else "") + "]"
 
 
 async def _json_body(request):
-    if "application/json" not in request.headers.get("content-type", "").lower():
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         # Also what keeps a cross-site HTML form from posting here: it cannot send JSON without a CORS preflight.
         raise WatchError("unsupported_media_type")
     raw = await request.body()
@@ -1242,6 +1126,7 @@ async def session_events(sid: str, request: Request, profile: str = "", after: s
 
 ASK_TEXT_MAX = 16_000         # characters of an answer in the person's own words (Hermes takes 16384)
 ASK_COMMAND_MAX = 8_000       # characters of a command the watch shows; a longer one may only be denied there
+ASK_DESCRIPTION_MAX = 1_000   # the same for why an approval is needed
 ASK_QUESTION_MAX = 4_000
 ASK_CHOICE_MAX = 400
 ASK_SUMMARY_MAX = 140
@@ -1262,10 +1147,15 @@ def _summary(text):
     return first if len(first) <= ASK_SUMMARY_MAX else first[:ASK_SUMMARY_MAX - 1].rstrip() + "\u2026"
 
 
+def _shown_whole(command, description):
+    return len(command) <= ASK_COMMAND_MAX and len(description) <= ASK_DESCRIPTION_MAX
+
+
 def ask_view(prompt):
     """One of Hermes's waiting prompts (``PendingControls.snapshot``) as the watch reads it, or None for one it doesn't
     show. Only what the card needs: the question and its choices; the command, why it needs approval and the choices
-    Hermes offers for it. A command longer than ``ASK_COMMAND_MAX`` is cut and may only be denied from the watch."""
+    Hermes offers for it. A command longer than ``ASK_COMMAND_MAX``, or a description longer than
+    ``ASK_DESCRIPTION_MAX``, is cut; ``whole_command`` is then false and it may only be denied from the watch."""
     if not isinstance(prompt, dict):
         return None
     ask_id, kind = prompt.get("prompt_id"), prompt.get("kind")
@@ -1281,12 +1171,12 @@ def ask_view(prompt):
         offered = prompt.get("choices") or []
         command = prompt.get("command") if isinstance(prompt.get("command"), str) else ""
         description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""
-        whole = len(command) <= ASK_COMMAND_MAX
+        whole = _shown_whole(command, description)
         choices = [choice for choice in _APPROVAL_CHOICES if choice in offered and (whole or choice == "deny")]
         if not choices:
             return None
         view = {"id": ask_id, "kind": "approval", "command": _text(command, ASK_COMMAND_MAX), "whole_command": whole,
-                "description": _text(description, 1000), "summary": _summary(command or description),
+                "description": _text(description, ASK_DESCRIPTION_MAX), "summary": _summary(command or description),
                 "choices": choices, "edit": "edit" in prompt}
         if isinstance(prompt.get("approval_kind"), str):   # Hermes's own word for a card that is not a command
             view["approval_kind"] = prompt["approval_kind"][:40]
@@ -1509,7 +1399,8 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
                 if response["choice"] not in (prompt.get("choices") or ()):
                     raise WatchError("invalid_choice")
                 command = prompt.get("command") if isinstance(prompt.get("command"), str) else ""
-                if response["choice"] != "deny" and len(command) > ASK_COMMAND_MAX:
+                description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""
+                if response["choice"] != "deny" and not _shown_whole(command, description):
                     raise WatchError("command_too_long")   # the watch never showed all of it
                 if response["choice"] != "deny" and _job_names(prompt):
                     raise WatchError("jobs_need_iphone")   # which jobs to save is chosen on the iPhone

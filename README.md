@@ -14,6 +14,9 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.118, the watch API checks JSON media types and consent availability; a cut approval description may
+only be denied, and the unused watch bot-list and avatar routes are removed.
+
 With version 0.9.117, question cards still wait for visible context on a second try, including after a picture hold.
 An explanation followed by more work starts a fresh context check, and a new turn clears the refusal. Explicit
 `context` still arrives as a normal chat message before the card, with Markdown and attachments intact.

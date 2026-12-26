@@ -17,8 +17,7 @@ Cloudflare Access, or the loopback session token in `X-Hermes-Session-Token`).
   Hermes forwards secondary-profile plugin requests to an isolated host without session authority.
   Legacy `profile=` remains accepted; when both are supplied, `bot` wins inside the plugin (but core can still forward
   a request containing `profile`, so clients must omit it). Unknown/unserved bots never borrow the launch authority.
-  Bots and avatars, which do not need authority, retain `profile=`. Without either selector the answer is 400
-  `profile_required`.
+  Without either selector the answer is 400 `profile_required`.
 - Older plugins can ignore `bot` and return `profile_required`, or reject the parameter. Clients treat that as unknown,
   not `authority: false`: keep the iPhone relay and independent `/watch/asks?bot=` discovery, without negative caching.
   A successful capabilities body that omits `authority` is also unknown, not an explicit denial.
@@ -36,8 +35,8 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 `false` flag means: keep relaying through the iPhone.
 
 ```json
-{"ok": true, "api": 1, "plugin": "0.9.104", "hermes": "0.23.1", "authority": true,
- "features": {"send": true, "steer": true, "events_poll": true, "events_sse": true, "bots": true, "avatars": true,
+{"ok": true, "api": 1, "plugin": "0.9.118", "hermes": "1.0.6", "authority": true,
+ "features": {"send": true, "steer": true, "events_poll": true, "events_sse": true,
               "approvals": false, "questions": false, "model": false, "reasoning": false, "favorites": false},
  "limits": {"text_max": 16000, "wait_max": 25.0, "queue_max": 512, "streams_per_caller": 2,
             "sse_max_seconds": 300.0, "sse_heartbeat": 15.0}}
@@ -46,31 +45,20 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 - `authority` is `false` when no session authority runs in this process: `hermes dashboard` without a gateway, a plugin
   host with `plugins.isolation: host`, or another bot's profile that Hermes serves from its own plugin host. Then
   `send`, `steer`, `events_poll` and `events_sse` are `false`, and those routes answer 503 `authority_unavailable`.
-  `bots` and `avatars` still work.
+  No feature is offered without authority.
 - A flag is also `false` when this Hermes's internals don't match what the plugin checked at start (Hermes's internals
-  aren't a public API). Its routes then answer 501 `feature_unavailable`.
+  aren't a public API). Its routes then answer 501 `feature_unavailable`. This includes the consent helpers: if
+  consent cannot be checked, both the status probe and capabilities turn every feature off.
 - `approvals` and `questions` (0.9.105) are `true` where a session authority runs and this Hermes answers prompts the
   way the plugin checked; their routes are below, outside `/watch/v1`. `model`, `reasoning` and `favorites` are always
   `false`; their routes don't exist yet.
 
-## Bots: `GET /bots` and `GET /bots/{name}/avatar`
-
-```json
-{"ok": true, "bots": [{"name": "default", "display_name": "", "bot_title": "", "is_default": true,
-                       "model": "...", "provider": "...", "gateway_running": true,
-                       "has_avatar": true, "avatar_etag": "\"838a858911cb1fd05d04c22c419a7b08\""}]}
-```
-
-`GET /bots/{name}/avatar` returns the image bytes (`image/png`, `image/jpeg` or `image/webp`, at most 5 MiB) with a
-strong `ETag` and `Cache-Control: private, max-age=86400`. Send the stored tag as `If-None-Match` and you get 304 with no
-body while it is unchanged. `avatar_etag` in `/bots` is that same tag, so a watch whose cached tag matches can skip the
-request. A name that isn't a valid profile name (`..`, `%2e%2e`, capitals, a dot, longer than 64) is 400 `invalid_name`.
-A bot without an avatar, or with a file that isn't really an image of its type, is 404 `not_found`. Only the bot's own
-`assets/avatar.{png,jpg,webp}` is served; a link pointing out of the bot's folder is not followed.
+The watch receives its bots and pictures from the iPhone. The unused `/bots` and `/bots/{name}/avatar` routes were
+removed in 0.9.118.
 
 ## Sending: `POST /sessions/{sid}/messages`
 
-`Content-Type: application/json` is required (otherwise 415). The body is at most 256 KiB:
+`Content-Type: application/json` is required (otherwise 415); parameters such as `charset=utf-8` are accepted. The body is at most 256 KiB:
 
 ```json
 {"client_id": "watch-7f3c0a8e-0001", "text": "On my way", "mode": "queue",
@@ -242,7 +230,8 @@ waiting, or no turn running, is an empty list.
 - An approval's `choices` are the ones Hermes offers for it, in this order. `session` and `always` are missing where
   Hermes doesn't offer them (for example for a file edit, `edit: true`, which offers only `once` and `deny`).
 - `summary` is the command's first line, at most 140 characters, for a card's title.
-- A command longer than 8,000 characters is cut, `whole_command` is `false`, and `choices` is only `["deny"]`: the
+- A command longer than 8,000 characters or a description longer than 1,000 characters is cut; `whole_command` is
+  `false`, and `choices` is only `["deny"]`: the
   watch never approves something it couldn't show.
 - `timeout_s`, when there, is how long Hermes waits in all before it gives up on the prompt.
 
@@ -270,7 +259,7 @@ waiting turn and publishes `approval.settled` / `clarify.settled`, so the card g
 
 | Status | `error` |
 |---|---|
-| 400 | `invalid_params`, `invalid_profile`, `profile_required`, `invalid_cursor`, `invalid_name`, `wrong_kind`, `invalid_choice` |
+| 400 | `invalid_params`, `invalid_profile`, `profile_required`, `invalid_cursor`, `wrong_kind`, `invalid_choice` |
 | 401 | `unauthorized` (also Hermes's own `{"detail": "Unauthorized"}`) |
 | 403 | `permission_denied` (another person's chat), `profile_mismatch` |
 | 404 | `not_found`, `profile_not_found` |

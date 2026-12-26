@@ -255,9 +255,35 @@ def test_a_long_command_may_only_be_denied_from_the_watch(watch, monkeypatch):
     assert entry.event.is_set() and entry.result == "deny"
 
 
+@pytest.mark.parametrize("approval", [{"choice": "once"}, {"choice": "session"}, {"choice": "always"}, {"decision": "approve"}])
+def test_a_long_description_may_only_be_denied_from_the_watch(watch, monkeypatch, approval):
+    authority = AskAuthority()
+    authority.add("s1")
+    entry = ask_approval(authority, "s1", command="make deploy", description="x" * (watch.ASK_DESCRIPTION_MAX + 1))
+    client, _ = _client(watch, monkeypatch, authority)
+    [view] = _list(client).json()["asks"]
+    assert view["choices"] == ["deny"] and view["whole_command"] is False
+    assert len(view["description"]) == watch.ASK_DESCRIPTION_MAX and view["command"] == "make deploy"
+    response = _answer(client, entry.data["request_id"], approval)
+    assert (response.status_code, response.json()["error"]) == (422, "command_too_long")
+    assert not entry.event.is_set()
+    assert _answer(client, entry.data["request_id"], {"decision": "deny"}).status_code == 200
+    assert entry.result == "deny"
+
+
+def test_a_description_at_the_limit_is_shown_whole(watch, monkeypatch):
+    authority = AskAuthority()
+    authority.add("s1")
+    ask_approval(authority, "s1", description="x" * 1000)
+    client, _ = _client(watch, monkeypatch, authority)
+    [view] = _list(client).json()["asks"]
+    assert view["whole_command"] is True and "once" in view["choices"]
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # answering
 # ---------------------------------------------------------------------------------------------------------------------
+
 
 def test_an_answer_wakes_the_question_and_takes_the_card_off(watch, monkeypatch):
     authority = AskAuthority()

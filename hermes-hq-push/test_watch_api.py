@@ -24,7 +24,6 @@ OPERATOR = frozenset({"session:read", "session:control", "session:create", "sess
 PREFIX = "/api/plugins/hermes-hq-push/watch/v1"
 ALICE = {"Authorization": "Bearer alice"}
 BOB = {"Authorization": "Bearer bob"}
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
 
 def _load(name):
@@ -162,6 +161,25 @@ def _later(delay, fn, *args, **kwargs):
     return timer
 
 
+@pytest.mark.parametrize("missing", ["hermes_cli.web_server_dashboard"], ids=["no-consent-gate"])
+def test_an_older_hermes_turns_everything_off_instead_of_failing(missing, monkeypatch):
+    import sys
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from hermes_cli import web_server_sessions
+    monkeypatch.setattr(web_server_sessions, "_session_mutation_context", lambda request, profile: (None, None))
+    monkeypatch.setitem(sys.modules, missing, None)   # import fails
+    module = _load("watch_api_old_" + missing.rsplit(".", 1)[1])
+    app = FastAPI()
+    app.include_router(module.router, prefix="/api/plugins/hermes-hq-push")
+    client = TestClient(app)
+    answer = client.get(PREFIX + "/capabilities?bot=default")
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["authority"] is False and not any(answer.json()["features"].values())
+    refused = client.get(PREFIX + "/sessions/s1/state?bot=default")
+    assert (refused.status_code, refused.json()["error"]) == (501, "feature_unavailable")
+
+
 def _send(client, sid="s1", headers=ALICE, profile="default", **body):
     body.setdefault("client_id", "watch-msg-0001")
     body.setdefault("text", "hello from the wrist")
@@ -177,24 +195,23 @@ def test_capabilities_on_this_hermes(watch, monkeypatch):
     client, _ = _client(watch, monkeypatch, authority)
     body = client.get(f"{PREFIX}/capabilities?profile=default", headers=ALICE).json()
     assert body["api"] == 1 and body["authority"] is True
-    assert body["features"] == {"send": True, "steer": True, "events_poll": True, "events_sse": True, "bots": True,
-                                "avatars": True, "approvals": True, "questions": True, "model": False,
+    assert body["features"] == {"send": True, "steer": True, "events_poll": True, "events_sse": True,
+                                "approvals": True, "questions": True, "model": False,
                                 "reasoning": False, "favorites": False}
     version = next(line.split(":", 1)[1].strip().strip('"') for line in
                    (HERE / "plugin.yaml").read_text().splitlines() if line.startswith("version:"))
     assert body["plugin"] == version and isinstance(body["hermes"], str) and body["hermes"]
     assert body["limits"]["text_max"] == watch.TEXT_MAX and body["limits"]["wait_max"] == watch.WAIT_MAX
-    assert all(body["probe_failed"] if False else True for _ in [0])
     assert watch.probe()["checks"] == {name: True for name in
-                                       ("context", "contract", "authority", "submit", "steer", "events", "profiles",
+                                       ("context", "consent", "contract", "authority", "submit", "steer", "events",
                                         "prompts")}
 
 
-def test_capabilities_without_an_authority_offers_bots_only(watch, monkeypatch):
+def test_capabilities_without_an_authority_offers_nothing(watch, monkeypatch):
     client, holder = _client(watch, monkeypatch, None)
     body = client.get(f"{PREFIX}/capabilities?profile=default", headers=ALICE).json()
     assert body["authority"] is False
-    assert {name for name, on in body["features"].items() if on} == {"bots", "avatars"}
+    assert {name for name, on in body["features"].items() if on} == set()
     for method, path in (("post", "/sessions/s1/messages"), ("get", "/sessions/s1/state"),
                          ("get", "/sessions/s1/events?wait=0")):
         kwargs = {"json": {"client_id": "watch-msg-0001", "text": "hi"}} if method == "post" else {}
@@ -231,7 +248,8 @@ def test_a_plugin_host_has_no_authority(watch, monkeypatch):
     ("gateway.session_events.SessionEvents.since", lambda self, cursor: None, {"events_poll", "events_sse"}),
     ("hermes_cli.web_server_sessions._session_mutation_context", lambda req: None,
      {"send", "steer", "events_poll", "events_sse"}),
-    ("hermes_cli.profiles.get_profile_dir", None, {"bots", "avatars"}),
+    ("hermes_cli.web_server_dashboard._plugin_consent_withheld", lambda: None,
+     {"send", "steer", "events_poll", "events_sse"}),
 ])
 def test_a_changed_signature_turns_its_feature_off(watch, monkeypatch, target, changed, off):
     """Hermes's internals are not a public API: a check that fails turns its features off and their routes answer
@@ -245,8 +263,8 @@ def test_a_changed_signature_turns_its_feature_off(watch, monkeypatch, target, c
         owner = getattr(importlib.import_module(module_name), cls)
     monkeypatch.setattr(owner, attr, changed)
     features = watch.probe(refresh=True)["features"]
-    assert {name for name in watch.PHASE_1 if not features[name]} == off
-    if "send" in off and "context" not in target:
+    assert {name for name in watch.CHAT_FEATURES if not features[name]} == off
+    if "send" in off and "context" not in target and "consent" not in target:
         client, _ = _client(watch, monkeypatch, Authority())
         response = _send(client)
         assert (response.status_code, response.json()["error"]) == (501, "feature_unavailable")
@@ -769,76 +787,27 @@ def test_events_never_leak_an_observer_when_refused(watch, monkeypatch):
     assert live.event_stream.observers == set() and watch.open_streams() == 0
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# bots and avatars
-# ---------------------------------------------------------------------------------------------------------------------
-
-@pytest.fixture
-def bots_home(tmp_path, monkeypatch):
-    """Bots in a throwaway HERMES_HOME: default (with an avatar), work (none), and escape (whose avatar is a link out of
-    its folder). Nothing reads the computer's own home or wrappers."""
-    import os
-    from hermes_cli import profiles
-    home = tmp_path / "hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(profiles, "build_alias_map", lambda: {})
-    monkeypatch.setattr(profiles, "_check_gateway_running", lambda path: False)
-    if hasattr(profiles, "_served_by_running_multiplexer"):
-        monkeypatch.setattr(profiles, "_served_by_running_multiplexer", lambda name: False)
-    (home / "config.yaml").write_text("model: {}\n")
-    (home / "assets").mkdir()
-    (home / "assets" / "avatar.png").write_bytes(PNG)
-    for name in ("work", "escape", "fake"):
-        (home / "profiles" / name / "assets").mkdir(parents=True)
-        (home / "profiles" / name / "config.yaml").write_text("model: {}\n")
-    outside = tmp_path / "outside.png"
-    outside.write_bytes(PNG)
-    os.symlink(outside, home / "profiles" / "escape" / "assets" / "avatar.png")
-    (home / "profiles" / "fake" / "assets" / "avatar.png").write_bytes(b"GIF89a not a png")
-    return home
+def test_a_missing_consent_gate_turns_every_feature_off_for_status_too(watch, monkeypatch):
+    """The probe checks the consent gate every route needs, so the plugin's status agrees with capabilities."""
+    import sys
+    monkeypatch.setitem(sys.modules, "hermes_cli.web_server_dashboard", None)   # import fails
+    assert not any(watch.probe(refresh=True)["features"].values())
 
 
-def test_bots_and_avatar_etag(watch, monkeypatch, bots_home):
-    client, _ = _client(watch, monkeypatch, None)       # signed in is enough: no authority needed
-    rows = client.get(f"{PREFIX}/bots?profile=default", headers=ALICE).json()["bots"]
-    by_name = {row["name"]: row for row in rows}
-    assert {"default", "work", "escape"} <= set(by_name)
-    assert by_name["default"]["has_avatar"] is True and by_name["default"]["is_default"] is True
-    assert by_name["work"]["has_avatar"] is False and by_name["work"]["avatar_etag"] is None
-    assert by_name["escape"]["has_avatar"] is False                   # a link out of the bot's folder
-    etag = by_name["default"]["avatar_etag"]
-    response = client.get(f"{PREFIX}/bots/default/avatar?profile=default", headers=ALICE)
-    assert response.status_code == 200 and response.content == PNG
-    assert response.headers["content-type"] == "image/png" and response.headers["etag"] == etag
-    assert response.headers["x-content-type-options"] == "nosniff"
-    for tag in (etag, f'"other", {etag}', "*"):
-        cached = client.get(f"{PREFIX}/bots/default/avatar?profile=default", headers={**ALICE, "If-None-Match": tag})
-        assert cached.status_code == 304 and cached.content == b"" and cached.headers["etag"] == etag
-    assert client.get(f"{PREFIX}/bots/default/avatar?profile=default",
-                      headers={**ALICE, "If-None-Match": '"stale"'}).status_code == 200
-    # A changed picture is a new tag.
-    (bots_home / "assets" / "avatar.png").write_bytes(PNG + b"\x01")
-    assert client.get(f"{PREFIX}/bots/default/avatar?profile=default", headers=ALICE).headers["etag"] != etag
-
-
-@pytest.mark.parametrize("name,status", [
-    ("work", 404), ("escape", 404), ("fake", 404), ("nobody", 404),
-    ("%2e%2e", 400), ("Default", 400), ("a.b", 400), ("-x", 400), ("x" * 65, 400),
+@pytest.mark.parametrize("content_type,status", [
+    ("application/json", 202), ("Application/JSON; charset=utf-8", 202),
+    ("text/plain; a=application/json", 415), ("application/jsonp", 415), ("", 415),
 ])
-def test_avatar_refusals(watch, monkeypatch, bots_home, name, status):
-    client, _ = _client(watch, monkeypatch, None)
-    response = client.get(f"{PREFIX}/bots/{name}/avatar?profile=default", headers=ALICE)
-    assert response.status_code == status and response.headers["content-type"].startswith("application/json")
-    assert response.json()["error"] == ("not_found" if status == 404 else "invalid_name")
-
-
-def test_avatar_path_with_a_slash_never_reaches_the_route(watch, monkeypatch, bots_home):
-    client, _ = _client(watch, monkeypatch, None)
-    for path in ("..", "..%2F..%2Foutside.png", "default%2F..%2F..", "x/y"):
-        response = client.get(f"{PREFIX}/bots/{path}/avatar?profile=default", headers=ALICE)
-        assert response.status_code in (400, 404) and response.content != PNG
-    assert client.get(f"{PREFIX}/bots?profile=default").status_code == 401
+def test_only_the_media_type_says_a_body_is_json(watch, monkeypatch, content_type, status):
+    """A cross-site page can send ``text/plain; a=application/json`` without a preflight."""
+    authority = Authority()
+    authority.add("s1")
+    client, _ = _client(watch, monkeypatch, authority)
+    response = client.post(f"{PREFIX}/sessions/s1/messages?profile=default",
+                           content=json.dumps({"client_id": "watch-msg-0001", "text": "hi"}),
+                           headers={**ALICE, "Content-Type": content_type})
+    assert response.status_code == status, response.text
+    assert len(authority.submits) == (1 if status == 202 else 0)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -863,8 +832,8 @@ def test_mounted_under_the_plugins_routes(tmp_path, monkeypatch):
     api = _api_module(tmp_path, monkeypatch, "watch_plugin_api_test")
     assert api.status()["watchAPI"] == 1
     paths = {route.path for route in api.router.routes}
-    assert {"/watch/v1/capabilities", "/watch/v1/bots", "/watch/v1/bots/{name}/avatar",
-            "/watch/v1/sessions/{sid}/messages", "/watch/v1/sessions/{sid}/state",
+    assert not any("/watch/v1/bots" in path for path in paths)   # the watch gets bots and pictures from the iPhone
+    assert {"/watch/v1/capabilities", "/watch/v1/sessions/{sid}/messages", "/watch/v1/sessions/{sid}/state",
             "/watch/v1/sessions/{sid}/events"} <= paths
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/hermes-hq-push")

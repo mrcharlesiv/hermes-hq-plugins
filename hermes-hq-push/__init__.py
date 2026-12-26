@@ -107,6 +107,8 @@ rule held the card.
 or Auto-review asks on an install without PyYAML too (it ran without asking there).
 0.9.117: upstream explain-before-asking rules join transcript context: a silent second try stays refused, including
 after a picture hold; explaining before more work resets the first refusal, and the next turn starts clean.
+0.9.118: the watch API checks JSON media types and consent availability, allows only deny for a cut approval
+description, and no longer serves the unused bot-list and avatar routes.
 """
 import importlib.util
 import logging
