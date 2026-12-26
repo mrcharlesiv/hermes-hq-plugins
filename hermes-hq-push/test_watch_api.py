@@ -690,9 +690,12 @@ def test_overflow_stops_listening_and_the_cursor_resumes(watch, monkeypatch):
     epoch, start = stream.watermark()
 
     def burst():
+        end = time.monotonic() + 4      # the first request of a process can take a while to start listening
+        while not stream.observers and time.monotonic() < end:
+            time.sleep(0.01)
         for n in range(8):
             _publish(stream, "s1", "message.delta", {"text": str(n)})
-    _later(0.2, burst)
+    _later(0, burst)
     first = _events(client, f"{epoch}:{start}", wait=5).json()
     assert stream.observers == set()
     got = "".join(e["text"] for e in first["events"])
