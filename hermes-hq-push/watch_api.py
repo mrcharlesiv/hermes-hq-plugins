@@ -681,8 +681,8 @@ _inflight = {}   # (loop, subject, profile_id, canonical session, client_id) -> 
 async def _finish_send(authority, actor, ref, request_id, text, mode, origin, memo_key, digest):
     """One operation survives HTTP timeouts/cancellation; retries await it, not another steer.
 
-    Limit its life to MEMO_TTL. An operation still uncertain then becomes a timeout
-    memo rather than permission to dispatch it again. No worker thread or global send lock.
+    Limit its life to MEMO_TTL. A steer still uncertain then becomes a timeout memo
+    rather than permission to dispatch it again; a queued send stays retryable. No worker thread or global send lock.
     """
     async with _owner_scope(authority):
         cursor = _cursor_now(authority, ref.session_id)
@@ -710,6 +710,8 @@ async def _finish_send(authority, actor, ref, request_id, text, mode, origin, me
                     if mode != "queue":
                         answer["fallback"], answer["fallback_reason"] = "queue", reason
         except TimeoutError:
+            if mode == "queue":
+                raise WatchError("send_timeout") from None   # Hermes admits one request_id once: a retry may ask again
             answer = {"ok": False, "error": "send_timeout"}
         _memo_put(memo_key, digest, answer)
         return answer

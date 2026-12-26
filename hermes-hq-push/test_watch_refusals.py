@@ -197,3 +197,36 @@ def test_send_operation_survives_http_cancel_and_has_bounded_life(monkeypatch, e
         assert module._inflight == {}
 
     asyncio.run(scenario())
+
+
+def test_a_queued_send_can_be_retried_after_the_store_timed_out(monkeypatch):
+    """Hermes admits one request_id once, so a retry asks it again instead of repeating a remembered timeout."""
+    module = _load("watch_queue_retry")
+    authority = Authority()
+    authority.add("s1")
+    monkeypatch.setattr(module, "_require", lambda feature: None)
+    monkeypatch.setattr(module, "_caller", lambda *a: (authority, SimpleNamespace(subject="alice")))
+    submit, tries = authority.submit, []
+
+    async def slow_once(actor, submission):
+        tries.append(submission.request_id)
+        if len(tries) == 1:
+            raise TimeoutError
+        return await submit(actor, submission)
+
+    monkeypatch.setattr(authority, "submit", slow_once)
+
+    async def send():
+        async def receive():
+            return {"type": "http.request", "body": json.dumps({"client_id": "queue-watch-1", "text": "hi"}).encode()}
+        request = Request({"type": "http", "headers": [(b"content-type", b"application/json")]}, receive)
+        return await module.send_message("s1", request, profile="default")
+
+    async def scenario():
+        first = await send()
+        assert (first.status_code, json.loads(first.body)["error"]) == (504, "send_timeout")
+        second = await send()
+        assert second.status_code == 202 and json.loads(second.body)["ok"] is True
+        assert tries == ["hq-watch:queue-watch-1"] * 2 and not module._inflight
+
+    asyncio.run(scenario())
