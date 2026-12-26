@@ -50,6 +50,7 @@ def register(ctx, show_first) -> bool:
     offered = False
     try:
         from tools.registry import registry
+        import tools.clarify_tool  # noqa: F401  plugins can load before Hermes registers its own tools
         entry = registry.get_entry("clarify")
         if entry is None or not isinstance(entry.schema, dict):
             raise LookupError("Hermes's clarify tool is not registered")

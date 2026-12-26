@@ -596,7 +596,7 @@ def _connector_level(tool_name, args):
 
 
 def _show_first(tool_name, args, kwargs):
-    """[show-first] A clarify while a picture or context it depends on is still unseen is held once (show_first.py)."""
+    """[show-first] A clarify while a picture or context it depends on is still unseen is held (show_first.py)."""
     try:
         verdict = show_first.check(tool_name, args, kwargs.get("session_id"))
     except Exception:
