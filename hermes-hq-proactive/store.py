@@ -240,17 +240,6 @@ CREATE TABLE IF NOT EXISTS patterns (
     dismissed INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS briefs (
-    id TEXT PRIMARY KEY,
-    brief_date TEXT UNIQUE NOT NULL,
-    summary TEXT NOT NULL,
-    highlights_json TEXT NOT NULL DEFAULT '[]',
-    loop_ids_json TEXT NOT NULL DEFAULT '[]',
-    offer_ids_json TEXT NOT NULL DEFAULT '[]',
-    generated_by TEXT NOT NULL DEFAULT 'deterministic',
-    created_at TEXT NOT NULL
-);
-
 -- [proactivity-080] No longer written: per-kind counts come from the offers themselves. Kept so an
 -- older database opens as it is; Start Over still clears it.
 CREATE TABLE IF NOT EXISTS calibration (
@@ -365,7 +354,9 @@ _ADDED_COLUMNS = (
     ("offers", "delivered_to", "TEXT NOT NULL DEFAULT ''"),
     ("offers", "said_at", "TEXT"),
     ("offers", "chat_delivery_id", "TEXT"),
+    ("offers", "act_by", "TEXT"),
     ("loops", "resolved_by", "TEXT NOT NULL DEFAULT ''"),
+    ("loops", "moved_up_at", "TEXT"),
     ("loops", "tasks_match_id", "TEXT"),
     ("settings", "mirrored", "INTEGER NOT NULL DEFAULT 1"),
     ("scan_marks", "last_id", "INTEGER NOT NULL DEFAULT 0"),
@@ -378,6 +369,20 @@ _ADDED_COLUMNS = (
     ("hand_offs", "blocked_calls", "INTEGER NOT NULL DEFAULT 0"),
     ("hand_offs", "deck_calls", "INTEGER NOT NULL DEFAULT 0"),
 )
+
+
+def _day(iso: str) -> Any:
+    return clock.to_local(policy.parse_iso(iso)).date()
+
+
+def _moved_up(conn: sqlite3.Connection, loop: Mapping[str, Any], new: Optional[str]) -> bool:
+    """The date is now an earlier day than it was: news, so what was said about it no longer holds it back."""
+    if not (policy.parse_iso(loop["due_at"]) and policy.parse_iso(new)) or _day(new) >= _day(loop["due_at"]):
+        return False
+    conn.execute("UPDATE offers SET status='expired', cooldown_until=NULL WHERE loop_id=? "
+                 "AND status IN ('pending', 'expired') AND delivered_to != 'ideas'", (loop["id"],))
+    return True
+
 
 _DB_LOCKS: Dict[str, threading.RLock] = {}
 _DB_LOCKS_GUARD = threading.Lock()
@@ -881,6 +886,10 @@ class ProactiveStore:
                         "INSERT INTO meta(key, value) VALUES ('migrated_0_8', '1') "
                         "ON CONFLICT(key) DO UPDATE SET value='1'"
                     )
+                if conn.execute("SELECT value FROM meta WHERE key='migrated_0_9'").fetchone() is None:
+                    # Up to 0.8 every calendar event was saved with priority 1. That now means "cannot wait".
+                    conn.execute("UPDATE loops SET priority=2 WHERE priority=1 AND kind='pre_event' AND source_session != 'dashboard'")
+                    conn.execute("INSERT INTO meta(key, value) VALUES ('migrated_0_9', '1') ON CONFLICT(key) DO UPDATE SET value='1'")
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -1008,8 +1017,10 @@ class ProactiveStore:
     ) -> tuple[Dict[str, Any], bool]:
         """Insert or deduplicate an open loop. Returns ``(loop_dict, created)``.
 
-        *said_at* is when the words were said, for something read from a chat afterwards: a loop
-        that was closed since then is left closed instead of coming back."""
+        The same thing in other words is the same loop (``policy.same_thing``). *said_at* is when the words
+        were said, for something read afterwards: a loop that was closed since then is left closed instead
+        of coming back, unless it now has a later date (next week's timesheet, a rebooked appointment) or
+        was only let go for lack of room or news."""
         kind_clean = (kind or "commitment").strip().lower()
         if kind_clean not in policy.LOOP_KINDS:
             kind_clean = "commitment"
@@ -1029,27 +1040,32 @@ class ProactiveStore:
                 if said_at is not None:
                     closed_rows = conn.execute(
                         "SELECT * FROM loops WHERE status IN ('resolved', 'dropped') AND resolved_at >= ? "
-                        "ORDER BY resolved_at DESC LIMIT 120",
+                        "ORDER BY resolved_at DESC, rowid DESC LIMIT 400",
                         (policy.iso_utc(said_at),),
                     ).fetchall()
                     for row in closed_rows:
-                        if row["fingerprint"] == fp or policy.token_similarity(title_clean, row["title"]) >= 0.72:
+                        if row["fingerprint"] == fp or policy.already_told(title_clean, row["title"]):
+                            later = due_at and row["due_at"] and _day(due_at) > _day(max(row["due_at"], row["resolved_at"]))
+                            if later or row["resolved_by"] in ("over_limit", "aged_out", "same_thing"):
+                                break
                             return dict(row), False
                 open_rows = conn.execute(
                     "SELECT * FROM loops WHERE status IN ('open', 'snoozed') ORDER BY updated_at DESC LIMIT 120"
                 ).fetchall()
                 for row in open_rows:
-                    if row["fingerprint"] == fp or policy.token_similarity(title_clean, row["title"]) >= 0.72:
+                    if row["fingerprint"] == fp or policy.same_thing(title_clean, row["title"]):
                         # Refresh detail / due_at / prep_artifact if newly provided.
-                        new_detail = detail_clean if len(detail_clean) > len(row["detail"]) else row["detail"]
+                        new_detail = detail_clean or row["detail"]   # the newest facts, not the longest
                         new_due = due_at or row["due_at"]
                         new_check = check_after or row["check_after"]
                         new_prep = prep_artifact or row["prep_artifact"]
                         new_prep_at = now if prep_artifact else row["prep_updated_at"]
                         conn.execute(
                             "UPDATE loops SET detail=?, due_at=?, check_after=?, prep_artifact=?, "
-                            "prep_updated_at=?, updated_at=? WHERE id=?",
-                            (new_detail, new_due, new_check, new_prep, new_prep_at, now, row["id"]),
+                            "prep_updated_at=?, updated_at=?, priority=MIN(priority, ?), moved_up_at=?, source_session=? WHERE id=?",
+                            (new_detail, new_due, new_check, new_prep, new_prep_at, now, prio,
+                             now if _moved_up(conn, row, new_due) else row["moved_up_at"],
+                             source_session if source_session == "dashboard" else row["source_session"], row["id"]),
                         )
                         conn.commit()
                         updated = conn.execute("SELECT * FROM loops WHERE id=?", (row["id"],)).fetchone()
@@ -1109,7 +1125,7 @@ class ProactiveStore:
                     params.append(kind)
                 where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
                 sql = f"SELECT * FROM loops {where} ORDER BY priority ASC, COALESCE(due_at, '9999') ASC, updated_at DESC LIMIT ?"
-                params.append(max(1, min(300, int(limit))))
+                params.append(max(1, min(5000, int(limit))))
                 return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def get_loop(self, loop_id: str) -> Optional[Dict[str, Any]]:
@@ -1165,6 +1181,7 @@ class ProactiveStore:
                         updates["resolved_at"] = None
                         updates["snoozed_until"] = None
                         updates["resolved_by"] = ""
+                        updates["source_session"] = "dashboard"   # reopened by hand: theirs to close
                 if title is not None and title.strip():
                     updates["title"] = title.strip()[:180]
                     updates["fingerprint"] = policy.normalize_fingerprint(kind or existing["kind"], updates["title"])
@@ -1184,6 +1201,8 @@ class ProactiveStore:
                     updates["detail"] = detail.strip()[:1200]
                 if due_at is not None:
                     updates["due_at"] = due_at or None
+                    if _moved_up(conn, existing, due_at):
+                        updates["moved_up_at"] = now
                 if check_after is not None:
                     updates["check_after"] = check_after or None
                 if priority is not None:
@@ -1207,6 +1226,21 @@ class ProactiveStore:
                     ((task_id or "").strip()[:120] or None, loop_id),
                 )
                 conn.commit()
+
+    def drop_loops(self, why: Mapping[str, str], *, now: Optional[datetime] = None) -> int:
+        """Let go of open loops the list no longer needs: ``{loop_id: resolved_by}``."""
+        now_iso = policy.iso_utc(now)
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None or not why:
+                return 0
+            with closing(conn):
+                conn.executemany(
+                    "UPDATE loops SET status='dropped', resolved_at=?, resolved_by=? WHERE id=? AND status='open'",
+                    [(now_iso, by, loop_id) for loop_id, by in why.items()],
+                )
+                conn.commit()
+                return len(why)
 
     def wake_due_snoozed_loops(self, *, now: Optional[datetime] = None) -> int:
         now_iso = policy.iso_utc(now)
@@ -1361,6 +1395,7 @@ class ProactiveStore:
         loop_id: Optional[str],
         now_dt: datetime,
         now_local: Optional[datetime],
+        urgent: bool = False,
     ) -> Dict[str, Any]:
         """Would this suggestion be let through right now? Reads only. ``ok`` plus, when it is
         not, ``status`` (``suppressed`` or ``duplicate``) and ``reason``."""
@@ -1370,7 +1405,8 @@ class ProactiveStore:
             category=cat,
             requested_tier=tier,
             # [proactivity-080] Like extra nudges, the suggestion and time-sensitive allowances reset at local midnight.
-            offers_last_24h=self.count_recent_offers(min_tier=1, since=self._today_start(now_dt)),
+            # Urgent ones are held by the extra-nudge allowance alone; this one keeps the page and Ideas short.
+            offers_last_24h=0 if urgent else self.count_recent_offers(min_tier=1, since=self._today_start(now_dt)),
             interrupts_last_24h=self.count_recent_offers(min_tier=2, since=self._today_start(now_dt)),
             now_utc=now_dt,
             now_local=now_local or clock.to_local(now_dt),
@@ -1403,7 +1439,7 @@ class ProactiveStore:
                         (now_iso,),
                     ).fetchall()
                     for row in recent:
-                        if row["fingerprint"] == fp or policy.token_similarity(title, row["title"]) >= 0.72:
+                        if row["fingerprint"] == fp or policy.already_told(title, row["title"]):
                             return {
                                 "ok": False,
                                 "status": "duplicate",
@@ -1422,9 +1458,9 @@ class ProactiveStore:
         loop_id: Optional[str] = None,
         now_utc: Optional[datetime] = None,
         now_local: Optional[datetime] = None,
+        urgent: bool = False,
     ) -> Dict[str, Any]:
-        """Ask whether ``create_offer`` would accept this, without writing anything. The check
-        calls it before spending a model call on a draft that would then be thrown away."""
+        """Ask whether ``create_offer`` would accept this, without writing anything (not even a log line)."""
         cat = (category or "next_step").strip().lower()
         if cat not in policy.OFFER_CATEGORIES:
             cat = "next_step"
@@ -1435,6 +1471,7 @@ class ProactiveStore:
             loop_id=loop_id,
             now_dt=now_utc or policy.utc_now(),
             now_local=now_local,
+            urgent=urgent,
         )
         out = {k: v for k, v in res.items() if k in ("ok", "status", "reason", "existing_id")}
         if res.get("ok"):
@@ -1458,9 +1495,11 @@ class ProactiveStore:
         ttl_hours: int = 72,
         now_utc: Optional[datetime] = None,
         now_local: Optional[datetime] = None,
+        urgent: bool = False,
+        until: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Run the wording check, dedupe, the category's bar, quiet hours and the daily limit,
-        then save the suggestion."""
+        then save the suggestion. It lives *until* there is no time left to act on it."""
         cat = (category or "next_step").strip().lower()
         if cat not in policy.OFFER_CATEGORIES:
             cat = "next_step"
@@ -1497,6 +1536,7 @@ class ProactiveStore:
             loop_id=loop_id,
             now_dt=now_dt,
             now_local=now_local,
+            urgent=urgent,
         )
         if not admit["ok"]:
             if admit["status"] == "suppressed":
@@ -1517,15 +1557,15 @@ class ProactiveStore:
         with _lock_for(self.db_path):
             with closing(self._connect(create=True)) as conn:
                 offer_id = f"of_{uuid.uuid4().hex[:12]}"
-                expires = policy.iso_utc(now_dt + timedelta(hours=max(6, int(ttl_hours))))
+                expires = policy.iso_utc(until or now_dt + timedelta(hours=max(6, int(ttl_hours))))
                 cooldown = policy.iso_utc(now_dt + timedelta(hours=cooldown_hours))
                 conn.execute(
                     """
                     INSERT INTO offers(
                         id, loop_id, category, tier, title, summary, why, draft_content,
                         suggested_action, confidence, status, fingerprint, source_session,
-                        created_at, answered_at, snoozed_until, expires_at, cooldown_until
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, ?, ?)
+                        created_at, answered_at, snoozed_until, expires_at, act_by, cooldown_until
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, NULL, NULL, ?, ?, ?)
                     """,
                     (
                         offer_id,
@@ -1542,6 +1582,7 @@ class ProactiveStore:
                         (source_session or "").strip()[:120],
                         now_iso,
                         expires,
+                        policy.iso_utc(until) if until else None,
                         cooldown,
                     ),
                 )
@@ -1569,10 +1610,11 @@ class ProactiveStore:
                 return dict(row) if row else None
 
     def mark_offer_delivered(
-        self, offer_id: str, *, delivered_to: str, idea_id: Optional[str] = None, keep_days: int = 0
+        self, offer_id: str, *, delivered_to: str, idea_id: Optional[str] = None, keep_days: int = 0, evening: bool = False
     ) -> None:
         """Note where a suggestion was shown (``ideas`` or ``page``). One sent to Ideas lives as
-        long as the idea does, so its own clock is pushed out by *keep_days*."""
+        long as the idea does, so its own clock is pushed out by *keep_days*. An *evening* one has the
+        allowance of the night-before look."""
         with _lock_for(self.db_path):
             conn = self._connect(create=False)
             if conn is None:
@@ -1582,11 +1624,11 @@ class ProactiveStore:
                     "UPDATE offers SET delivered_to=?, idea_id=? WHERE id=?",
                     ((delivered_to or "").strip()[:20], idea_id, offer_id),
                 )
+                if evening:
+                    conn.execute("UPDATE offers SET chat_delivery_id=? WHERE id=?", (EVENING_DELIVERY_PREFIX, offer_id))
                 if keep_days > 0:
-                    conn.execute(
-                        "UPDATE offers SET expires_at=? WHERE id=?",
-                        (policy.iso_utc(policy.utc_now() + timedelta(days=keep_days)), offer_id),
-                    )
+                    until = policy.utc_now() + timedelta(days=keep_days)
+                    conn.execute("UPDATE offers SET expires_at=? WHERE id=?", (policy.iso_utc(until), offer_id))
                 conn.commit()
 
     def close_offer_quietly(self, offer_id: str, *, status: str = "expired", note: str = "") -> None:
@@ -1814,6 +1856,95 @@ class ProactiveStore:
                     )
                 conn.commit()
 
+    def nudge_delivery(self, hand_off: Mapping[str, Any]) -> str:
+        """The delivery id its finds were said under. A heads-up keeps ``ck:<look>:<offer>`` instead, which
+        ties its card back to the look."""
+        ref = str(hand_off.get("delivery_id") or "")
+        if not ref.startswith("ck:"):
+            return ref
+        return str((self.get_offer(ref.rsplit(":", 1)[-1]) or {}).get("chat_delivery_id") or "")
+
+    def take_back_nudge(self, delivery_id: str, *, answered: bool, now: Optional[datetime] = None) -> int:
+        """A nudge the user never saw: the bot looked and had nothing to say (*answered*), or its turn
+        failed. It leaves today's allowance. One that was looked at stays quiet for three days; one that
+        failed goes back in line."""
+        if not delivery_id:
+            return 0
+        now_dt = now or policy.utc_now()
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return 0
+            with closing(conn):
+                if answered:   # one looked at long before its date gets a second look when that is near
+                    near = conn.execute(
+                        "SELECT MIN(due_at) FROM loops WHERE id IN (SELECT loop_id FROM offers WHERE chat_delivery_id=?)",
+                        (delivery_id,)).fetchone()[0]
+                    look_again = (policy.parse_iso(near) or now_dt) - timedelta(hours=policy.URGENT_DUE_HOURS)
+                    until = look_again if look_again > now_dt else now_dt + timedelta(hours=72)
+                cur = conn.execute(
+                    "UPDATE offers SET status=?, said_at=NULL, answered_at=?, cooldown_until=?, "
+                    "expires_at=COALESCE(act_by, expires_at), "
+                    f"chat_delivery_id=CASE WHEN chat_delivery_id LIKE '{EVENING_DELIVERY_PREFIX}%' "
+                    f"THEN '{EVENING_DELIVERY_PREFIX}' ELSE '' END "
+                    "WHERE chat_delivery_id=? AND said_at IS NOT NULL",
+                    ("expired", policy.iso_utc(now_dt), policy.iso_utc(until), delivery_id)
+                    if answered else ("pending", None, None, delivery_id),
+                )
+                conn.commit()
+                return cur.rowcount
+
+    def take_back_failed_nudges(self, *, now: Optional[datetime] = None, after_minutes: float = 20.0) -> int:
+        """Nudges Hermes took whose turn never finished (the model or provider failed)."""
+        now_dt = now or policy.utc_now()
+        window = (policy.iso_utc(now_dt - timedelta(hours=48)), policy.iso_utc(now_dt - timedelta(minutes=after_minutes)))
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return 0
+            with closing(conn):
+                rows = conn.execute(
+                    "SELECT id, delivery_id FROM hand_offs WHERE finished_at IS NULL AND delivery_id != '' "
+                    "AND COALESCE(used_at, created_at) BETWEEN ? AND ?", window,
+                ).fetchall()
+        for row in rows:
+            self.finish_hand_off(str(row["id"]), now=now_dt)
+            self.take_back_nudge(self.nudge_delivery(dict(row)), answered=False, now=now_dt)
+        return len(rows)
+
+    # ── What the user has been told ────────────────────────────────────────────
+
+    def note_raised(self, lines: Iterable[str], *, now: Optional[datetime] = None) -> None:
+        """Remember what Proactivity just told the user, line by line, for three days."""
+        now_dt = now or policy.utc_now()
+        fresh = [" ".join(str(ln).split()).strip("-*•# ")[:200] for ln in lines]
+        entry = {"at": policy.iso_utc(now_dt), "lines": [policy.mask_secrets(ln) for ln in fresh if len(ln) >= 12][:12]}
+        self.set_meta("raised_log", json.dumps(([entry] + self.recently_raised(now=now_dt))[:12]))
+
+    def recently_raised(self, *, hours: float = 72.0, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """``[{"at", "lines"}]``, newest first."""
+        cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(hours=hours))
+        try:
+            kept = json.loads(self.get_meta("raised_log") or "[]")
+            return [e for e in kept if str(e.get("at") or "") >= cutoff and isinstance(e.get("lines"), list)]
+        except (ValueError, TypeError, AttributeError):
+            return []
+
+    def why_not_now(self, text: str, *, when: Optional[datetime] = None, now: Optional[datetime] = None,
+                    paced: bool = True, since: str = "") -> str:
+        """``policy.why_not_now`` with what this bot has said and what is scheduled. ``paced=False`` skips
+        the two "wait a little" answers (the user asked for this check, or it is the one evening look).
+        What was said before *since* no longer counts as told: the date has moved up."""
+        now_dt = now or policy.utc_now()
+        log = self.recently_raised(now=now_dt)
+        nxt = self.next_checkin(self.get_settings(), clock.to_local(now_dt)) if paced else None
+        return policy.why_not_now(
+            text, now=now_dt, when=when,
+            raised=[ln for e in log if str(e["at"]) >= since for ln in e["lines"]],
+            last_said=policy.parse_iso(log[0]["at"]) if (paced and log) else None,
+            next_checkin=policy.parse_iso(nxt["at"]) if nxt else None,
+        )
+
     def count_chat_messages(
         self, *, hours: int = 24, now: Optional[datetime] = None, since: Optional[datetime] = None
     ) -> int:
@@ -1880,20 +2011,6 @@ class ProactiveStore:
                 continue
         return n
 
-    def times_said(self, loop_id: str) -> int:
-        """How many times this open item has already been brought up in the chat."""
-        if not loop_id:
-            return 0
-        with _lock_for(self.db_path):
-            conn = self._connect(create=False)
-            if conn is None:
-                return 0
-            with closing(conn):
-                row = conn.execute(
-                    "SELECT COUNT(*) AS n FROM offers WHERE loop_id=? AND said_at IS NOT NULL", (str(loop_id),)
-                ).fetchone()
-                return int(row["n"]) if row else 0
-
     def list_offers_said(self, *, hours: int = 48, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """Finds said in the chat in the last *hours* that nobody has answered yet."""
         cutoff = policy.iso_utc((now or policy.utc_now()) - timedelta(hours=hours))
@@ -1908,18 +2025,6 @@ class ProactiveStore:
                     (cutoff,),
                 ).fetchall()
                 return [dict(r) for r in rows]
-
-    def loop_ids_with_live_offer(self) -> set[str]:
-        """Loops that already have a suggestion waiting, so the brief lists the thing once."""
-        with _lock_for(self.db_path):
-            conn = self._connect(create=False)
-            if conn is None:
-                return set()
-            with closing(conn):
-                rows = conn.execute(
-                    "SELECT DISTINCT loop_id FROM offers WHERE loop_id IS NOT NULL AND status IN ('pending', 'snoozed')"
-                ).fetchall()
-                return {str(r["loop_id"]) for r in rows}
 
     def list_offers_for_checkin(self, *, limit: int = 10) -> List[Dict[str, Any]]:
         """Non-urgent sweep findings queued to ride along in the next Chief-of-Staff check-in."""
@@ -2163,75 +2268,6 @@ class ProactiveStore:
             with closing(conn):
                 conn.execute("UPDATE patterns SET suggested_offer_id=? WHERE id=?", (offer_id, pattern_id))
                 conn.commit()
-
-    # ── Daily Briefs ───────────────────────────────────────────────────────────
-
-    def save_brief(
-        self,
-        *,
-        brief_date: str,
-        summary: str,
-        highlights: List[Dict[str, Any]],
-        loop_ids: List[str],
-        offer_ids: List[str],
-        generated_by: str = "deterministic",
-    ) -> Dict[str, Any]:
-        now = policy.iso_utc()
-        brief_id = f"br_{uuid.uuid4().hex[:10]}"
-        with _lock_for(self.db_path):
-            with closing(self._connect(create=True)) as conn:
-                conn.execute(
-                    """
-                    INSERT INTO briefs(id, brief_date, summary, highlights_json, loop_ids_json, offer_ids_json, generated_by, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(brief_date) DO UPDATE SET
-                        summary=excluded.summary,
-                        highlights_json=excluded.highlights_json,
-                        loop_ids_json=excluded.loop_ids_json,
-                        offer_ids_json=excluded.offer_ids_json,
-                        generated_by=excluded.generated_by,
-                        created_at=excluded.created_at
-                    """,
-                    (
-                        brief_id,
-                        brief_date,
-                        summary[:2400],
-                        json.dumps(highlights),
-                        json.dumps(loop_ids),
-                        json.dumps(offer_ids),
-                        generated_by,
-                        now,
-                    ),
-                )
-                conn.commit()
-                return self._decode_brief(dict(conn.execute("SELECT * FROM briefs WHERE brief_date=?", (brief_date,)).fetchone()))
-
-    def get_latest_brief(self) -> Optional[Dict[str, Any]]:
-        with _lock_for(self.db_path):
-            conn = self._connect(create=False)
-            if conn is None:
-                return None
-            with closing(conn):
-                row = conn.execute("SELECT * FROM briefs ORDER BY brief_date DESC LIMIT 1").fetchone()
-                return self._decode_brief(dict(row)) if row else None
-
-    def get_brief_for_date(self, brief_date: str) -> Optional[Dict[str, Any]]:
-        with _lock_for(self.db_path):
-            conn = self._connect(create=False)
-            if conn is None:
-                return None
-            with closing(conn):
-                row = conn.execute("SELECT * FROM briefs WHERE brief_date=?", (brief_date,)).fetchone()
-                return self._decode_brief(dict(row)) if row else None
-
-    @staticmethod
-    def _decode_brief(row: Dict[str, Any]) -> Dict[str, Any]:
-        for src, dst in (("highlights_json", "highlights"), ("loop_ids_json", "loop_ids"), ("offer_ids_json", "offer_ids")):
-            try:
-                row[dst] = json.loads(row.pop(src, "[]") or "[]")
-            except ValueError:
-                row[dst] = []
-        return row
 
     # ── Audit Log ──────────────────────────────────────────────────────────────
 
@@ -2762,7 +2798,8 @@ class ProactiveStore:
                 conn.execute(
                     "INSERT INTO hand_offs(id, kind, context, delivery_id, turn_id, session_id, created_at, used_at, finished_at) "
                     "VALUES (?, ?, ?, ?, '', '', ?, NULL, NULL) "
-                    "ON CONFLICT(id) DO UPDATE SET context=excluded.context, delivery_id=excluded.delivery_id",
+                    "ON CONFLICT(id) DO UPDATE SET context=excluded.context, delivery_id=excluded.delivery_id, "
+                    "created_at=excluded.created_at",
                     (hid, (kind or "nudge")[:24], str(context or "")[:9000], (delivery_id or "")[:80], now_iso),
                 )
                 conn.commit()
@@ -2830,6 +2867,15 @@ class ProactiveStore:
                     )
                 else:
                     conn.execute(f"UPDATE hand_offs SET {col} = {col} + 1 WHERE id=?", (hand_off_id,))
+                conn.commit()
+
+    def set_hand_off_delivery(self, hand_off_id: str, delivery_id: str) -> None:
+        with _lock_for(self.db_path):
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            with closing(conn):
+                conn.execute("UPDATE hand_offs SET delivery_id=? WHERE id=?", ((delivery_id or "")[:80], hand_off_id))
                 conn.commit()
 
     def finish_hand_off(self, hand_off_id: str, *, now: Optional[datetime] = None) -> None:
@@ -3712,7 +3758,7 @@ class ProactiveStore:
         status = self.get_status(inbox=inbox)
         return {
             "status": status,
-            "brief": self.get_latest_brief(),
+            "brief": None,   # retired in 0.9; the key stays for an older page
             "checkins": self.list_checkins(limit=15),
             "deck_tasks": self.list_recent_deck_tasks(days=7, limit=25),
             "taste": self.list_taste(limit=40),

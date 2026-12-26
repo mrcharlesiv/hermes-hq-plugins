@@ -13,14 +13,16 @@ import hashlib
 import importlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 try:
-    from . import origin, policy, turns
+    from . import clock, origin, policy, session_scan, turns
 except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     import importlib.util
     import sys
@@ -38,6 +40,8 @@ except ImportError:  # pragma: no cover - loaded via spec_from_file_location
     origin = _load("hermes_hq_proactive_origin", "origin.py")
     policy = _load("hermes_hq_proactive_policy", "policy.py")
     turns = _load("hermes_hq_proactive_turns", "turns.py")
+    clock = _load("hermes_hq_proactive_clock", "clock.py")
+    session_scan = _load("hermes_hq_proactive_session_scan", "session_scan.py")
 
 MAX_AMBIGUOUS_RETRIES = 2
 
@@ -48,18 +52,26 @@ JOB_NAME = "Proactivity"
 HEAD = f'[Cronjob "{JOB_NAME}" output — scheduled job, not the user. From the Proactivity plugin, on its own: '
 
 MAX_PER_MESSAGE = 3
-MAX_TIMES_PER_ITEM = 2
+MAX_WAIT_HOURS = 3.0   # an urgent find that could not be said by then is not urgent any more
 QUIET_CHAT_MINUTES = 5.0
 KEEP_HOURS = 72.0
+EVENING = "evening:"   # the same mark as store.EVENING_DELIVERY_PREFIX
 META_ATTEMPT = "chat_attempt"
 
 _LOOK = (
-    "This is a read-only Proactivity look-up for urgent open items. Look into each item below using "
-    "read-only tools only (never send, post, book, buy, pay, create, update, or delete anything; do not "
-    "start other agents). Then write the user one short message in plain words: for each item, what it is "
-    "and what you found, most urgent first. If what you found settles an item, close it with "
-    "proactive_loop_resolve. If nothing useful turns up, give it one line saying it is still open. "
-    "No headings, and no list of what you checked."
+    "This is a read-only Proactivity look at something that may need the user before the next check-in. Read-only "
+    "tools only: never send, post, book, buy, pay, create, update or delete anything, and do not start other agents.\n"
+    "FIRST decide whether to speak at all. Reply with exactly [SILENT] and nothing else when any of these is true: "
+    "this chat already covers it (you raised it, they answered, it is started or settled, in any wording); they are "
+    "already dealing with it in the other bot's chat it came from; it is "
+    "really someone else's to handle (open the mail itself: one that greets another person is theirs); you cannot find "
+    "what it came from; it is only news, with nothing for them to do; it can wait for the next "
+    "check-in; or there is no longer time to act on it. Silence is the usual, good answer and costs nothing. "
+    "Close anything settled with proactive_loop_resolve, silently: never write about closing items, reminders being "
+    "out of date, or your own tracking.\n"
+    "OTHERWISE do the reading first, then write at most 4 short sentences in plain words: what it is and why now, "
+    "where you saw it (e.g. 'Mail, 9:40 AM'), what you found out, and the one thing you need from them. No headings, "
+    "no list of what you checked, and no 'I found no ...'."
 )
 _LOOK_DECK_EXTRA = (
     " If your look-up surfaces 1 to 3 concrete tasks you can draft or prepare right now, call "
@@ -68,24 +80,10 @@ _LOOK_DECK_EXTRA = (
 )
 _TELL = (
     "This is a Proactivity reminder. Do not use tools. Write the user one short message in plain words: "
-    "for each item below, what is open and the one next step you could take if they say so. "
+    "for each item below, what is open and the one next step you could take if they say so. If this chat already "
+    "covers it, or it is no longer theirs to act on, reply with exactly [SILENT] instead. "
     "Never send, book, buy, pay, create, or delete anything. No headings."
 )
-
-HELD = {
-    "quiet_hours": "It is quiet hours, so the bot will message you after them.",
-    "limit": "Today's limit of extra nudges is reached, so the rest wait for tomorrow.",
-    "busy": "You were talking to the bot, so it will bring this up at the next check.",
-    "not_running": "The bot was not running, so it will bring this up at the next check.",
-    "no_chat": "The bot has no chat of its own yet, so this waits on the Proactivity page.",
-    "refused": "Hermes did not take the message, so it will be tried again at the next check.",
-    "ambiguous": "Hermes did not confirm delivery yet, so the same message will be reconciled on the next check.",
-    "failed": "The bot could not answer that message, so it will be tried again at the next check.",
-    "unavailable": "This Hermes cannot post to the bot's chat.",
-    # [proactivity-080] Never show the raw code; and a pause holds nudges like quiet hours do.
-    "shared_chat": "The bot's chat was handed to a group, so this waits on the Proactivity page.",
-    "paused": "Proactivity is paused, so this waits until it resumes.",
-}
 
 # [proactivity-080] "Check In Now" is one tap and is never tried again by itself, so its failure
 # words promise no retry and never show a raw code.
@@ -114,14 +112,6 @@ _PLAIN_WHYS = (
 )
 
 
-def is_hand_off(user_message: str) -> bool:
-    """True for a nudge envelope (or a turn that starts with the nudge header)."""
-    marker = turns.parse_marker(user_message)
-    if marker is not None and marker.kind == "nudge":
-        return True
-    return (user_message or "").lstrip().startswith(HEAD)
-
-
 def _one_line(text: Any, limit: int) -> str:
     return " ".join(str(text or "").split())[:limit].strip()
 
@@ -146,16 +136,16 @@ def nudge_body_text(
     loops: Mapping[str, Mapping[str, Any]],
     *,
     hand_off_id: str,
-    lookup: bool = True,
     day_words: Callable[[str], str] = str,
+    home: Optional[Path] = None,
 ) -> str:
     """Short bracket-safe header + plain-text list of items shown in the collapsed cron card."""
     head = turns.nudge_head(hand_off_id)
     count = len(offers)
     if count == 1:
-        opening = "Looking into something urgent you left open." if lookup else "Something urgent you left open."
+        opening = "Checking whether this needs you now."
     else:
-        opening = f"Looking into {count} urgent things you left open." if lookup else f"{count} urgent things you left open."
+        opening = f"Checking whether these {count} things need you now."
     lines: List[str] = [head, "", opening, ""]
     for n, offer in enumerate(offers, start=1):
         loop = loops.get(str(offer.get("loop_id") or "")) or {}
@@ -175,21 +165,21 @@ def nudge_body_text(
         detail = _one_line(loop.get("detail"), 300)
         if detail and detail.lower() not in summary.lower():
             lines.append(pad + "From the chat: " + detail)
+        seen_there = _last_seen_with(policy.teammate_of(loop), home)
+        if seen_there:
+            lines.append(pad + seen_there)
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
-def hand_off_text(
-    offers: Sequence[Mapping[str, Any]],
-    loops: Mapping[str, Mapping[str, Any]],
-    *,
-    lookup: bool = True,
-    deck_cards: bool = False,
-    day_words: Callable[[str], str] = str,
-    hand_off_id: str = "n_compat",
-) -> str:
-    """Bracket-safe nudge envelope (replaces 0.4/0.5's long prompt-in-header format)."""
-    return nudge_body_text(offers, loops, hand_off_id=hand_off_id, lookup=lookup, day_words=day_words)
+def _last_seen_with(bot: str, home: Optional[Path]) -> str:
+    """"The user last wrote to @ivy at 11:49.": what another bot said while they talked, they have read."""
+    db = Path(home) / "profiles" / bot / "state.db" if bot and home else None
+    if db is None or not db.is_file():
+        return ""
+    since = (policy.utc_now() - timedelta(hours=12)).timestamp()
+    _, _, newest = session_scan.read_human_lines(db, sessions="all", since_ts=since, limit=1)
+    return f"The user last wrote to @{bot} on {session_scan.stamp(newest)}." if newest else ""
 
 
 def _last_human_activity(state_db_path: Optional[Path], session_id: str) -> Optional[float]:
@@ -327,6 +317,7 @@ def say_waiting(
     now_utc: Any = None,
     day_words: Callable[[str], str] = str,
     trigger: str = "idle_task",
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Hand urgent waiting finds to the bot's chat as one bracket-safe nudge turn."""
     out: Dict[str, Any] = {"said": 0, "waiting": 0, "held": "", "titles": []}
@@ -336,41 +327,75 @@ def say_waiting(
     if not waiting:
         return out
 
+    now_dt = now_utc or policy.utc_now()
     batch: List[Dict[str, Any]] = []
+    waits: Dict[str, str] = {}
     for offer in waiting:
-        if offer.get("loop_id") and store.times_said(str(offer["loop_id"])) >= MAX_TIMES_PER_ITEM:
-            store.mark_offer_delivered(str(offer["id"]), delivered_to="page")
+        loop = store.get_loop(str(offer["loop_id"])) if offer.get("loop_id") else None
+        made = policy.parse_iso(offer.get("created_at")) or now_dt
+        stale = now_dt - made > timedelta(hours=MAX_WAIT_HOURS)
+        good_until = policy.parse_iso(offer.get("expires_at")) if loop is None else None
+        when = good_until + timedelta(minutes=policy.LEAD_MINUTES) if good_until else policy.parse_iso((loop or {}).get("due_at"))
+        why = store.why_not_now(str((loop or offer).get("title") or ""), when=when, now=now_dt, paced=not manual,
+                                since=str((loop or {}).get("moved_up_at") or ""))
+        if stale and loop is None and why not in ("too_late", "already_raised"):   # no longer pressing, and still worth a line
+            store.mark_offer_delivered(str(offer["id"]), delivered_to="checkin")
             continue
+        if stale or why in ("too_late", "already_raised"):
+            store.close_offer_quietly(str(offer["id"]), status="expired", note=f"Left it out: {offer['title']}")
+            continue
+        waits[str(offer["id"])] = why
         batch.append(offer)
+    batch.sort(key=lambda o: bool(waits[str(o["id"])]))   # what cannot wait goes first, and the rest goes along with it
     eligible = len(batch)
     out["waiting"] = eligible
     if not batch:
         return out
 
     settings = store.get_settings()
+
+    def leave_for_checkin() -> None:
+        nxt = store.next_checkin(settings, clock.to_local(now_dt))
+        for offer in batch:
+            # An open item reaches the check-in by itself, and what is over by then waits here.
+            if not offer.get("loop_id") and nxt and not (offer.get("act_by") and policy.parse_iso(offer["act_by"]) < policy.parse_iso(nxt["at"])):
+                store.mark_offer_delivered(str(offer["id"]), delivered_to="checkin")
+
     if quiet and not manual:
         out["held"] = "quiet_hours"
+        leave_for_checkin()
         return out
     paused = policy.parse_iso(str(settings.get("paused_until") or ""))
-    if paused is not None and paused > (now_utc or policy.utc_now()):
+    if paused is not None and paused > now_dt:
         out["held"] = "paused"
         return out
     # [proactivity-080] The extra-nudge allowance counts from local midnight (it was a rolling 24 hours).
-    if hasattr(store, "nudge_budget"):
-        if store.nudge_budget(now=now_utc, settings=settings)["used_up"]:
+    # What the night-before look found has its own.
+    evening = [o for o in batch if str(o.get("chat_delivery_id") or "").startswith(EVENING)]
+    if store.nudge_budget(now=now_utc, settings=settings)["used_up"]:
+        batch = [o for o in batch if o not in evening]
+        leave_for_checkin()
+        batch = evening
+        if not batch:
             out["held"] = "limit"
             return out
-    else:
-        budget = int(settings.get("daily_message_budget", 1))
-        if budget <= 0 or store.count_chat_messages(hours=24, now=now_utc) >= budget:
-            out["held"] = "limit"
-            return out
+    if all(waits[str(o["id"])] for o in batch):
+        out["held"] = waits[str(batch[0]["id"])]
+        return out
 
     kept = _attempt(store, [str(o["id"]) for o in batch])
     if kept is not None:
         by_id = {str(o["id"]): o for o in batch}
         batch = [by_id[i] for i in kept["ids"]]
         text, tries, hid, ambig = kept["text"], kept["n"], kept["hand_off_id"], kept["ambig"]
+        before = store.get_hand_off(hid) or {}
+        if before.get("finished_at"):   # it ran after all; only the receipt was lost
+            for offer in batch:
+                store.close_offer_quietly(str(offer["id"]), note=f"Already looked at: {offer['title']}")
+            store.set_meta(META_ATTEMPT, "")
+            return out
+        # Sent again now, so it is fresh again.
+        store.save_hand_off(kind="nudge", context=str(before.get("context") or ""), hand_off_id=hid, now=now_utc)
     else:
         batch = batch[:MAX_PER_MESSAGE]
         loops: Dict[str, Mapping[str, Any]] = {}
@@ -384,7 +409,7 @@ def say_waiting(
         ctx_text = nudge_context(batch, lookup=lookup, deck_cards=deck_cards)
         saved_ho = store.save_hand_off(kind="nudge", context=ctx_text, now=now_utc)
         hid = str(saved_ho["id"])
-        text = nudge_body_text(batch, loops, hand_off_id=hid, lookup=lookup, day_words=day_words)
+        text = nudge_body_text(batch, loops, hand_off_id=hid, day_words=day_words, home=home)
         tries = 0
         ambig = 0
 
@@ -420,7 +445,9 @@ def say_waiting(
         return out
     store.set_meta(META_ATTEMPT, "")
 
-    store.mark_offers_said([str(o["id"]) for o in batch], delivery_id=str(res["delivery_id"]), keep_hours=KEEP_HOURS, now=now_utc)
+    delivery_id = (EVENING if all(o in evening for o in batch) else "") + str(res["delivery_id"])
+    store.set_hand_off_delivery(hid, delivery_id)
+    store.mark_offers_said([str(o["id"]) for o in batch], delivery_id=delivery_id, keep_hours=KEEP_HOURS, now=now_utc)
     titles = [str(o["title"]) for o in batch]
     store.log_audit(
         event_type="said_in_chat",

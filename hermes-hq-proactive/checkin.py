@@ -98,6 +98,11 @@ META_MISSED = "missed_checkin"                  # [proactivity-080]
 META_LEGACY_DONE = "legacy_brief_migrated"      # [proactivity-080] set once no 0.3–0.5 brief job is left
 SILENT = "[SILENT]"
 
+
+def said_nothing(reply: str) -> bool:
+    """Hermes shows none of these to the user, however the model dressed them up: ``[silent]``, ``**[SILENT]**.``"""
+    return re.sub(r"[\s`*_.!\[\]]", "", reply or "").upper() in ("", "SILENT", "NOREPLY")
+
 _LEGACY_PROMPT_RE = re.compile(r"(?:^|\n)\s*" + re.escape(JOB_MARK) + r"\s*(?:$|\n)")
 
 

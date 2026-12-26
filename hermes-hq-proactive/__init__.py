@@ -10,7 +10,7 @@ Off by default (``enabled: false``). While off:
 - Morning (and optional midday) check-ins use a ``no_agent=True`` script cron job delivering
   straight into Bot Chat in ONE fenced turn so ``proactive_task_deck`` renders natively and
   there is no unfenced second LLM turn.
-- Deterministic local Chief-of-Staff context packet (<= 7,000 chars, secrets masked) is injected
+- Deterministic local Chief-of-Staff context packet (bounded, secrets masked) is injected
   ephemerally on ``pre_llm_call`` (never stuffed into a 1,500-char ``[Cronjob ...]`` header).
 - Strict fail-closed read-only fence (``fence.py``) allows read-only Composio/MCP actions and
   opt-in ``proactive_cli_read`` while blocking all mutating tools and enforcing call budgets.
@@ -29,7 +29,7 @@ import json
 import logging
 import sqlite3
 import sys
-from datetime import time as dt_time, timedelta
+from datetime import datetime, time as dt_time, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -90,6 +90,8 @@ else:  # pragma: no cover - loaded via spec_from_file_location / hyphenated dir
 
 logger = logging.getLogger(PLUGIN_ID)
 EVENING_DELIVERY_PREFIX = str(getattr(sys.modules.get(ProactiveStore.__module__), "EVENING_DELIVERY_PREFIX", "evening:"))
+HEADS_UP_HEAD = "[Proactivity Heads-Up]"
+NUDGE_GOOD_FOR_MINUTES = 60   # a nudge Hermes delivers later than this is not worth saying any more
 # [proactivity-080] Night-before heads-ups per evening (their own allowance, apart from extra nudges).
 _EVENING_ALLOWANCE = int(getattr(sys.modules.get(ProactiveStore.__module__), "EVENING_ALLOWANCE", 1) or 1)
 
@@ -233,6 +235,7 @@ _TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                     "enum": ["situational", "action_card"],
                     "description": "'situational' = finished heads-up with no card; 'action_card' = heads-up plus one ready-to-start card.",
                 },
+                "when": {"type": "string", "description": "By when the user must act, or when what is affected starts, as an ISO time (e.g. '2026-03-04T15:00'). Leave out if there is none; never the time something went wrong."},
                 "topic": {"type": "string", "description": "2-5 word topic label for taste memory and dedup."},
                 "action_prompt": {"type": "string", "description": "Optional self-contained plan to run if the user taps Start (used when mode='action_card')."},
                 "icon": {"type": "string", "enum": list(deck.ICONS), "default": "lightbulb"},
@@ -550,6 +553,8 @@ def register(ctx) -> None:
         ),
     }
 
+    looking_at: Dict[str, Any] = {}   # look -> the mail and calendar it has open
+
     def _open_look(slot: str, *, sid: str, turn_id: str) -> Dict[str, str]:
         """[proactivity-080] One quiet heads-up run (daytime ``radar`` or night-before ``evening``),
         fenced from the first line: gate, shared reads, the "nothing to say" skip, then the packet."""
@@ -604,8 +609,7 @@ def register(ctx) -> None:
                 pass
             return {"context": f"{header}\nSkipped ({skip_reason}). Call NO tools and reply with exactly: SILENT"}
 
-        if slot == "radar" and pf.available:
-            prefetch.save_fingerprint(store, pf, scope="radar")
+        looking_at[ck["id"]] = pf
         turn_fence.open(
             turn_id=turn_id,
             session_id=sid,
@@ -755,7 +759,10 @@ def register(ctx) -> None:
                 pkt, settings=settings, deck_cards=store.deck_cards_enabled()
             )
             pkt_summary = pkt.to_summary_dict()
-            pkt_summary["queued_offer_ids"] = [str(of["id"]) for of in pkt.queued_finds if of.get("id")]
+            pkt_summary["queued_offer_ids"] = [   # only what the bot was really shown: the rest waits for the next one
+                str(of["id"]) for of in pkt.queued_finds
+                if of.get("id") and f"- {policy.mask_secrets(str(of.get('title') or '')[:120])}:" in rendered_ctx
+            ]
             try:
                 store.update_checkin_packet(
                     ck["id"],
@@ -795,11 +802,19 @@ def register(ctx) -> None:
                 return None
             ho = store.get_hand_off(marker.ref)
             if ho is not None:
+                made = policy.parse_iso(ho.get("created_at"))
+                late = made is not None and policy.utc_now() - made > timedelta(minutes=NUDGE_GOOD_FOR_MINUTES)
+                if ho.get("finished_at") or late:
+                    # Hermes delivered it long after it was sent, or it was already given up on.
+                    turn_fence.open(turn_id=turn_id, session_id=sid, kind="nudge", ref=marker.ref, deny_all=True)
+                    return {"context": "This Proactivity nudge is out of date. Reply with exactly [SILENT] and call no tools."}
                 is_situational = str(ho.get("kind") or "") == "situational"
                 if is_situational:
                     turn_fence.open(turn_id=turn_id, session_id=sid, kind="nudge", ref=marker.ref, allow_deck=False)
                 store.bind_hand_off_turn(marker.ref, turn_id=turn_id, session_id=sid)
-                return {"context": ho["context"]} if ho.get("context") else None
+                # A long or shortened chat no longer shows this morning's message.
+                told = packet.told_lines(store.recently_raised())
+                return {"context": "\n".join([str(ho["context"]), *([packet.TOLD_HEAD, *told] if told else [])])} if ho.get("context") else None
             return {"context": f"[Proactivity Nudge]\n{chat._LOOK}"}
 
         # 5. Ordinary turn: clear any session-only fence and read snapshot in one SQLite open.
@@ -840,7 +855,7 @@ def register(ctx) -> None:
         closed = turn_fence.close(turn_id=turn_id, session_id=sid)
         if closed is not None:
             reply_text = _extract_text(assistant_response).strip()
-            outcome = "silent" if (not reply_text or reply_text == checkin.SILENT) else "said"
+            outcome = "silent" if checkin.said_nothing(reply_text) else "said"
             if outcome == "said" and closed.deck_calls == 0 and deck.is_all_clear(reply_text):
                 # The one-line "Nothing needs you today": it spoke, but raised nothing, so queued finds stay queued.
                 outcome = "all_clear"
@@ -852,6 +867,7 @@ def register(ctx) -> None:
                     blocked_calls=closed.blocked_calls,
                 )
                 if outcome == "said" and finished is not None:
+                    store.note_raised(reply_text.splitlines())
                     try:
                         raised: List[Dict[str, str]] = []
                         for cid in finished.get("card_ids") or []:
@@ -873,6 +889,9 @@ def register(ctx) -> None:
                         except Exception:
                             pass
             elif closed.kind in ("radar", "evening") and closed.ref:
+                seen = looking_at.pop(closed.ref, None)
+                if seen is not None and closed.kind == "radar":   # a look that crashed has seen nothing
+                    prefetch.save_fingerprint(store, seen, scope="radar")
                 ck_row = store.get_checkin(closed.ref) if hasattr(store, "get_checkin") else None
                 alerted = closed.deck_calls > 0 or bool((ck_row or {}).get("card_ids"))
                 store.finish_checkin(
@@ -888,7 +907,22 @@ def register(ctx) -> None:
                         except Exception:
                             pass
             elif closed.kind == "nudge" and closed.ref:
+                ho = store.get_hand_off(closed.ref) or {}
+                delivery = store.nudge_delivery(ho)
                 store.finish_hand_off(closed.ref)
+                if outcome == "silent" and ho.get("finished_at"):
+                    pass   # it was given up on before, and may have been sent again since: that one still counts
+                elif outcome == "silent":
+                    # It looked and there was nothing to say: the user saw nothing, so nothing was used up.
+                    store.take_back_nudge(delivery, answered=not closed.deny_all)
+                    if str(ho.get("context") or "").startswith(HEADS_UP_HEAD):
+                        store.set_meta("last_raised", "")
+                        store.set_meta("last_proactive_topic", "")
+                else:
+                    titles = [str(o["title"]) for o in store.list_offers_said() if delivery and o.get("chat_delivery_id") == delivery]
+                    store.note_raised(titles + reply_text.splitlines())
+                    if titles and not str(ho.get("context") or "").startswith(HEADS_UP_HEAD):
+                        _remember_raised(slot="nudge", items=[{"label": t, "topic": ""} for t in titles], excerpt=reply_text)
             return
 
         settings = store.get_settings()
@@ -1384,27 +1418,43 @@ def register(ctx) -> None:
         if sup_reason:
             return _json({"ok": False, "alerted": False, "error": f"Topic suppressed: {sup_reason}."})
 
+        when = policy.parse_iso(str(args.get("when") or ""))
+        wait = store.why_not_now(title, when=when, now=now_utc, paced=active_slot != "evening")
+        if wait in ("too_late", "already_raised"):
+            if wait != "too_late":
+                why = "The user was already told. If something else needs them, alert about that alone."
+            elif when > now_utc:
+                why = "There is no time left to act on it."
+            else:
+                why = "`when` has passed. If it is when this began and the user can still act, call again without `when`."
+            return _json({"ok": False, "alerted": False, "error": why})
+
         cand_blob = f"{title} {summary}"
         recent_cards = store.list_recent_deck_tasks(days=7, limit=60, now=now_utc, exclude_expired=True)
         if any(policy.token_similarity(cand_blob, f"{c.get('title', '')} {c.get('pitch', '')}") >= 0.6 for c in recent_cards):
             return _json({"ok": False, "alerted": False, "error": "Similar card was already shown recently."})
         open_t = tasks_link.open_tasks(profile, limit=120, now_utc=now_utc)
-        if tasks_link.match(title, open_t, threshold=0.6) is not None:
+        same = tasks_link.match(title, open_t, threshold=0.6)
+        if same is not None and not policy.says_change(title, same.title):
             return _json({"ok": False, "alerted": False, "error": "Already on the user's open task list."})
         ideas = tasks_link.new_ideas(limit=60)
-        if tasks_link.match_title_strings(title, ideas, threshold=0.6) is not None:
+        idea = tasks_link.match_title_strings(title, ideas, threshold=0.6)
+        if idea is not None and not policy.says_change(title, idea):
             return _json({"ok": False, "alerted": False, "error": "Already waiting in Tasks › Ideas."})
 
+        act_by = f" Act by {clock.to_local(when).strftime('%a %H:%M')}." if when else ""
         trigger_name = "evening_lookahead" if active_slot == "evening" else "live_radar"
         created = store.create_offer(
             category=category,
             title=title,
             summary=summary,
-            why=f"Detected by {'night-before look' if active_slot == 'evening' else 'live radar'} ({source}).",
+            why=f"Detected by {'night-before look' if active_slot == 'evening' else 'live radar'} ({source}).{act_by}",
             suggested_action=action_prompt or summary,
             tier=2,
             confidence=0.85,
             source_session=sid,
+            urgent=True,
+            until=when - timedelta(minutes=policy.LEAD_MINUTES) if when else None,
             trigger=trigger_name,
             now_utc=now_utc,
             now_local=now_local,
@@ -1414,40 +1464,32 @@ def register(ctx) -> None:
 
         offer = created["offer"]
         offer_id = str(offer["id"])
+        if wait:
+            # It spoke within the hour, or a check-in is about to start: the hourly check says it if it still matters.
+            store.mark_offer_delivered(offer_id, delivered_to="checkin" if wait == "checkin_soon" else "chat")
+            store.attach_checkin_cards(active_radar_id, [offer_id])
+            return _json({"ok": True, "alerted": False, "why": wait, "offer_id": offer_id})
         deck_on = store.deck_cards_enabled()
-        if alert_mode == "situational":
-            ho_kind = "situational"
-            ho_ctx = (
-                "[Proactivity Situational Alert]\n"
-                f"Source: {source}\n"
-                f"Headline: {title}\n"
-                f"Detail: {summary}\n"
-                "Write a crisp, finished 2-4 line heads-up for the user in Bot Chat: lead with the bold headline "
-                "and concrete takeaway right away. Do NOT call any task card tool, do NOT repeat lookups, and do NOT "
-                "ask 'want me to check' or take external actions."
-            )
-        else:
-            ho_kind = "nudge"
+        card_hint = ""
+        if alert_mode == "action_card" and deck_on:
+            card = {
+                "title": title, "pitch": summary[:260], "source": source, "icon": icon, "category": category,
+                "topic": topic or title[:40], "action_prompt": action_prompt or f"{title}. Context: {summary}",
+            }
             card_hint = (
-                f" If there is a concrete next step you can do with one tap, call `proactive_task_deck` ONCE with "
-                f"arguments `{{\"tasks\": [{{\"title\": {json.dumps(title)}, \"pitch\": {json.dumps(summary[:260])}, "
-                f"\"source\": {json.dumps(source)}, \"icon\": {json.dumps(icon)}, \"category\": {json.dumps(category)}, "
-                f"\"topic\": {json.dumps(topic or title[:40])}, "
-                f"\"action_prompt\": {json.dumps(action_prompt or f'{title}. Context: {summary}')}}}]}}`."
-                if deck_on
-                else ""
+                " If there is a concrete next step you can do with one tap, call `proactive_task_deck` ONCE with "
+                f"arguments `{json.dumps({'tasks': [card]})}`."
             )
-            ho_ctx = (
-                "[Proactivity Live Radar Urgent Update]\n"
-                f"Source: {source}\n"
-                f"Headline: {title}\n"
-                f"Detail: {summary}\n"
-                "Write a crisp 2-3 sentence heads-up for the user in Bot Chat explaining what just changed and why it "
-                "needs attention now. Do NOT repeat unnecessary read-only lookups and do NOT take external actions."
-                f"{card_hint}"
-            )
+        ho_ctx = (
+            f"{HEADS_UP_HEAD}\nSource: {source}\nHeadline: {title}\nDetail: {summary}{act_by}\n"
+            "Leave out what this chat already covers (raised, answered, started or settled, in any wording) and what there "
+            "is no longer time to act on. If nothing is left, reply with exactly [SILENT] and nothing else. Otherwise write a finished heads-up of 2 to "
+            "4 short lines in plain words: what changed, why it matters now, where it was seen, and what the user needs "
+            "to do or decide. Do NOT repeat lookups, take external actions, or ask 'want me to check'."
+            + (card_hint or " Do NOT call any task card tool.")
+        )
         ho = store.save_hand_off(
-            kind=ho_kind,
+            kind="situational" if alert_mode == "situational" else "nudge",
             context=ho_ctx,
             delivery_id=f"ck:{active_radar_id}:{offer_id}",
             now=now_utc,
@@ -1485,7 +1527,8 @@ def register(ctx) -> None:
         if why in ("shared_chat", "ambiguous"):
             store.mark_offer_delivered(offer_id, delivered_to="page")
         else:
-            store.mark_offer_delivered(offer_id, delivered_to="checkin")
+            # The user is typing: the next hourly check says it, or quiet hours leave it for the check-in.
+            store.mark_offer_delivered(offer_id, delivered_to="chat" if why == "busy" else "checkin", evening=active_slot == "evening")
         return _json({"ok": False, "alerted": False, "why": why, "offer_id": offer_id})
 
     def _cli_read_enabled() -> bool:
@@ -1599,13 +1642,12 @@ def register(ctx) -> None:
 
     # ── Commands (/proactivity and `hermes proactivity`) ───────────────────────
 
-    def _run_sweep_with_ctx(*, force_brief: bool = False, trigger: str = "manual", send: bool = True) -> Dict[str, Any]:
+    def _run_sweep_with_ctx(*, trigger: str = "manual", send: bool = True) -> Dict[str, Any]:
         return sweep.run_signal_sweep(
             store,
             llm=ctx.llm,
             redact_fn=lambda text: ctx.redact_text(text, force=True),
             emit_fn=ctx.emit,
-            force_brief=force_brief,
             trigger=trigger,
             home=home,
             profile=profile,
@@ -1614,14 +1656,14 @@ def register(ctx) -> None:
             send=send,
         )
 
-    COMMANDS = "on | off | pause | resume | mode <observe|prep|full> | scout | packet | brief | loops | taste | check | reset"
+    COMMANDS = "on | off | pause | resume | mode <observe|prep|full> | scout | packet | loops | taste | check | reset"
 
     def _start_first_scan() -> bool:
         """[proactivity-080] Turning it on starts one chat scan at once, so something is there to see
         before the first check-in. It runs in the background and never posts."""
         def _run() -> None:
             try:
-                _run_sweep_with_ctx(force_brief=False, trigger="manual", send=False)
+                _run_sweep_with_ctx(trigger="manual", send=False)
                 _refresh_gates()
             except Exception as exc:
                 logger.debug("proactive first scan failed: %s", exc)
@@ -1670,14 +1712,6 @@ def register(ctx) -> None:
             store.update_settings({"autonomy_mode": target}, actor="slash_command")
             _reconcile_checkins()
             return f"Proactivity mode is now '{target}'."
-        if cmd == "brief":
-            if not _enabled():
-                return "Proactivity (Beta) is OFF. `/proactivity on` turns it on."
-            brief, _ = sweep.refresh_brief(store)
-            lines = [f"Brief for {brief['brief_date']}", brief["summary"]]
-            for h in brief.get("highlights", [])[:6]:
-                lines.append(f"- {h['title']} ({h['note']})")
-            return "\n".join(lines)
         if cmd == "packet":
             if not _enabled():
                 return "Proactivity (Beta) is OFF. `/proactivity on` turns it on."
@@ -1695,7 +1729,7 @@ def register(ctx) -> None:
                 state = "suppressed" if (sup is not None and sup > now_dt) else "active"
                 lines.append(f"- {r['label']} (started {r['started']}, hidden {r['hidden']}, {state}) [{r['topic_key']}]")
             return "\n".join(lines)
-        if cmd == "loops":
+        if cmd in ("loops", "brief"):
             loops = store.list_loops(status="open", limit=15)
             if not loops:
                 return "Nothing is open."
@@ -1706,7 +1740,7 @@ def register(ctx) -> None:
         if cmd in ("check", "sweep"):
             if not _enabled():
                 return "Proactivity (Beta) is OFF. `/proactivity on` turns it on."
-            res = _run_sweep_with_ctx(force_brief=False, trigger="manual")
+            res = _run_sweep_with_ctx(trigger="manual")
             if not res.get("ran"):
                 return str(res.get("reason") or "The check did not run.")
             return f"{res.get('summary', 'Checked.')} ({res.get('tokens_used', 0)} tokens)"
@@ -1754,7 +1788,7 @@ def register(ctx) -> None:
         "proactivity",
         _slash_proactive,
         description="Proactivity (Beta): status, on/off, pause/resume, mode, scout/checkin, packet preview, taste, loops, check, reset.",
-        args_hint="[status|on|off|pause|resume|mode|scout|checkin|packet|brief|loops|taste|check|reset]",
+        args_hint="[status|on|off|pause|resume|mode|scout|checkin|packet|loops|taste|check|reset]",
         argument_mode="mixed",
     )
 
@@ -1791,7 +1825,7 @@ def register(ctx) -> None:
     def _idle_sweep(run) -> Optional[str]:
         if not _enabled():
             return "disabled"
-        res = _run_sweep_with_ctx(force_brief=False, trigger="idle_task")
+        res = _run_sweep_with_ctx(trigger="idle_task")
         # [proactivity-080] Keep the night-before gate fresh (its "nothing early tomorrow" answer is
         # trusted for two hours only).
         _refresh_gates()

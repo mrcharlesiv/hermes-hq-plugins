@@ -8,11 +8,11 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Tuple
 
-BETA_VERSION = "0.8.0-beta.4"   # keep in step with plugin.yaml and dashboard/manifest.json (test_one_version_everywhere)
+BETA_VERSION = "0.9.0-beta.1"   # keep in step with plugin.yaml and dashboard/manifest.json (test_one_version_everywhere)
 BETA_LABEL = "Beta"
 
 AUTONOMY_MODES = ("observe", "prep", "full")
@@ -68,10 +68,13 @@ _TIME_HHMM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 # Secret masking for local packet previews & digests (same rule as hermes-hq-push/ideas._mask).
 _LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{32,}")
-_SAID_SEP = r"(\s*(?:is\s*[:=]?|[:=])\s*)"
-_SAID_SECRET_RE = re.compile(r"\b(password|passcode|passwd|passphrase|api[_ ]?key|secret|token)" + _SAID_SEP + r"\S+", re.I)
-_SAID_CODE_RE = re.compile(r"\b(pin|otp|code)" + _SAID_SEP + r"(?=\S*\d)\S+", re.I)
-_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b")
+# Every run is bounded: this reads whole mails, and an unbounded one can take minutes on a long line of spaces.
+_SAID_START = r"(?:\b|(?<=\\[nrt]))"      # also right after a line break written as \n, as in JSON
+_SAID_SEP = r"([\s*_`]{0,20}(?:is(?:\s{0,5}[:=])?|[:=])[\s*_`]{0,20})"
+_SAID_END = r"(?=(?:\\?\"[\]},]*|,)?(?:\s|$))"   # a closing quote stays, so masked JSON is still JSON
+_SAID_SECRET_RE = re.compile(_SAID_START + r"(password|passcode|passwd|passphrase|api[_ ]?key|secret|token)" + _SAID_SEP + r"\S+?" + _SAID_END, re.I)
+_SAID_CODE_RE = re.compile(_SAID_START + r"(pin|otp|code)" + _SAID_SEP + r"(?=\S{0,200}\d)\S+?" + _SAID_END, re.I)
+_SK_TOKEN_RE = re.compile(_SAID_START + r"sk-[A-Za-z0-9_\-]{8,}\b")
 
 
 def mask_secrets(text: str) -> str:
@@ -135,6 +138,120 @@ def token_similarity(a: str, b: str) -> float:
     return inter / union if union else 0.0
 
 
+# What you do about a thing is not the thing: "Pay the water bill" and "Review the new water bill" are one item.
+_DOING_WORDS = frozenset(
+    "accept address answer approve ask attend check complete confirm decide deny finish fix follow get handle "
+    "look make new next open pay prepare re read reply request resolve respond review schedule see send set step "
+    "still update waiting whether about before after "
+    # when, and whose: it says nothing about what the thing is
+    "today tonight tomorrow soon due past date your yours need needed any anything detail prep "
+    "mon tue wed thu fri sat sun jan feb mar apr may jun jul aug sep oct nov dec".split()
+)
+
+
+def _thing_tokens(text: str) -> set[str]:
+    words = {w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in significant_tokens(text)}
+    return (words - _DOING_WORDS) or words
+
+
+_NAME_RE = re.compile(r"(?<=\s)[A-Z][A-Za-z0-9]*|\b[A-Za-z]*\d\w*")
+# A title's first word has a capital either way. It is a name ("Water bill", "Gas bill") unless it is one of these.
+_FIRST_WORDS = _DOING_WORDS | frozenset(
+    "add annual arrange bill book bring buy call cancel change choose claim clean clear collect compare contact create "
+    "deliver discuss dispute draft email enroll file fill final forward install invoice late missing monthly nudge order "
+    "finalize grab organize outstanding overdue pack payment pick ping plan print provide pull purchase push put quarterly "
+    "quote rebook record refund register remind reminder remove renew repair replace report reschedule research reserve return revise settle share ship sign start submit switch take "
+    "tell text turn unpaid upcoming upload urgent use verify weekly write yearly".split()
+)
+# "Bill needs", "Bill's": a name whatever the word is. "Compile the", "Refund for": never one.
+_WHO_RE = re.compile(r"^\W*\w+(?:['’]s\b|\s+(?:needs|wants|asks|asked|is|has|sent)\b)")
+_VERB_RE = re.compile(r"^\W*\w+\s+(?:the|an?|my|your|our|this|that|for|about|with|to|up|from|on|in|out|off|back)\b", re.I)
+
+
+def _names(text: str) -> set[str]:
+    """Words that tell two like things apart: a name, or anything with a digit."""
+    first = set() if _VERB_RE.match(text) else _thing_tokens("".join(re.findall(r"^\W*(\w+)", text)))
+    return (first - (_DOING_WORDS if _WHO_RE.match(text) else _FIRST_WORDS)) | (_thing_tokens(" ".join(_NAME_RE.findall(text))) - _DOING_WORDS)
+
+
+def same_thing(a: str, b: str) -> bool:
+    """True when two titles are about the same thing in different words. Two that differ only in a
+    name, a place or a number are two things."""
+    ta, tb = _thing_tokens(a), _thing_tokens(b)
+    if min(len(ta), len(tb)) < 2:
+        return token_similarity(a, b) >= 0.72
+    if ta - tb and tb - ta and ta ^ tb <= _names(a) | _names(b):
+        return False
+    if ta == tb:
+        return True
+    na, nb = {t for t in ta if t.isdigit()}, {t for t in tb if t.isdigit()}
+    if na and nb and not (na & nb):
+        return False
+    shared = len(ta & tb)
+    return shared / len(ta | tb) >= 0.6 or (shared >= 3 and shared / min(len(ta), len(tb)) >= 0.75)
+
+
+def loop_rank(loop: Mapping[str, Any], now: datetime) -> Tuple[int, float]:
+    """Sort key for open items: a date within two weeks, just gone by or ahead (nearest first), then the
+    rest by how lately they came up."""
+    due = parse_iso(loop.get("due_at"))
+    if due is not None and abs(due - now) <= timedelta(days=14):
+        return 0, abs(due - now).total_seconds()
+    return 1, (now - (parse_iso(loop.get("updated_at")) or now)).total_seconds()
+
+
+# ── The one rule for speaking between check-ins ───────────────────────────────
+
+LEAD_MINUTES = 20.0        # less than this and there is nothing left to do about it
+GAP_MINUTES = 60.0         # the usual pause between two messages
+CHECKIN_SOON_MINUTES = 45.0
+URGENT_DUE_HOURS = 3.0
+_CHANGED_RE = re.compile(
+    r"\b(cancel|delay|move|reschedul|postpon|fail|declin|gate\b|earlier|(?:hours?|minutes?)\s+later|later\b(?!\s+(?:today|tonight|this|on)\b))", re.I
+)
+
+
+def says_change(text: str, line: str) -> bool:
+    """This says that something changed and the line does not: a cancelled flight is news."""
+    return bool({w.lower() for w in _CHANGED_RE.findall(text)} - {w.lower() for w in _CHANGED_RE.findall(line)})
+
+
+def already_told(text: str, line: str) -> bool:
+    return not says_change(text, line) and same_thing(text, line)
+
+
+def teammate_of(loop: Mapping[str, Any]) -> str:
+    """The teammate bot an open item was found with, or ''."""
+    bot = re.search(r"(?<!\w)@([\w-]+)", str(loop.get("detail") or "")) if loop.get("source_session") == "teammate_scan" else None
+    return bot.group(1) if bot else ""
+
+
+def why_not_now(
+    text: str,
+    *,
+    now: datetime,
+    when: Optional[datetime] = None,
+    raised: Iterable[str] = (),
+    last_said: Optional[datetime] = None,
+    next_checkin: Optional[datetime] = None,
+) -> str:
+    """Why this may not interrupt the user right now, or ''. ``too_late`` and ``already_raised`` are final;
+    ``just_spoke`` and ``checkin_soon`` only ask it to wait, and only when there is time to: the next try is
+    the next hourly check."""
+    lead = timedelta(minutes=LEAD_MINUTES)
+    if when is not None and when - now < lead:
+        return "too_late"
+    if any(already_told(text, line) for line in raised):
+        return "already_raised"
+    if last_said is not None and 0 <= (now - last_said).total_seconds() < GAP_MINUTES * 60:
+        if when is None or when - now >= timedelta(minutes=GAP_MINUTES + 60) + lead:
+            return "just_spoke"
+    if next_checkin is not None and 0 <= (next_checkin - now).total_seconds() < CHECKIN_SOON_MINUTES * 60:
+        if when is None or when - next_checkin >= lead:
+            return "checkin_soon"
+    return ""
+
+
 def is_duplicate_text(candidate: str, existing_texts: Iterable[str], *, threshold: float = 0.72) -> bool:
     """True when *candidate* overlaps an existing item above *threshold*."""
     cand_clean = (candidate or "").strip().lower()
@@ -178,12 +295,15 @@ def is_quiet_hours(now: datetime, quiet_start: str, quiet_end: str) -> bool:
 
 
 def parse_iso(value: Optional[str]) -> Optional[datetime]:
-    """Parse an ISO-8601 string into an aware UTC datetime, or None."""
+    """Parse an ISO-8601 string into an aware UTC datetime, or None. A date with no time is the end of
+    that work day: at midnight something due today would already be late."""
     if not value or not isinstance(value, str):
         return None
     raw = value.strip()
     if not raw:
         return None
+    if len(raw) == 10:
+        raw += "T17:00"
     if raw.endswith("Z"):
         raw = raw[:-1] + "+00:00"
     try:

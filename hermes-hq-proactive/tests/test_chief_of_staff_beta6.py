@@ -165,7 +165,7 @@ def test_morning_packet_carries_teammate_news_and_counts_who_was_read(tmp_path):
 
     text = pkt.render()
     assert "Teammate bots already read for you (3): ivy, otto, wren" in text
-    assert "News from teammate bots" in text and "@ivy: reported after its own scheduled job, no reply from the user yet: [Mail sweep] " in text
+    assert "News from teammate bots" in text and f"@ivy: reported: [{session_scan.stamp((NOW - timedelta(minutes=299)).timestamp())}] [Mail sweep] " in text
     assert "venue contract" in text and "SECRETTOKEN" not in text
 
     ctx = packet.render_checkin_context(pkt, settings=st.get_settings(), deck_cards=True)
@@ -245,10 +245,9 @@ def test_chat_reading_no_longer_repeats_the_chat_back(tmp_path):
             {"category": "follow_up", "title": "Compare the two venues", "summary": "Line up price and parking for both.", "urgent": False},
         ],
     }
-    sweep._apply_scan_answer(st, answer, [], out, radar_on=True, trigger="idle_task", now_utc=NOW,
-                             now_local=NOW, inbox=None, door=None)
-    # The open item is kept; neither next step becomes a find.
-    assert out["loops_captured"] == 1 and out["offers_created"] == [] and out["echoes_skipped"] == 2
+    sweep._apply_scan_answer(st, answer, [], out, radar_on=True, trigger="idle_task", now_utc=NOW)
+    # The open item is kept; a next step the model made up never becomes a find.
+    assert out["loops_captured"] == 1
     assert st.list_offers(limit=10) == []
 
 

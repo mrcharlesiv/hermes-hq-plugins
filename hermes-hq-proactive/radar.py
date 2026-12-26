@@ -266,8 +266,6 @@ def extract_loops_from_text(
             due = resolve_relative_due(sentence, now=now)
             cp_match = _COUNTERPARTY_RE.search(sentence)
             counterparty = cp_match.group(1).strip() if cp_match else ""
-            # A date alone does not make something urgent: only an event to get ready for is.
-            priority = 1 if kind == "pre_event" else 2
             found.append(
                 ExtractedLoop(
                     kind=kind,
@@ -276,7 +274,7 @@ def extract_loops_from_text(
                     detail=sentence[:300],
                     counterparty=counterparty,
                     due_at=due,
-                    priority=priority,
+                    priority=2,   # the user's own words about a plan are never urgent news to them
                 )
             )
             break
