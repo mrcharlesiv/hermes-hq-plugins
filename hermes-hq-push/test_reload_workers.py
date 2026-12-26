@@ -310,14 +310,8 @@ def test_every_copy_of_push_shares_the_read_dispatcher(hermes, monkeypatch):
 
 
 def test_the_watch_api_has_no_worker_thread_to_tear_down():
-    """Polls/streams are request-bound; only a bounded send task can outlive its HTTP wait."""
-    import ast
+    """No detached continuation: only the individual shielded core submit may outlive HTTP."""
     source = (HERE / "watch_api.py").read_text()
-    for worker in ("threading.Thread(", "threading.Timer(", "call_later(", "run_in_executor("):
+    for worker in ("threading.Thread(", "threading.Timer(", "call_later(", "run_in_executor(", "create_task("):
         assert worker not in source, worker
-    tasks = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
-             and isinstance(node.func, ast.Attribute) and node.func.attr == "create_task"]
-    assert len(tasks) == 1
-    assert isinstance(tasks[0].args[0], ast.Call) and tasks[0].args[0].func.id == "_finish_send"
-    assert "asyncio.timeout(MEMO_TTL)" in source
-    assert "len(_inflight) >= MEMO_MAX" in source
+    assert "asyncio.shield(authority.submit(" in source

@@ -14,9 +14,11 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
-With version 0.9.119, watch consent is checked for the named bot even when its profile is called `current`.
-File edits whose diff is not sent by the API may only be denied; missing or malformed commands are refused.
-A timed-out send retains its in-flight operation, so a retry waits for that operation instead of steering twice.
+With version 0.9.119, every watch send uses Hermes's durable queue and retries use its admission identity.
+Legacy `steer` and `auto` requests are accepted but queued; the `steer` capability is false. Only the individual
+shielded submission can finish after a timeout, not a detached dispatch or fallback. Consent uses the named bot,
+including `current`, and discovered plugin metadata (a secondary-profile miss uses core's rescan).
+File edits and connector effects not sent by the API may only be denied; malformed commands are refused.
 
 With version 0.9.118, the watch API checks JSON media types and consent availability; a cut approval description may
 only be denied, and the unused watch bot-list and avatar routes are removed.
@@ -556,9 +558,9 @@ older Hermes HQ still shares only the four it had. Every bot needs its own copy 
 Hermes restarts.
 
 From version 0.9.104 it also lets Hermes HQ on an **Apple Watch without its iPhone** (on the watch's own LTE or
-Wi-Fi) send into a chat, queued or steered into the running reply, and follow the reply as it comes. It uses plain
-HTTP behind the dashboard's own sign-in, with no new key. It lists your bots with their pictures, and only the chat's
-owner gets in. It works for the bot Hermes was started for, while Hermes's gateway runs. The routes and their contract
+Wi-Fi) send into a chat through Hermes's durable queue and follow the reply as it comes. It uses plain
+HTTP behind the dashboard's own sign-in, with no new key; only the chat's local owner gets in. The target bot's
+profile and plugin consent are checked in the gateway process. The routes and their contract
 are in [`hermes-hq-push/docs/watch-api.md`](hermes-hq-push/docs/watch-api.md).
 
 From version 0.9.105 the watch also shows the **bot's questions and command approvals** waiting in a chat, and you

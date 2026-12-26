@@ -195,7 +195,7 @@ def test_capabilities_on_this_hermes(watch, monkeypatch):
     client, _ = _client(watch, monkeypatch, authority)
     body = client.get(f"{PREFIX}/capabilities?profile=default", headers=ALICE).json()
     assert body["api"] == 1 and body["authority"] is True
-    assert body["features"] == {"send": True, "steer": True, "events_poll": True, "events_sse": True,
+    assert body["features"] == {"send": True, "steer": False, "events_poll": True, "events_sse": True,
                                 "approvals": True, "questions": True, "model": False,
                                 "reasoning": False, "favorites": False}
     version = next(line.split(":", 1)[1].strip().strip('"') for line in
@@ -203,7 +203,7 @@ def test_capabilities_on_this_hermes(watch, monkeypatch):
     assert body["plugin"] == version and isinstance(body["hermes"], str) and body["hermes"]
     assert body["limits"]["text_max"] == watch.TEXT_MAX and body["limits"]["wait_max"] == watch.WAIT_MAX
     assert watch.probe()["checks"] == {name: True for name in
-                                       ("context", "consent", "contract", "authority", "submit", "steer", "events",
+                                       ("context", "consent", "contract", "authority", "submit", "events",
                                         "prompts")}
 
 
@@ -244,7 +244,6 @@ def test_a_plugin_host_has_no_authority(watch, monkeypatch):
 
 @pytest.mark.parametrize("target,changed,off", [
     ("gateway.session_authority.SessionAuthority.submit", lambda self, request: None, {"send", "steer"}),
-    ("gateway.session_busy_controls.correct", lambda connection, ref, params: None, {"steer"}),
     ("gateway.session_events.SessionEvents.since", lambda self, cursor: None, {"events_poll", "events_sse"}),
     ("hermes_cli.web_server_sessions._session_mutation_context", lambda req: None,
      {"send", "steer", "events_poll", "events_sse"}),
@@ -263,7 +262,7 @@ def test_a_changed_signature_turns_its_feature_off(watch, monkeypatch, target, c
         owner = getattr(importlib.import_module(module_name), cls)
     monkeypatch.setattr(owner, attr, changed)
     features = watch.probe(refresh=True)["features"]
-    assert {name for name in watch.CHAT_FEATURES if not features[name]} == off
+    assert {name for name in watch.CHAT_FEATURES if not features[name]} == off | {"steer"}
     if "send" in off and "context" not in target and "consent" not in target:
         client, _ = _client(watch, monkeypatch, Authority())
         response = _send(client)
@@ -390,13 +389,11 @@ def test_queue_send_carries_the_origin_line_and_is_idempotent(watch, monkeypatch
     again = _send(client, origin={"kind": "watch", "name": "Alex\u2019s Apple Watch"})
     assert again.status_code == 202 and again.json() == body and len(authority.submits) == 1
     # After a restart (no memo) Hermes's own admission is idempotent on the same request id.
-    watch._memo.clear()
     assert _send(client, origin={"kind": "watch", "name": "Alex\u2019s Apple Watch"}).json()["admission_id"] == "adm-1"
     assert len(authority.submits) == 1
     # The same client_id with another message is a conflict, never a second message.
     conflict = _send(client, text="something else")
     assert (conflict.status_code, conflict.json()["error"]) == (409, "admission_conflict")
-    watch._memo.clear()
     conflict = _send(client, text="something else")
     assert (conflict.status_code, conflict.json()["error"]) == (409, "admission_conflict")
     # No origin at all is the watch with no name.
@@ -423,7 +420,6 @@ def test_concurrent_retries_send_once(watch, monkeypatch):
             thread.join(timeout=20)
     assert len(answers) == 3
     assert len(authority.submits) == 1 and len({json.dumps(a, sort_keys=True) for a in answers}) == 1
-    assert watch._inflight == {}
 
 
 def test_a_slow_admission_answers_504_and_still_commits(watch, monkeypatch):
@@ -501,64 +497,6 @@ def _open_tool(live, generation):
     """A tool call open in the running turn, as Hermes records it (``publish_execution``'s ``note_progress``)."""
     with live.event_stream.lock:
         live.event_stream.note_progress(generation, "tool.start", {"tool_id": "t1", "name": "terminal"})
-
-
-def test_steer_into_the_running_turn(watch, monkeypatch):
-    authority = Authority()
-    _open_tool(authority.add("s1"), 4)
-    authority.state["s1"] = (4, "running")
-    client, _ = _client(watch, monkeypatch, authority)
-    response = _send(client, mode="steer", origin={"kind": "watch", "name": "Wrist"})
-    assert response.status_code == 202
-    assert {k: v for k, v in response.json().items() if k != "cursor"} == {
-        "ok": True, "status": "steered", "execution_generation": 4, "mode": "steer"}
-    assert authority.steers == ["hello from the wrist"] and authority.submits == []   # as typed, like the app's steer
-    # The retry of a steer is answered from memory, never steered twice.
-    assert _send(client, mode="steer", origin={"kind": "watch", "name": "Wrist"}).json()["status"] == "steered"
-    assert len(authority.steers) == 1
-
-
-@pytest.mark.parametrize("state,tool,reply,busy,mode,expected", [
-    ("idle", True, "latch", None, "steer", "idle"),                # nothing running: the next prompt
-    ("running", False, "latch", None, "steer", "no_open_tool"),    # the final answer may be streaming: queue it
-    ("running", False, "latch", "steer", "auto", "no_open_tool"),
-    ("running", True, "none", None, "steer", "not_delivered"),     # Hermes: not delivered, queue it
-    ("running", True, "stale", None, "steer", "not_delivered"),    # the turn ended meanwhile
-    ("running", True, "latch", "queue", "auto", "busy_mode"),      # auto follows the chat's busy mode
-    ("running", True, "latch", "steer", "auto", "steered"),
-    ("running", True, "refuse", None, "steer", "unconfirmed"),     # a live agent's refusal may follow delivery
-])
-def test_steer_falls_back_to_the_queue(watch, monkeypatch, state, tool, reply, busy, mode, expected):
-    authority = Authority()
-    live = authority.add("s1", busy=busy)
-    if tool:
-        _open_tool(live, 4)
-    authority.state["s1"] = (4, state)
-    authority.steer_reply = reply
-    client, _ = _client(watch, monkeypatch, authority)
-    body = _send(client, mode=mode).json()
-    if expected in ("steered", "unconfirmed"):
-        assert body["status"] == expected and authority.submits == [] and "fallback" not in body
-    else:
-        assert body["status"] == "queued" and len(authority.submits) == 1
-        assert (body["fallback"], body["fallback_reason"]) == ("queue", expected)
-        assert authority.submits[0][1].payload["api_text"].endswith("[Sent from HQ on Apple Watch]")
-    if expected in ("idle", "no_open_tool", "busy_mode"):
-        assert authority.steers == []   # never offered to Hermes
-
-
-def test_a_retry_of_a_queued_fallback_is_not_steered(watch, monkeypatch):
-    authority = Authority()
-    live = authority.add("s1")
-    client, _ = _client(watch, monkeypatch, authority)
-    assert _send(client, mode="steer").json()["fallback_reason"] == "idle"   # idle: queued
-    authority.state["s1"] = (5, "running")
-    _open_tool(live, 5)
-    watch._memo.clear()                                                   # e.g. the gateway restarted
-    monkeypatch.setattr(watch, "_admitted_before", lambda *a: True)       # Hermes holds this request id
-    body = _send(client, mode="steer").json()
-    assert body["status"] == "queued" and body["fallback_reason"] == "already_queued"
-    assert authority.steers == [] and len(authority.submits) == 1
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -889,8 +827,8 @@ def test_hermes_own_context_without_a_gateway_answers_503(watch, monkeypatch):
 def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
     """Hermes v0.23's own SessionAuthority and a LOCAL chat made by Hermes's own ``create_local_session`` (as its own
     tests build them), with a stand-in runner: the watch's message is a durable admission carrying the origin line,
-    runs, streams turn.started → turn.done to the long-poll, a steer reaches the running turn without a second
-    admission, a retry is the same admission, and another person is refused."""
+    runs, streams turn.started → turn.done to the long-poll, a legacy steer is queued as a second
+    durable admission, a retry is the same admission, and another person is refused."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from gateway import run
@@ -985,9 +923,12 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
                 time.sleep(0.01)
             steer = _send(client, sid=sid, client_id="watch-msg-0002", text="and one more thing",
                           mode="steer").json()
-            assert steer["status"] == "steered" and steer["execution_generation"] == started["execution_generation"]
-            assert authority.persistence.admissions.find(principal_id="alice", session_id=sid,
-                                                        request_id="hq-watch:watch-msg-0002") is None
+            assert steer["status"] == "queued" and steer["fallback_reason"] == "steer_unavailable"
+            second_row = authority.persistence.admissions.find(principal_id="alice", session_id=sid,
+                                                               request_id="hq-watch:watch-msg-0002")
+            assert second_row is not None and second_row.admission_id == steer["admission_id"]
+            retry = _send(client, sid=sid, client_id="watch-msg-0002", text="and one more thing", mode="steer")
+            assert retry.json()["admission_id"] == second_row.admission_id
 
             gate.set()
             while not any(e["type"] == "turn.done" for e in events) and time.monotonic() < deadline:
@@ -997,11 +938,10 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
             done = next((e for e in events if e["type"] == "turn.done"), None)
             assert done is not None, events
             assert done["admission_id"] == first["admission_id"] and done["status"] == "complete"
-            assert ran == [("hello from the wrist",
-                            "hello from the wrist\n\n[Sent from HQ on Apple Watch \u201cWrist\u201d]")]
+            assert ran[0] == ("hello from the wrist",
+                              "hello from the wrist\n\n[Sent from HQ on Apple Watch \u201cWrist\u201d]")
             assert authority.sessions[sid].event_stream.observers == set() and watch.open_streams() == 0
 
-            watch._memo.clear()                     # as after a restart: Hermes's own idempotency answers
             again = _send(client, sid=sid, origin={"kind": "watch", "name": "Wrist"}).json()
             assert again["admission_id"] == first["admission_id"]
             assert client.get(f"{PREFIX}/sessions/{sid}/events?profile=default&wait=0",
