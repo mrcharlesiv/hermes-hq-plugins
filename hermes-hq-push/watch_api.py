@@ -909,6 +909,19 @@ def open_streams(profile_id=None, sid=None):
         return len(_streams.get((profile_id, sid), ()))
 
 
+def _full(entries, subject):
+    return (sum(entry[0] == subject for entry in entries) < STREAMS_PER_CALLER
+            and len(entries) >= STREAMS_PER_SESSION)
+
+
+def _require_room(key, subject):
+    """429 for a new stream a full chat can't take, while the answer can still be one: a stream registers only once its
+    response has begun. Nothing is reserved, so a caller gone before that leaves nothing behind."""
+    with _streams_lock:
+        if _full(_streams.get(key, ()), subject):
+            raise WatchError("too_many_streams")
+
+
 def _register(key, subject, bridge, stream):
     """Count a new listener: a caller's third on the same chat closes its oldest (a watch that lost its connection
     and reconnected), and a chat takes at most STREAMS_PER_SESSION."""
@@ -916,7 +929,7 @@ def _register(key, subject, bridge, stream):
     with _streams_lock:
         entries = _streams.get(key, [])
         mine = [entry for entry in entries if entry[0] == subject]
-        if len(mine) < STREAMS_PER_CALLER and len(entries) >= STREAMS_PER_SESSION:
+        if _full(entries, subject):
             raise WatchError("too_many_streams")
         while len(mine) >= STREAMS_PER_CALLER:   # replacing one's own oldest never grows the chat's count
             oldest = mine.pop(0)
@@ -1096,6 +1109,7 @@ async def session_events(sid: str, request: Request, profile: str = "", after: s
     wait = min(max(float(wait), 0.0), WAIT_MAX)
     authority, actor, live, sid = await _listen(request, bot or profile, sid)
     if sse:
+        _require_room((authority.profile_id, sid), actor.subject)
         return StreamingResponse(sse_stream(request, authority, actor, live, sid, cursor),
                                  media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})

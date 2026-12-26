@@ -762,6 +762,30 @@ def test_listener_limits_and_supersede(watch):
         loop.close()
 
 
+@pytest.mark.parametrize("accept", ["application/json", "text/event-stream"])
+def test_a_full_chat_answers_429_for_a_poll_and_a_stream(watch, monkeypatch, accept):
+    """The stream's refusal is a real 429 answer, not a response that breaks off after its headers."""
+    authority = Authority()
+    stream = authority.add("s1").event_stream
+    client, _ = _client(watch, monkeypatch, authority)
+    epoch, start = stream.watermark()
+    loop = asyncio.new_event_loop()
+    key = (authority.profile_id, "s1")
+    others = [watch.Bridge(loop) for _ in range(watch.STREAMS_PER_SESSION)]
+    try:
+        for n, bridge in enumerate(others):
+            watch._register(key, f"user{n}", bridge, stream)
+        answer = client.get(f"{PREFIX}/sessions/s1/events?profile=default&wait=0&after={epoch}:{start}",
+                            headers={**ALICE, "Accept": accept})
+        assert answer.status_code == 429 and answer.json()["error"] == "too_many_streams"
+        assert watch.open_streams(*key) == watch.STREAMS_PER_SESSION
+    finally:
+        for bridge in others:
+            watch._unregister(key, bridge, stream)
+        loop.close()
+    assert watch.open_streams() == 0
+
+
 def test_the_observer_never_blocks_or_raises(watch):
     """It runs in the turn's thread under the stream's lock: append, wake, return; past its limit it stops."""
     loop = asyncio.new_event_loop()
