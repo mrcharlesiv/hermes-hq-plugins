@@ -108,18 +108,7 @@ def _table_cols(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _parse_due(due_str: str) -> Optional[datetime]:
-    raw = (due_str or "").strip()
-    if not raw:
-        return None
-    # Plain YYYY-MM-DD dates in tasks.db mean end of workday on the user's clock. [proactivity-080]
-    # Checked first: Python 3.11 also parses a bare date as midnight, which hid this rule.
-    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
-        try:
-            day = datetime.fromisoformat(raw).date()
-            return clock.local_day_at(day, clock.WORK_DAY_END)
-        except ValueError:
-            return None
-    return policy.parse_iso(raw)
+    return policy.parse_iso(due_str)
 
 
 def _rank_task(row: TaskRow, now_utc: datetime) -> tuple[int, float, int, str]:

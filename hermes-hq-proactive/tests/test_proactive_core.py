@@ -10,7 +10,7 @@ import re
 import sqlite3
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -659,9 +659,8 @@ def test_a_quiet_check_calls_no_model_and_leaves_no_log_line(tmp_path):
     assert st.get_last_check()["summary"]
 
 
-def test_limits_are_checked_before_any_draft_is_paid_for(tmp_path):
-    """0.2.0 drafted first and checked the limit after: six items, six model calls, one suggestion."""
-    st = _on(tmp_path, daily_offer_budget=1, scan_recent_chats=False)
+def test_the_page_keeps_to_its_daily_limit_and_no_check_buys_a_draft(tmp_path):
+    st = _on(tmp_path, daily_offer_budget=1, scan_recent_chats=False, finds_go_to="page")
     for idx in range(6):
         st.add_loop(kind="pre_event", title=f"Get ready for meeting number{idx} omega{idx}",
                     due_at=policy.iso_utc(NOW_UTC + timedelta(hours=3 + idx)))
@@ -669,32 +668,21 @@ def test_limits_are_checked_before_any_draft_is_paid_for(tmp_path):
     res = sweep.run_signal_sweep(st, llm=llm, now_utc=NOW_UTC, now_local=NOW_LOCAL)
     shown = [o for o in st.list_offers(status="pending") if o["tier"] >= 1]
     assert len(shown) == 1
-    # Over the limit, a few more are kept quietly for the brief. They cost nothing.
+    # Over the limit, a few more are kept quietly. They cost nothing.
     assert res["kept_quietly"] == res["created_offers"] - 1 <= sweep.MAX_SIGNALS_PER_CHECK - 1
-    assert len(llm.calls) == 1
+    assert llm.calls == []
 
 
-def test_a_draft_does_not_make_a_stale_item_look_fresh(tmp_path):
-    st = _on(tmp_path, scan_recent_chats=False)
-    loop, _ = st.add_loop(kind="waiting_on", title="Waiting on the shelving quote", counterparty="Acme",
-                          detail="Asked on Monday, ref sk-secret-token")
+def test_a_find_does_not_make_a_stale_item_look_fresh(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False, finds_go_to="page")
+    loop, _ = st.add_loop(kind="waiting_on", title="Waiting on the shelving quote", counterparty="Acme")
     stale_since = NOW_UTC - timedelta(days=4)
     _age(st, "loops", loop["id"], "updated_at", stale_since)
-
-    llm = _FakeLlm()
-    res = sweep.run_signal_sweep(st, llm=llm, redact_fn=lambda s: s.replace("sk-secret-token", "[REDACTED]"),
-                                 now_utc=NOW_UTC, now_local=NOW_LOCAL)
-    assert res["created_offers"] == 1
-    assert "sk-secret-token" not in str(llm.calls)
-    after = st.get_loop(loop["id"])
-    assert after["prep_artifact"]
-    # 0.2.0 bumped updated_at here, so the item stopped being stale and was never raised again.
-    assert policy.parse_iso(after["updated_at"]) == stale_since
+    assert sweep.run_signal_sweep(st, now_utc=NOW_UTC, now_local=NOW_LOCAL)["created_offers"] == 1
+    assert policy.parse_iso(st.get_loop(loop["id"])["updated_at"]) == stale_since
     # One live suggestion per item: the next check does not pile a second one on.
-    again = sweep.run_signal_sweep(st, llm=llm, now_utc=NOW_UTC + timedelta(hours=1),
-                                   now_local=NOW_LOCAL + timedelta(hours=1))
-    assert again["created_offers"] == 0
-    assert len(st.list_offers(status="pending")) == 1
+    again = sweep.run_signal_sweep(st, now_utc=NOW_UTC + timedelta(hours=1), now_local=NOW_LOCAL + timedelta(hours=1))
+    assert again["created_offers"] == 0 and len(st.list_offers(status="pending")) == 1
 
 
 def test_a_watched_file_changing_is_noticed_and_a_failing_model_is_survived(tmp_path):
@@ -710,34 +698,170 @@ def test_a_watched_file_changing_is_noticed_and_a_failing_model_is_survived(tmp_
         st.add_watch(kind="git_branch", label="Main branch")
 
 
-def test_the_brief_is_always_current_and_lists_nothing_twice(tmp_path):
+def test_a_change_of_settings_is_logged_in_words(tmp_path):
     st = _on(tmp_path, scan_recent_chats=False)
-    # The Activity list says a change in words, not as enabled=True.
     said = st.list_audit(limit=5)[0]["summary"]
     assert said == "Changed: Proactivity on; reading your recent chats off.", said
-    brief, changed = sweep.refresh_brief(st, now_local=NOW_LOCAL)
-    assert changed is True and brief["highlights"] == [] and "Nothing" in brief["summary"]
-    assert sweep.refresh_brief(st, now_local=NOW_LOCAL)[1] is False
 
-    loop, _ = st.add_loop(kind="pre_event", title="Get ready for the board demo",
-                          due_at=policy.iso_utc(NOW_UTC + timedelta(hours=6)))
-    st.add_loop(kind="commitment", title="Send the signed lease back")
-    # 0.2.0 wrote the brief once a day and never looked again.
-    brief, changed = sweep.refresh_brief(st, now_local=NOW_LOCAL)
-    assert changed is True and len(brief["highlights"]) == 2
-    # In the person's words: no "commitment" or "pre_event", and the first one is named.
-    notes = sorted(h["note"] for h in brief["highlights"])
-    assert notes[1] == "you said you would" and notes[0].startswith("to get ready for, due ")
-    assert "First is “" in brief["summary"]
 
-    sweep.run_signal_sweep(st, now_utc=NOW_UTC, now_local=NOW_LOCAL)
-    brief, _ = sweep.refresh_brief(st, now_local=NOW_LOCAL)
-    # Without a model there is nothing to draft for a date coming up, so no stock checklist.
-    assert all(not of["draft_content"] for of in st.list_offers(status="pending"))
-    assert not st.get_loop(loop["id"]).get("prep_artifact")
-    about_demo = [h for h in brief["highlights"] if "board demo" in h["title"]]
-    assert len(about_demo) == 1 and about_demo[0]["kind"] == "offer"
-    assert loop["id"] not in [h["id"] for h in brief["highlights"]]
+def test_the_open_list_keeps_itself_short_and_true(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False)
+
+    def add(title, *, idle=0.0, due=None, **kw):
+        loop = st.add_loop(kind=kw.pop("kind", "commitment"), title=title,
+                           due_at=policy.iso_utc(NOW_UTC + timedelta(hours=due)) if due is not None else None, **kw)[0]
+        _age(st, "loops", loop["id"], "updated_at", NOW_UTC - timedelta(days=idle))
+        return loop["id"]
+
+    past, yesterday = add("Send the signed lease back", due=-90, idle=4), add("Renew the parking permit", due=-60, idle=3)
+    forgotten, recent = add("Compare garden sheds"), add("Call the dentist about the crown", idle=4)
+    _age(st, "loops", forgotten, "updated_at", NOW_UTC - timedelta(days=11))
+    waitlist = add("Waitlist for the pottery class if a spot opens", kind="waiting_on", idle=20)
+    by_hand = add("Learn the ukulele", idle=90, source_session="dashboard")
+    # The same thing under another name, written before the matcher knew better.
+    twin = add("Zebra placeholder")
+    with st._connect() as conn:
+        conn.execute("UPDATE loops SET title='Give the dentist a call about crown' WHERE id=?", (twin,))
+        conn.commit()
+
+    assert sweep.tidy_loops(st, now_utc=NOW_UTC) == 3
+    why = {i: st.get_loop(i)["resolved_by"] for i in (past, forgotten)}
+    assert why == {past: "elapsed", forgotten: "aged_out"}
+    assert sorted((st.get_loop(recent)["status"], st.get_loop(twin)["status"])) == ["dropped", "open"]
+    assert {st.get_loop(i)["status"] for i in (yesterday, waitlist, by_hand)} == {"open"}
+    assert "Let go of 3 open items" in st.list_audit(limit=1)[0]["summary"]
+    assert sweep.tidy_loops(st, now_utc=NOW_UTC) == 0
+
+    # However much is read, the list stays short, and what is due soon is what stays.
+    for n in range(40):
+        add(f"Quokka{n} ledger{n} walrus{n}", idle=1)
+    soon = add("Pick up the framed print", due=30)
+    sweep.tidy_loops(st, now_utc=NOW_UTC)
+    left = [lp for lp in st.list_loops(status="open", limit=5000) if lp["source_session"] != "dashboard"]
+    assert len(left) == sweep.MAX_OPEN and soon in [lp["id"] for lp in left]
+
+
+def test_an_item_that_matters_again_comes_back_and_yours_stays(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False)
+
+    def read(title, now=NOW_UTC, source="inbox_calendar_scan", done=(), **kw):
+        out = {"suppressed": 0, "loops_captured": 0, "loops_closed": 0}
+        shown = st.list_loops(status="open", limit=50)
+        sweep._apply_scan_answer(st, {"open_loops": [{"title": title, **kw}], "resolved_loop_ids": list(done)},
+                                 shown, out, radar_on=True, trigger="idle_task", now_utc=now, source_session=source)
+        return out["loops_captured"]
+
+    # Overdue when it is first read: it is kept long enough to be told.
+    assert read("Pay the plumber's invoice", due_at="2026-02-24") == 1
+    assert sweep.tidy_loops(st, now_utc=policy.utc_now()) == 0
+    (invoice,) = st.list_loops(status="open")
+
+    # Done is done, however often its mail is read. Next week's one is a new one.
+    st.update_loop(invoice["id"], status="resolved", resolved_by="user")
+    assert read("Pay the plumber's invoice", due_at="2026-02-24") == 0
+    later = policy.iso_utc(policy.utc_now() + timedelta(days=7))
+    assert read("Pay the plumber's invoice", due_at=later) == 1
+    # Let go because nobody mentioned it, then mentioned: it is back.
+    st.drop_loops({st.list_loops(status="open")[0]["id"]: "aged_out"})
+    assert read("Pay the plumber's invoice") == 1
+
+    # Reopened by hand, or added by hand on top of what the scan found: only the user closes it.
+    (row,) = st.list_loops(status="open")
+    st.update_loop(row["id"], status="dropped", resolved_by="elapsed")
+    st.update_loop(row["id"], status="open", due_at=policy.iso_utc(NOW_UTC - timedelta(days=30)))
+    read("Compare garden sheds")
+    st.add_loop(kind="commitment", title="Compare the garden sheds", source_session="dashboard")
+    assert sweep.tidy_loops(st, now_utc=policy.utc_now() + timedelta(days=60)) == 0
+
+    # The flight is cancelled: its item closes, and rebooking it is a new one.
+    flight = st.add_loop(kind="pre_event", title="Flight UA 482 to Denver check in", due_at=later)[0]
+    assert read("Flight UA 482 to Denver was cancelled, rebook", urgent=True, done=[flight["id"]]) == 1
+    assert st.get_loop(flight["id"])["status"] == "resolved"
+
+    # A known item that turns urgent speaks up; a bare date is the end of that day, not its start.
+    door, hermes = _door(tmp_path)
+    known = st.add_loop(kind="commitment", title="Approve the vendor contract")[0]
+    read("Approve the vendor contract", id=known["id"], urgent=True, detail="It now blocks the whole team.")
+    assert st.get_loop(known["id"])["priority"] == 1
+    assert _check(st, door, at=policy.parse_iso(st.get_loop(known["id"])["updated_at"]))["created_offers"] >= 1
+    read("Approve the vendor contract", id=known["id"], urgent=False, detail="Next month is fine.")
+    assert st.get_loop(known["id"])["priority"] == 2
+    assert policy.parse_iso("2026-03-04") == datetime(2026, 3, 4, 23, 0, tzinfo=timezone.utc)
+
+
+def test_the_same_thing_in_other_words_is_one_thing():
+    for a, b in (
+        ("Reply to Acme about the shelving quote", "Acme shelving quote: send a reply"),
+        ("Sign the lease addendum for the warehouse", "Warehouse lease addendum needs a signature from you: sign"),
+        ("Renew the parking permit for the car", "Parking permit: renew it"),
+        ("Submit the weekly timesheet", "The weekly timesheet is due today"),
+        ("Overdue Acme roof repair invoice", "Unpaid Acme roof repair invoice"),
+        ("Replace the kitchen water filter", "Change the kitchen water filter"),
+        ("Enroll Ivy in summer camp", "Register Ivy for summer camp"),
+        ("Compile the team offsite agenda", "Assemble the team offsite agenda"),
+    ):
+        assert policy.same_thing(a, b), (a, b)
+    for a, b in (
+        ("Pay invoice 4411 from Acme", "Pay invoice 4502 from Acme"),
+        ("Send the signed lease back", "Renew the parking permit"),
+        ("Call the dentist about the crown", "Call the plumber about the sink"),
+        ("Sign the permission slip for Ivy's school trip", "Sign the permission slip for Wren's school trip"),
+        ("Book the hotel in Paris", "Book the hotel in Rome"),
+        ("Review the Q3 sales report", "Review the Q4 sales report"),
+        ("Reply to Juno", "Schedule with Juno"),
+        ("Water bill payment for the March rental", "Gas bill payment for the March rental"),
+        ("Juno's invoice for the roof repair", "Wren's invoice for the roof repair"),
+        ("Grace asked for the budget numbers", "Bill asked for the budget numbers"),
+        ("Juno needs the signed lease addendum returned by noon", "Wren needs the signed lease addendum returned by noon"),
+    ):
+        assert not policy.same_thing(a, b), (a, b)
+
+
+def test_the_context_fits_what_this_hermes_hands_over_whole():
+    import types
+    import unittest.mock as mock
+
+    def room(limit):
+        spill = types.SimpleNamespace(get_spill_config=lambda: {"max_chars": limit})
+        with mock.patch.dict(sys.modules, {"agent.hook_output_spill": spill}):
+            return pkg.packet.context_room()
+
+    assert room(100_000) == pkg.packet.MAX_CONTEXT_CHARS
+    assert room(10_000) == room(None) == pkg.packet.MIN_CONTEXT_CHARS < 10_000
+
+
+def test_a_full_day_and_a_full_week_of_meetings_are_all_seen():
+    pre = pkg.prefetch
+    items = [{"title": f"Meeting {d}-{h}", "start": f"2026-06-{10 + d}T{h:02d}:00:00-05:00"} for d in range(5) for h in range(8, 20)]
+    week = pre.parse_events_output(json.dumps({"events": items}), default_date="2026-06-10")
+    assert len(week) == 60
+    snap = pre.PrefetchSnapshot(today_events=tuple(week[:12]), tomorrow_events=tuple(week[12:24]), week_events=tuple(week), sources_ok=("spark:events:week",))
+    assert "Meeting 0-19" in pre.render_for_packet(snap) and "Meeting 1-19" in pre.render_for_packet(snap)
+    assert "Meeting 4-19" in pre.render_for_sweep(snap)
+
+
+def test_when_it_may_interrupt():
+    def ask(**kw):
+        return policy.why_not_now("Acme shelving quote needs an answer", now=NOW_UTC, **kw)
+
+    assert ask() == "" and ask(when=NOW_UTC + timedelta(hours=2)) == ""
+    assert ask(when=NOW_UTC + timedelta(minutes=5)) == "too_late" == ask(when=NOW_UTC - timedelta(hours=1))
+    assert ask(raised=["Acme is waiting for an answer on the shelving quote (Mail, 9:40 AM)"]) == "already_raised"
+    # That it changed is news, once.
+    told = ["Flight to Denver tomorrow"]
+    assert policy.why_not_now("Flight to Denver is cancelled", now=NOW_UTC, raised=told) == ""
+    told.append("Flight to Denver is cancelled")
+    assert policy.why_not_now("Flight to Denver cancelled", now=NOW_UTC, raised=told) == "already_raised"
+    assert not policy.says_change("Payment gateway outage later today", "Payment outage")
+    assert policy.says_change("Dinner with Ada is an hour later tonight", told[0]) and policy.says_change("Pickup is earlier today", told[0])
+    assert ask(last_said=NOW_UTC - timedelta(minutes=20)) == "just_spoke" and ask(last_said=NOW_UTC - timedelta(minutes=70)) == ""
+    assert ask(next_checkin=NOW_UTC + timedelta(minutes=20)) == "checkin_soon"
+    assert ask(next_checkin=NOW_UTC + timedelta(hours=3)) == ""
+    # It waits only when there is time to: the next try is an hour away.
+    spoke = NOW_UTC - timedelta(minutes=20)
+    assert ask(last_said=spoke, when=NOW_UTC + timedelta(minutes=75)) == "" and ask(last_said=spoke, when=NOW_UTC + timedelta(hours=4)) == "just_spoke"
+    soon = NOW_UTC + timedelta(minutes=40)
+    assert ask(next_checkin=soon, when=soon + timedelta(minutes=10)) == "" and ask(next_checkin=soon, when=soon + timedelta(hours=1)) == "checkin_soon"
 
 
 # ── 7. Reading the chats ───────────────────────────────────────────────────────
@@ -1072,9 +1196,21 @@ def _door(tmp_path: Path, **kw):
     return chat.Door(tmp_path / "home", transport=hermes), hermes
 
 
-def _check(st, door, box=None, *, at: datetime = NOW_UTC, trigger: str = "idle_task", llm=None) -> Dict[str, Any]:
-    return sweep.run_signal_sweep(st, llm=llm, inbox=box, door=door, trigger=trigger, now_utc=at,
-                                  now_local=at.astimezone(CHICAGO))
+def packet_loops(st) -> List[Dict[str, Any]]:
+    return list(pkg.packet.build(st, now_utc=NOW_UTC, settings=st.get_settings()).loops)
+
+
+def _check(st, door, box=None, *, at: datetime = NOW_UTC, trigger: str = "idle_task", llm=None,
+           answered: bool = True) -> Dict[str, Any]:
+    """One check. With *answered*, the bot also gets through the turn it was handed, as it nearly always does."""
+    res = sweep.run_signal_sweep(st, llm=llm, inbox=box, door=door, trigger=trigger, now_utc=at,
+                                 now_local=at.astimezone(CHICAGO))
+    if answered and res["said_in_chat"]:
+        with st._connect() as conn:
+            conn.execute("UPDATE hand_offs SET finished_at=? WHERE delivery_id != ''", (policy.iso_utc(at),))
+            conn.commit()
+        st.note_raised([str(o["title"]) for o in st.list_offers_said(now=at) if o["said_at"] == policy.iso_utc(at)], now=at)
+    return res
 
 
 def test_a_find_is_looked_into_and_said_in_the_bots_chat(tmp_path):
@@ -1082,7 +1218,8 @@ def test_a_find_is_looked_into_and_said_in_the_bots_chat(tmp_path):
     door, hermes = _door(tmp_path)
     box, ideas = _fake_inbox()
     lease = _urgent_due(st, "Send the signed lease back", detail="The landlord wants it by email.")
-    _urgent_due(st, "Renew the parking permit")
+    permit = _urgent_due(st, "Renew the parking permit")
+    _age(st, "loops", permit["id"], "updated_at", NOW_UTC - timedelta(hours=1))   # equal otherwise: either could be first
     llm = _FakeLlm()
     res = _check(st, door, box, llm=llm)
 
@@ -1099,19 +1236,19 @@ def test_a_find_is_looked_into_and_said_in_the_bots_chat(tmp_path):
     head, _, body = turn.partition("\n")
     assert head.startswith('[Cronjob "Proactivity" output') and head.endswith("]") and head.count("]") == 1
     assert len(head) < 220 and "[SILENT]" not in head
-    assert "not the user" in head[:400].lower() and chat.is_hand_off(turn)
+    assert "not the user" in head[:400].lower()
     assert re.match(r'^\[Cronjob "([^"\n]{1,160})" output\b[^\]\n]*\][ \t]*(?:\n|$)', turn).group(1) == "Proactivity"
     assert origin.is_relayed_notice(turn) and session_scan._is_relayed_notice(turn)
     m = pkg.turns.parse_marker(turn)
     assert m is not None and m.kind == "nudge"
     ho = st.get_hand_off(m.ref)
     assert ho is not None and "read-only" in ho["context"].lower() and lease["id"] in ho["context"]
-    assert "Looking into 2 urgent things you left open." in body
+    assert "Checking whether these 2 things need you now." in body
     assert "1. Due soon: Send the signed lease back\n" in body and "Renew the parking permit" in body
     assert body.count("Mar 4") == 2 and "Why now" not in body
-    told = chat.hand_off_text(
+    told = chat.nudge_body_text(
         [{"title": "Answer the landlord", "summary": "They are waiting on the lease.", "why": "They wrote twice.",
-          "loop_id": "lp_1"}], {"lp_1": {"due_at": "2026-03-04T23:00:00Z"}}, day_words=lambda iso: "Mar 4")
+          "loop_id": "lp_1"}], {"lp_1": {"due_at": "2026-03-04T23:00:00Z"}}, hand_off_id="n_1", day_words=lambda iso: "Mar 4")
     assert "Answer the landlord (due Mar 4)" in told and "Why now: They wrote twice." in told
     assert "From the chat: The landlord wants it by email." in body and lease["id"] not in body
 
@@ -1135,7 +1272,7 @@ def test_one_find_reads_as_one_thing_and_lookup_can_be_turned_off(tmp_path):
     assert m is not None and m.kind == "nudge"
     ho = st.get_hand_off(m.ref)
     assert ho is not None and "Do not use tools" in ho["context"]
-    assert "Something urgent you left open." in body and "1. " not in body
+    assert "Checking whether this needs you now." in body and "1. " not in body
     assert inbox.describe(st, None, door)["state"] == "chat_tell"
 
 
@@ -1146,11 +1283,32 @@ def test_messages_wait_for_quiet_hours_the_daily_limit_and_a_chat_in_full_flow(t
     # Quiet hours: urgent find is held and said after them. A check the person asked for goes out anyway.
     st = _on(tmp_path / "quiet", scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
-    _urgent_due(st, "Send the signed lease back", at=night)
-    held = _check(st, door, at=night)
+    late = datetime(2026, 3, 5, 13, 30, tzinfo=timezone.utc)      # 7:30 am, half an hour before quiet hours end
+    _urgent_due(st, "Send the signed lease back", at=late)
+    held = _check(st, door, at=late)
     assert held["said_in_chat"] == 0 and held["chat_held"] == "quiet_hours" and held["chat_waiting"] == 1
     assert hermes.turns == {} and "for after quiet hours" in held["summary"]
-    assert _check(st, door, at=morning)["said_in_chat"] == 1 and len(hermes.turns) == 1
+    st.update_settings({"checkin_time": "11:00"})                # no check-in is about to say it instead
+    assert _check(st, door, at=late + timedelta(minutes=35))["said_in_chat"] == 1 and len(hermes.turns) == 1
+    # A find with no open item behind it would be too old by morning, so the check-in has it.
+    heads_up = st.create_offer(category="pre_event", title="The school closes tomorrow", summary="Snow is on its way.", why="Mail",
+                               tier=2, confidence=0.9, urgent=True, now_utc=night, now_local=night.astimezone(CHICAGO))["offer"]
+    st.mark_offer_delivered(heads_up["id"], delivered_to="chat")
+    assert _check(st, door, at=night)["said_in_chat"] == 0 and st.get_offer(heads_up["id"])["delivered_to"] == "checkin"
+    # Unless it is over before the next check-in: then it is said when the night ends.
+    st.update_settings({"checkin_time": "11:00"})
+    early = st.create_offer(category="pre_event", title="The ticket desk closes", summary="At 10 in the morning.", why="Mail", tier=2,
+                            confidence=0.9, urgent=True, until=night + timedelta(hours=11), now_utc=night, now_local=night.astimezone(CHICAGO))["offer"]
+    st.mark_offer_delivered(early["id"], delivered_to="chat")
+    assert _check(st, door, at=night)["said_in_chat"] == 0 and st.get_offer(early["id"])["delivered_to"] == "chat"
+
+    # What came due during the night is not said in the morning: there is nothing left to do about it.
+    st = _on(tmp_path / "gone", scan_recent_chats=False, daily_message_budget=3)
+    door, hermes = _door(tmp_path)
+    _urgent_due(st, "Send the signed lease back", at=night)
+    _check(st, door, at=night)
+    assert _check(st, door, at=morning)["said_in_chat"] == 0 and hermes.turns == {}
+    assert st.list_offers(status="pending") == []
 
     st = _on(tmp_path / "asked", scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
@@ -1165,7 +1323,9 @@ def test_messages_wait_for_quiet_hours_the_daily_limit_and_a_chat_in_full_flow(t
     _urgent_due(st, "Renew the parking permit")
     later = _check(st, door, at=NOW_UTC + timedelta(hours=1), trigger="manual")
     assert later["said_in_chat"] == 0 and later["chat_held"] == "limit" and len(hermes.turns) == 1
-    assert _check(st, door, at=NOW_UTC + timedelta(hours=25))["said_in_chat"] == 1
+    next_day = NOW_UTC + timedelta(hours=25)
+    _urgent_due(st, "Call the dentist about Thursday", at=next_day)
+    assert _check(st, door, at=next_day)["said_in_chat"] == 1
 
     # The person is talking to the bot right now: it waits for the next check.
     db = tmp_path / "state.db"
@@ -1186,7 +1346,7 @@ def test_a_message_carries_three_finds_at_most_and_a_hand_off_hermes_refuses_is_
     door, hermes = _door(tmp_path, takes=False)
     for title in ("Send the signed lease back", "Renew the parking permit", "Call the dentist about Thursday",
                   "Book the car in for its service"):
-        _urgent_due(st, title)
+        _urgent_due(st, title, hours=3)
     first = _check(st, door)
     assert first["created_offers"] == 4 and first["said_in_chat"] == 0 and first["chat_held"] == "refused"
     assert all(o["said_at"] is None for o in st.list_offers(status="pending"))
@@ -1195,7 +1355,7 @@ def test_a_message_carries_three_finds_at_most_and_a_hand_off_hermes_refuses_is_
     second = _check(st, door, at=NOW_UTC + timedelta(hours=1))
     assert second["said_in_chat"] == 3 and second["chat_waiting"] == 1
     (turn,) = hermes.turns.values()
-    assert "Looking into 3 urgent things" in turn and "4. " not in turn
+    assert "these 3 things" in turn and "4. " not in turn
     third = _check(st, door, at=NOW_UTC + timedelta(hours=2))
     assert third["said_in_chat"] == 1 and len(hermes.turns) == 2
 
@@ -1206,32 +1366,310 @@ def test_a_message_carries_three_finds_at_most_and_a_hand_off_hermes_refuses_is_
     assert _check(st2, door2)["chat_held"] == "not_running"
 
 
-def test_the_same_item_is_brought_up_twice_at_most(tmp_path):
+def test_an_interruption_comes_once_and_never_about_a_passed_date(tmp_path):
     st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
     loop = _urgent_due(st, "Send the signed lease back")
+    _age(st, "loops", loop["id"], "updated_at", NOW_UTC)
     assert _check(st, door)["said_in_chat"] == 1
-    # Nobody answers; days later it is past its date and comes up once more.
-    day4 = NOW_UTC + timedelta(days=4)
-    assert _check(st, door, at=day4)["said_in_chat"] == 1 and st.times_said(loop["id"]) == 2
-    # A third time would be nagging: it stays on the page and in the brief.
-    day8 = NOW_UTC + timedelta(days=8)
-    res = _check(st, door, at=day8)
-    assert res["said_in_chat"] == 0 and len(hermes.turns) == 2
-    assert [o["delivered_to"] for o in st.list_offers(status="pending")] == ["page"]
+    # Nobody answers and the date goes by: the next check-in may mention it, a nudge does not.
+    for hours in (1, 4, 24):
+        assert _check(st, door, at=NOW_UTC + timedelta(hours=hours))["said_in_chat"] == 0
+    assert len(hermes.turns) == 1 and st.get_loop(loop["id"])["status"] == "open"
+    # Once every check-in had its chance (a weekend included), the item itself is let go.
+    _check(st, door, at=NOW_UTC + timedelta(hours=84))
+    assert st.get_loop(loop["id"])["resolved_by"] == "elapsed" and len(hermes.turns) == 1
 
 
-def test_a_second_mention_is_a_new_message_even_in_the_same_words(tmp_path):
+def test_a_nudge_waits_its_turn_and_skips_what_was_already_said(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=5)
+    door, hermes = _door(tmp_path)
+    st.note_raised(["Good morning.", "The lease is waiting for your signature: send it back signed (Mail, 7:10 AM)"], now=NOW_UTC)
+    _urgent_due(st, "Send the signed lease back", hours=2.5)
+    _urgent_due(st, "Renew the parking permit", hours=2.5)
+    held = _check(st, door, at=NOW_UTC + timedelta(minutes=10))
+    assert held["said_in_chat"] == 0 and held["chat_held"] == "just_spoke" and held["chat_waiting"] == 1
+    assert _check(st, door, at=NOW_UTC + timedelta(minutes=70))["said_in_chat"] == 1
+    (turn,) = hermes.turns.values()
+    assert "parking permit" in turn and "lease" not in turn
+
+    # A check-in is about to start: it will read the item itself.
+    st = _on(tmp_path / "soon", scan_recent_chats=False, midday_checkin=True, midday_time="14:30")
+    door, hermes = _door(tmp_path)
+    _urgent_due(st, "Renew the parking permit")
+    assert _check(st, door)["chat_held"] == "checkin_soon" and hermes.turns == {}
+
+
+def test_what_cannot_wait_is_not_held_back_by_what_can(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=5)
+    door, hermes = _door(tmp_path)
+    st.note_raised(["Good morning."], now=NOW_UTC - timedelta(minutes=10))
+    _urgent_due(st, "Reply to Juno about the catering menu", hours=2.9)
+    assert _check(st, door)["chat_held"] == "just_spoke"
+    _urgent_due(st, "Send Wren the signed lease", hours=1.2)
+    assert _check(st, door)["said_in_chat"] == 2   # one message, the lease on top
+    (turn,) = hermes.turns.values()
+    assert turn.index("signed lease") < turn.index("catering menu")
+
+
+def test_a_watched_deadline_is_said_in_time_or_not_at_all(tmp_path):
+    for n, (minutes, said) in enumerate(((70, 1), (170, 0), (15, 0))):
+        st = _on(tmp_path / str(n), scan_recent_chats=False, daily_message_budget=5)
+        door, hermes = _door(tmp_path)
+        st.note_raised(["Good morning."], now=NOW_UTC - timedelta(minutes=10))
+        st.add_watch(kind="deadline", label="Grant portal closes", target=policy.iso_utc(NOW_UTC + timedelta(minutes=minutes)))
+        assert _check(st, door)["said_in_chat"] == said, minutes
+        # Past the last useful moment it is dropped, not posted late.
+        assert _check(st, door, at=NOW_UTC + timedelta(minutes=max(60, minutes - 10)))["said_in_chat"] == 0, minutes
+
+
+def test_what_changed_is_let_through_while_the_first_find_still_waits_for_an_answer(tmp_path):
+    st = _on(tmp_path)
+
+    def find(title):
+        return st.create_offer(category="pre_event", title=title, summary="From mail.", why="Mail.", suggested_action="Look.",
+                               tier=2, confidence=0.9, urgent=True, now_utc=NOW_UTC)
+
+    first = find("Flight UA12 to Denver delayed")
+    st.mark_offers_said([first["offer"]["id"]], delivery_id="d1", now=NOW_UTC)
+    assert find("Flight UA12 to Denver is delayed")["ok"] is False
+    assert find("Flight UA12 to Denver cancelled")["ok"] is True
+
+
+def test_events_saved_as_urgent_by_an_older_version_are_urgent_no_more(tmp_path):
+    st = _on(tmp_path)
+    old = st.add_loop(kind="pre_event", title="Weekly team meeting", priority=1)[0]["id"]
+    mine = st.add_loop(kind="pre_event", title="Pack for the ferry", priority=1, source_session="dashboard")[0]["id"]
+    with st._connect() as conn:
+        conn.execute("DELETE FROM meta WHERE key='migrated_0_9'")
+        conn.commit()
+    pkg.store._SCHEMA_READY.clear()
+    assert st.get_loop(old)["priority"] == 2 and st.get_loop(mine)["priority"] == 1
+    new = st.add_loop(kind="pre_event", title="Board the last train", priority=1)[0]["id"]
+    pkg.store._SCHEMA_READY.clear()
+    assert st.get_loop(new)["priority"] == 1   # once only
+
+
+def test_the_date_outlives_the_copy_that_had_it(tmp_path):
+    st = _on(tmp_path)
+    due = policy.iso_utc(NOW_UTC + timedelta(days=6))
+    later = st.add_loop(kind="commitment", title="Walrus placeholder", due_at=policy.iso_utc(NOW_UTC + timedelta(days=9)))[0]["id"]
+    for n in range(4):
+        st.add_loop(kind="pre_event", title=f"Zebra{n} walrus{n} day", due_at=policy.iso_utc(NOW_UTC + timedelta(days=n + 1)))
+    dated = st.add_loop(kind="commitment", title="Sign the warehouse lease addendum", due_at=due)[0]["id"]
+    fresh = st.add_loop(kind="commitment", title="Zebra placeholder")[0]["id"]
+    with st._connect() as conn:
+        conn.execute("UPDATE loops SET title='Warehouse lease addendum: sign it' WHERE id=?", (fresh,))
+        conn.execute("UPDATE loops SET title='The warehouse lease addendum to sign' WHERE id=?", (later,))
+        conn.commit()
+    sweep.tidy_loops(st, now_utc=NOW_UTC)
+    assert st.get_loop(later)["status"] == "dropped"
+    assert st.get_loop(dated)["status"] == "dropped" and st.get_loop(fresh)["due_at"] == due
+
+
+def _nudge_hooks(tmp_path, monkeypatch, **settings):
+    """The hooks around one nudge turn that Hermes accepted, on a clock that stands at NOW_UTC."""
+    monkeypatch.setattr(policy, "utc_now", lambda: NOW_UTC)
+    db = tmp_path / "state.db"
+    _chat(_state_db(db), "botchat", [("user", "Morning", NOW_UTC - timedelta(hours=5))], title="Bot Chat")
+    ctx = _FakeCtx(tmp_path / "data")
+    pkg.register(ctx)
+    st = ProactiveStore(data_dir=tmp_path / "data", sync_hermes_config=False, state_db_path=db)
+    st.update_settings({"enabled": True, "scan_recent_chats": False, "daily_message_budget": 2, **settings})
+    monkeypatch.setattr(ProactiveStore, "resolve_state_db_path", lambda self: db)
+    door, hermes = _door(tmp_path)
+    loop = _urgent_due(st, "Renew the parking permit")
+    assert _check(st, door, answered=False)["said_in_chat"] == 1
+    (turn,) = hermes.turns.values()
+    return st, door, hermes, loop, turn, ctx.hooks["pre_llm_call"][0], ctx.hooks["post_llm_call"][0]
+
+
+def test_a_nudge_that_finds_nothing_to_say_costs_nothing(tmp_path, monkeypatch):
+    st, door, hermes, loop, turn, pre, post = _nudge_hooks(tmp_path, monkeypatch)
+    st.note_raised(["**The boiler inspection is overdue.** Call the office."], now=NOW_UTC - timedelta(hours=6))
+    told = pre(user_message=turn, session_id="botchat", turn_id="t1", platform="desktop")["context"]
+    assert "exactly [SILENT]" in told and loop["id"] in told
+    assert "Already told the user" in told and "The boiler inspection is overdue" in told
+    assert st.nudge_budget(now=NOW_UTC, settings=st.get_settings())["used"] == 1
+    post(user_message=turn, session_id="botchat", turn_id="t1", assistant_response="[SILENT]")
+    assert st.nudge_budget(now=NOW_UTC, settings=st.get_settings())["used"] == 0
+    assert len(st.recently_raised(now=NOW_UTC)) == 1 and st.list_offers_said(now=NOW_UTC) == []
+    # It looked and there was nothing in it, so it does not look again an hour later.
+    assert _check(st, door, at=NOW_UTC + timedelta(hours=1))["said_in_chat"] == 0
+
+
+def test_a_watched_deadline_is_still_a_deadline_after_a_failed_try(tmp_path):
     st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
-    # Already past its date, so the find body reads the same both times, with a fresh hand-off id.
-    loop = st.add_loop(kind="commitment", title="Send the signed lease back",
-                       due_at=policy.iso_utc(NOW_UTC - timedelta(days=2)))[0]
-    assert _check(st, door)["said_in_chat"] == 1
-    assert _check(st, door, at=NOW_UTC + timedelta(days=4))["said_in_chat"] == 1
-    first, second = hermes.turns.values()
-    assert first.partition("\n")[2] == second.partition("\n")[2]
-    assert len(hermes.turns) == 2 and st.times_said(loop["id"]) == 2
+    find = st.create_offer(category="pre_event", title="The bank holds the line until 1 PM", summary="Call them back before then.",
+                           why="Mail", tier=2, confidence=0.9, urgent=True, until=NOW_UTC + timedelta(minutes=40),
+                           now_utc=NOW_UTC, now_local=NOW_LOCAL)["offer"]
+    st.mark_offer_delivered(find["id"], delivered_to="chat")
+    assert _check(st, door, answered=False)["said_in_chat"] == 1          # handed over, and the turn never finished
+    assert _check(st, door, at=NOW_UTC + timedelta(minutes=45))["said_in_chat"] == 0 and len(hermes.turns) == 1
+
+
+def test_a_date_that_moves_up_to_today_is_news(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
+    door, hermes = _door(tmp_path)
+    slides, permit = (st.add_loop(kind="commitment", title=t, due_at=policy.iso_utc(NOW_UTC + timedelta(days=2)))[0]
+                      for t in ("Send the slides to Ada", "Renew the parking permit"))
+    st.note_raised(["**Send the slides to Ada** by Friday.", "**Renew the parking permit** by Friday."], now=NOW_UTC - timedelta(hours=6))
+    st.update_loop(slides["id"], due_at=policy.iso_utc(NOW_UTC + timedelta(hours=2)), detail="Ada moved it up to 4 PM today.")
+    st.update_loop(permit["id"], due_at=policy.iso_utc(NOW_UTC + timedelta(days=2, hours=1)))   # the same day still
+    assert st.get_loop(permit["id"])["moved_up_at"] is None
+    assert _check(st, door)["said_in_chat"] == 1 and "slides to Ada" in "".join(hermes.turns.values())
+
+    # Also when it was a nudge that said it.
+    st.add_loop(kind="commitment", title="Approve the roofer's quote", priority=1, due_at=policy.iso_utc(NOW_UTC + timedelta(hours=22)))
+    assert _check(st, door, at=NOW_UTC + timedelta(hours=2))["said_in_chat"] == 1
+    st.add_loop(kind="commitment", title="Approve the roofer's quote", due_at=policy.iso_utc(NOW_UTC + timedelta(hours=6)))
+    assert _check(st, door, at=NOW_UTC + timedelta(hours=4))["said_in_chat"] == 1
+
+
+def test_what_just_came_in_as_urgent_speaks_up_before_its_date(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
+    door, hermes = _door(tmp_path)
+    st.add_loop(kind="commitment", title="Renew the parking permit", due_at=policy.iso_utc(NOW_UTC + timedelta(hours=20)))
+    assert _check(st, door)["said_in_chat"] == 0
+    st.add_loop(kind="follow_up", title="Approve the roofer's quote", detail="They give the slot away tonight.", priority=1,
+                due_at=policy.iso_utc(NOW_UTC + timedelta(hours=20)))
+    assert _check(st, door)["said_in_chat"] == 1 and "roofer" in "".join(hermes.turns.values())
+
+
+def test_a_check_in_that_is_tried_again_says_the_urgent_things_itself(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
+    door, hermes = _door(tmp_path)
+    find = st.create_offer(category="pre_event", title="The bank holds the line", summary="Call them back before then.", why="Mail",
+                           tier=2, confidence=0.9, urgent=True, now_utc=NOW_UTC, now_local=NOW_LOCAL)["offer"]
+    st.mark_offer_delivered(find["id"], delivered_to="chat")
+    ck = st.open_checkin(slot="morning", local_date="2026-03-04", now=NOW_UTC - timedelta(minutes=50))
+    st.finish_checkin(ck["id"], outcome="timed_out", now=NOW_UTC - timedelta(minutes=40))
+    _urgent_due(st, "Send the signed lease back")
+    res = _check(st, door)
+    assert res["morning_retried"] and res["said_in_chat"] == 0 and len(hermes.turns) == 1
+    assert st.get_offer(find["id"])["delivered_to"] == "checkin"
+
+
+def test_a_watch_follows_its_event_and_ends_when_it_is_cancelled(tmp_path):
+    watches, clinic = pkg.watches, "Clinic visit with Dr Lin"
+
+    def diary(name):
+        st = _on(tmp_path / name, scan_recent_chats=False)
+
+        def see(*events, source="calendar_prefetch", now=NOW_UTC):
+            """What is watched after one read of the calendar (or of a mail)."""
+            found = [w for title, at in events for w in watches.extract_from_text(
+                title, now_utc=now, source=source, date_iso=at[:10], hour=int(at[11:13]), minute=int(at[14:16]))]
+            assert len(found) == len(events)
+            watches.sync_auto_watches(st, found, now_utc=now)
+            return watched()
+
+        def chat_says(at, done=(), **kw):
+            out = {"suppressed": 0, "loops_captured": 0, "loops_closed": 0}
+            rows = [{"kind": "event_logistics", "label": clinic, "event_at": at, **kw}] if at else []
+            sweep._apply_scan_answer(st, {"resolved_loop_ids": list(done), "watches": rows}, sweep._open_items(st), out,
+                                     radar_on=True, trigger="idle_task", now_utc=NOW_UTC)
+            return watched()
+
+        def watched():
+            return sorted(pkg.clock.to_local(policy.parse_iso(w["condition"]["event_at"])).strftime("%d %H:%M") for w in st.list_watches())
+
+        return st, see, chat_says
+
+    # The calendar moves it. Later the same morning the warning stands; on another day it is given again.
+    st, see, chat_says = diary("moves")
+    assert see((clinic, "2026-03-05 08:30")) == ["05 08:30"]
+    watches.mark_milestone_fired(st, st.list_watches()[0]["id"], "night_before")
+    assert see((clinic, "2026-03-05 09:15")) == ["05 09:15"]
+    assert st.list_watches()[0]["condition"]["milestones_fired"] == ["night_before"]
+    talk = ("Team conference downtown", "2026-03-05 09:15")          # something else takes its old place
+    assert see((clinic, "2026-03-06 08:30"), talk) == ["05 09:15", "06 08:30"]
+    assert all(w["condition"]["milestones_fired"] == [] for w in st.list_watches())
+
+    # A chat saw it first, then the calendar moves it. Another trip of that name moves nothing.
+    st, see, chat_says = diary("chat")
+    assert chat_says("2026-03-05T08:30") == ["05 08:30"] == see((clinic, "2026-03-05 08:30")) == chat_says("2026-03-19T08:30")
+    assert see((clinic, "2026-03-06 08:30")) == ["06 08:30"]
+    # Named by the chat, it moves, also while the calendar still has the old time.
+    assert chat_says("2026-03-07T10:00", id=st.list_watches()[0]["id"]) == ["07 10:00"] == see((clinic, "2026-03-06 08:30"))
+
+    # Something to do about it is an item, also when the model tags it with the watch.
+    sweep._apply_scan_answer(st, {"open_loops": [{"id": st.list_watches()[0]["id"], "title": "Upload the insurance card for the visit"}]},
+                             sweep._open_items(st), {"suppressed": 0, "loops_captured": 0, "loops_closed": 0},
+                             radar_on=True, trigger="idle_task", now_utc=NOW_UTC)
+    assert [lp["title"] for lp in st.list_loops(status="open")] == ["Upload the insurance card for the visit"]
+
+    # Cancelled: gone for good, though the calendar still has it. Booked again, it is watched again.
+    _age(st, "watches", st.list_watches()[0]["id"], "created_at", NOW_UTC - timedelta(days=20))
+    assert chat_says("", done=[st.list_watches()[0]["id"]]) == [] == see((clinic, "2026-03-06 08:30"))
+    assert see((clinic, "2026-03-06 15:00")) == ["06 15:00"]
+
+    # Something of every day is one watch, warned about once.
+    st, see, chat_says = diary("daily")
+    week = [("Drive to school", f"2026-03-{d:02d} 08:30") for d in range(5, 11)]
+    assert [see(*week[n:], now=NOW_UTC + timedelta(days=n)) for n in range(3)] == [["05 08:30"], [], []]
+
+
+def test_an_early_look_that_said_nothing_looks_again_near_the_date(tmp_path):
+    st = _on(tmp_path, scan_recent_chats=False, daily_message_budget=3)
+    door, hermes = _door(tmp_path)
+    st.add_loop(kind="commitment", title="Send the signed contract to Juno", priority=1, due_at=policy.iso_utc(NOW_UTC + timedelta(hours=6)))
+    assert _check(st, door, answered=False)["said_in_chat"] == 1
+    (offer,) = st.list_offers_said(now=NOW_UTC)
+    st.take_back_nudge(offer["chat_delivery_id"], answered=True, now=NOW_UTC)
+    said = [_check(st, door, at=NOW_UTC + timedelta(hours=h, minutes=5))["said_in_chat"] for h in (1, 2, 3)]
+    assert said == [0, 0, 1]
+
+
+def test_a_nudge_that_was_said_is_remembered(tmp_path, monkeypatch):
+    st, door, hermes, loop, turn, pre, post = _nudge_hooks(tmp_path, monkeypatch)
+    pre(user_message=turn, session_id="botchat", turn_id="t1", platform="desktop")
+    post(user_message=turn, session_id="botchat", turn_id="t1",
+         assistant_response="Your parking permit runs out at 4 PM today. Shall I fill in the renewal form?")
+    (entry,) = st.recently_raised(now=NOW_UTC)
+    assert any("parking permit runs out" in ln for ln in entry["lines"])
+    assert st.why_not_now("Parking permit renewal", now=NOW_UTC, paced=False) == "already_raised"
+    assert st.nudge_budget(now=NOW_UTC, settings=st.get_settings())["used"] == 1
+
+
+def test_a_nudge_whose_turn_failed_is_taken_back_and_a_late_one_stays_silent(tmp_path, monkeypatch):
+    st, door, hermes, loop, turn, pre, post = _nudge_hooks(tmp_path, monkeypatch)
+    # Hermes took it, the model failed, and no reply ever came.
+    assert st.take_back_failed_nudges(now=NOW_UTC + timedelta(minutes=10)) == 0
+    assert _check(st, door, at=NOW_UTC + timedelta(minutes=40))["said_in_chat"] == 1 and len(hermes.turns) == 2
+    assert st.nudge_budget(now=NOW_UTC, settings=st.get_settings())["used"] == 1
+    # The first one turns up after all: it is out of date, and the reply is silent.
+    late = pre(user_message=turn, session_id="botchat", turn_id="t9", platform="desktop")["context"]
+    assert "out of date" in late and "[SILENT]" in late
+    post(user_message=turn, session_id="botchat", turn_id="t9", assistant_response="[SILENT]")
+    assert st.nudge_budget(now=NOW_UTC, settings=st.get_settings())["used"] == 1   # the second one still counts
+
+
+@pytest.mark.parametrize("reply", ["[silent]", "`[SILENT]`", "**[SILENT]**.", "NO_REPLY", ""])
+def test_silence_is_silence_however_it_is_written(tmp_path, monkeypatch, reply):
+    st, door, hermes, loop, turn, pre, post = _nudge_hooks(tmp_path, monkeypatch)
+    pre(user_message=turn, session_id="botchat", turn_id="t1", platform="desktop")
+    post(user_message=turn, session_id="botchat", turn_id="t1", assistant_response=reply)
+    assert st.nudge_budget(now=NOW_UTC, settings=st.get_settings())["used"] == 0 and st.recently_raised(now=NOW_UTC) == []
+
+
+def test_a_nudge_says_when_the_user_was_last_in_the_chat_it_came_from(tmp_path, monkeypatch):
+    monkeypatch.setattr(policy, "utc_now", lambda: NOW_UTC)
+    monkeypatch.setattr(pkg.clock, "zone", lambda: CHICAGO)
+    (tmp_path / "profiles" / "ivy").mkdir(parents=True)
+    _chat(_state_db(tmp_path / "profiles" / "ivy" / "state.db"), "c1",
+          [("user", "Please take the milk off the order", NOW_UTC - timedelta(minutes=30)), ("assistant", "Done.", NOW_UTC - timedelta(minutes=29))])
+    offer = {"title": "Pick up the order", "summary": "Ready at 3 PM.", "loop_id": "lp_1"}
+
+    def body(detail, source="teammate_scan"):
+        return chat.nudge_body_text([offer], {"lp_1": {"detail": detail, "source_session": source}}, hand_off_id="n_1", home=tmp_path)
+
+    at = (NOW_UTC - timedelta(minutes=30)).astimezone(CHICAGO).strftime("%a %b %d %H:%M")
+    assert f"The user last wrote to @ivy on {at}." in body("@ivy placed the order.")
+    assert "last wrote" not in body("@wren placed the order.")
+    assert "last wrote" not in body("Dana (dana@ivy.example.com) placed the order.")
+    assert "last wrote" not in body("@ivy placed the order.", source="chat_scan")
 
 
 def test_a_hand_off_in_doubt_goes_again_as_it_was_and_a_failed_one_is_not_counted(tmp_path):
@@ -1243,7 +1681,7 @@ def test_a_hand_off_in_doubt_goes_again_as_it_was_and_a_failed_one_is_not_counte
     _urgent_due(st, "Send the signed lease back")
     assert _check(st, door)["chat_held"] == "refused" and len(hermes.turns) == 1
     hermes.lost_reply = False
-    _urgent_due(st, "Renew the parking permit")
+    _urgent_due(st, "Renew the parking permit", hours=3)
     again = _check(st, door, at=NOW_UTC + timedelta(hours=1))
     assert again["said_in_chat"] == 1 and again["chat_waiting"] == 1 and len(hermes.turns) == 1
     last = _check(st, door, at=NOW_UTC + timedelta(hours=2))
@@ -1255,11 +1693,80 @@ def test_a_hand_off_in_doubt_goes_again_as_it_was_and_a_failed_one_is_not_counte
     st = _on(tmp_path / "failed", scan_recent_chats=False, daily_message_budget=3)
     door, hermes = _door(tmp_path)
     hermes.fail_next = True
-    loop = _urgent_due(st, "Send the signed lease back")
+    _urgent_due(st, "Send the signed lease back")
     failed = _check(st, door)
-    assert failed["said_in_chat"] == 0 and failed["chat_held"] == "failed" and st.times_said(loop["id"]) == 0
+    assert failed["said_in_chat"] == 0 and failed["chat_held"] == "failed"
     assert st.count_chat_messages(hours=24, now=NOW_UTC) == 0
     assert _check(st, door, at=NOW_UTC + timedelta(hours=1))["said_in_chat"] == 1 and len(hermes.turns) == 1
+
+
+def test_a_retried_nudge_is_fresh_again_and_one_that_ran_is_not_sent_twice(tmp_path, monkeypatch):
+    clock_now = [NOW_UTC]
+    monkeypatch.setattr(policy, "utc_now", lambda: clock_now[0])
+    ctx = _FakeCtx(tmp_path / "data")
+    pkg.register(ctx)
+    st = ProactiveStore(data_dir=tmp_path / "data", sync_hermes_config=False)
+    st.update_settings({"enabled": True, "scan_recent_chats": False, "daily_message_budget": 2})
+    door, hermes = _door(tmp_path)
+    hermes.lost_reply = True
+    _urgent_due(st, "Renew the parking permit", hours=2.9)
+    assert _check(st, door)["chat_held"] == "refused"
+    (turn,) = hermes.turns.values()
+    hand_off = json.loads(st.get_meta(chat.META_ATTEMPT))["hand_off_id"]
+
+    # An hour later it goes again: the bot is told to look, not that it is out of date.
+    hermes.lost_reply, clock_now[0] = False, NOW_UTC + timedelta(minutes=61)
+    assert _check(st, door, at=clock_now[0], answered=False)["said_in_chat"] == 1
+    told = ctx.hooks["pre_llm_call"][0](user_message=turn, session_id="botchat", turn_id="t1", platform="desktop")
+    assert "nudge is out of date" not in told["context"] and "FIRST decide" in told["context"]
+
+    # Only the receipt was lost and the bot already looked: nothing is sent or counted.
+    st = _on(tmp_path / "ran", scan_recent_chats=False, daily_message_budget=2)
+    door, hermes = _door(tmp_path)
+    hermes.lost_reply = True
+    _urgent_due(st, "Renew the parking permit", hours=2.9)
+    _check(st, door)
+    st.finish_hand_off(json.loads(st.get_meta(chat.META_ATTEMPT))["hand_off_id"], now=NOW_UTC)
+    hermes.lost_reply = False
+    assert _check(st, door, at=NOW_UTC + timedelta(hours=1))["said_in_chat"] == 0
+    assert st.nudge_budget(now=NOW_UTC, settings=st.get_settings())["used"] == 0 and not st.get_meta(chat.META_ATTEMPT)
+
+
+def test_a_watched_date_is_not_lost_to_a_failed_turn_or_a_spent_allowance(tmp_path, monkeypatch):
+    def watching(name, hours, **settings):
+        st = _on(tmp_path / name, scan_recent_chats=False, **settings)
+        st.add_watch(kind="deadline", label="Grant application",
+                     condition={"at": policy.iso_utc(NOW_UTC + timedelta(hours=hours))})
+        return st, *_door(tmp_path)
+
+    st, door, hermes = watching("failed", 2.9)
+    assert _check(st, door, answered=False)["said_in_chat"] == 1          # and the turn never finishes
+    assert _check(st, door, at=NOW_UTC + timedelta(hours=1))["said_in_chat"] == 1
+
+    st, door, hermes = watching("spent", 2.9, daily_message_budget=0, midday_checkin=True, midday_time="16:00")
+    assert _check(st, door)["chat_held"] == "limit" and hermes.turns == {}
+    assert [o["title"] for o in st.list_offers_for_checkin()] == ["Coming up: Grant application"]
+
+    # Later today with no check-in before it: it waits for its last three hours, then speaks.
+    st, door, hermes = watching("today", 6)
+    assert _check(st, door)["created_offers"] == 0
+    assert _check(st, door, at=NOW_UTC + timedelta(hours=4))["said_in_chat"] == 1
+    # Once it has gone by, it is never brought up again.
+    monkeypatch.setattr(policy, "utc_now", lambda: NOW_UTC)
+    st, door, hermes = watching("gone", 0.1)
+    for hours in (0, 5, 72, 168):
+        assert _check(st, door, at=NOW_UTC + timedelta(hours=hours))["created_offers"] == 0
+
+
+def test_a_busy_week_does_not_hide_what_has_gone_quiet(tmp_path):
+    st = _on(tmp_path)
+    for n in range(12):
+        st.add_loop(kind="commitment", title=f"Quokka{n} ledger{n} walrus{n}",
+                    due_at=policy.iso_utc(NOW_UTC + timedelta(days=1 + n)))
+    refund = st.add_loop(kind="waiting_on", title="Refund for the lamp")[0]
+    _age(st, "loops", refund["id"], "updated_at", NOW_UTC - timedelta(days=5))
+    shown = packet_loops(st)
+    assert len(shown) == 10 and shown[3]["id"] == refund["id"]   # not last: a full packet loses its last lines
 
 
 def test_finds_waiting_for_the_chat_follow_a_change_of_setting(tmp_path):
@@ -1285,7 +1792,7 @@ def test_the_turn_handed_to_the_bot_only_reads(tmp_path):
     store = ProactiveStore(data_dir=tmp_path / "p", sync_hermes_config=False)
     store.update_settings({"enabled": True})
     pre_llm, pre_tool = ctx.hooks["pre_llm_call"][0], ctx.hooks["pre_tool_call"][0]
-    turn = chat.hand_off_text([{"title": "Send the signed lease back", "summary": "Due today."}], {})
+    turn = chat.nudge_body_text([{"title": "Send the signed lease back", "summary": "Due today."}], {}, hand_off_id="n_compat")
 
     # Our hand-off gets ephemeral read-only nudge instructions via pre_llm_call, and its tools are fenced.
     injected = pre_llm(user_message=turn, session_id="botchat", turn_id="t1", platform="desktop")
@@ -1354,12 +1861,12 @@ def test_where_a_find_goes_is_the_persons_pick_with_a_fallback(tmp_path):
         assert offer["delivered_to"] == goes_to, label
     assert "cannot post to the bot's chat" in inbox.describe(_on(tmp_path / "said", scan_recent_chats=False), box, no_door)["note"]
 
-    # Non-urgent finds (>3h away) queue cleanly for the next check-in instead of nagging in chat.
+    # What is not urgent (>3 h away) waits for the next check-in instead of nagging in chat.
     st_q = _on(tmp_path / "checkin_queue", scan_recent_chats=False)
     _due_soon(st_q, "Send the signed lease back later")
     _check(st_q, door, box)
-    (queued,) = st_q.list_offers(status="pending")
-    assert queued["delivered_to"] == "checkin"
+    # The check-in reads the open list itself, so nothing is queued or said twice.
+    assert st_q.list_offers(status="pending") == [] and len(packet_loops(st_q)) == 1
 
     st = _on(tmp_path / "checked")
     with pytest.raises(ValueError):
@@ -1634,6 +2141,7 @@ def test_the_pages_routes_end_to_end(tmp_path, monkeypatch):
 
     on = client.patch("/api/settings", json={"enabled": True, "autonomy_mode": "prep", "brief_hour": 7})
     assert on.status_code == 200 and on.json()["settings"]["enabled"] is True
+    _wait_for_check(client)   # turning it on started one of its own; let it end before there is anything to find
     # Turning it on makes the morning check-in and default silent night-before look; the page says so.
     assert sorted(job["schedule"]["expr"] for job in cron.jobs.values()) == ["0 7 * * *", "30 20 * * *"]
     assert on.json()["status"]["brief_job"] == "on"
@@ -1676,9 +2184,9 @@ def test_the_pages_routes_end_to_end(tmp_path, monkeypatch):
 
     # Answering, on the page, something the bot said in its chat: "It Helped" leaves the item
     # open (it is about the message); "Not Helpful" means do not bring it up again.
-    for action, loop_status in (("accept", "open"), ("dismiss", "dropped")):
-        item = store.add_loop(kind="commitment", title=f"Renew the parking permit ({action})")[0]
-        find = store.create_offer(category="next_step", title=f"Parking permit ({action})", summary="It runs out soon.",
+    for action, loop_status, thing in (("accept", "open", "Renew the parking permit"), ("dismiss", "dropped", "Descale the kettle")):
+        item = store.add_loop(kind="commitment", title=thing)[0]
+        find = store.create_offer(category="next_step", title=thing, summary="It runs out soon.",
                                   tier=1, confidence=0.95, loop_id=item["id"], trigger="test")
         assert find["ok"], find
         store.mark_offer_delivered(find["offer"]["id"], delivered_to="chat")
@@ -1707,7 +2215,8 @@ def test_one_version_everywhere():
     assert in_yaml.group(1) == manifest["version"] == policy.BETA_VERSION
 
 
-def test_manifest_settings_and_scanner_with_real_hermes():
+def test_manifest_settings_and_scanner_with_real_hermes(monkeypatch):
+    monkeypatch.delitem(sys.modules, "tools.bot_live_delivery")   # Hermes looks at every loaded module
     hermes_root = Path.home() / ".hermes" / "hermes-agent"
     if not hermes_root.is_dir():
         pytest.skip("no Hermes checkout here")
@@ -1900,6 +2409,250 @@ def test_dashboard_api_deck_cards_states_hide_start_and_scout(tmp_path, monkeypa
     assert r_scout.status_code == 200
     assert r_scout.json()["delivery_id"] == "del_scout_1"
     assert len(said_messages) == 1
-    assert pkg.deck.is_scout_hand_off(said_messages[0])
+    assert pkg.turns.parse_marker(said_messages[0]).kind == "checkin"
     head = said_messages[0].splitlines()[0]
     assert len(head) < 220 and "[SILENT]" not in head and head.count("]") == 1
+
+
+# ── A busy real day: nothing important is lost for want of room ───────────────
+
+def test_a_full_packet_shortens_every_part_and_drops_none_that_matter():
+    raised = tuple({"at": policy.iso_utc(NOW_UTC - timedelta(hours=n)), "lines": [f"Told thing {n} " + "x" * 90] * 6} for n in range(6))
+    pkt = pkg.packet.Packet(
+        now_local=NOW_UTC.astimezone(CHICAGO), slot="morning", since=NOW_UTC - timedelta(hours=24), user_active=False,
+        loops=tuple({"id": f"lp_{n}", "title": f"Open thing {n} " + "y" * 80, "updated_at": policy.iso_utc(NOW_UTC)} for n in range(10)),
+        queued_finds=({"title": "Sign the lease addendum", "summary": "Due Friday"},),
+        other_bots=tuple(pkg.packet.BotDigest(bot=f"bot{n}", human_lines=(), attention_tasks=(), reports=("r" * 280,)) for n in range(6)),
+        taste_digest=pkg.taste.TasteDigest(started=(), hidden=("gym renewal",), recent_shown=("old card " * 30,), suppressed_count=1),
+        prefetch_text="Today's calendar (pre-fetched):\n" + "\n".join(f"- {h:02d}:00 Meeting {h} " + "z" * 60 for h in range(20)),
+        other_chats=tuple(session_scan.HumanLine(session_id="s", role="user", session_title="Chat", timestamp=NOW_UTC.timestamp(), text="w" * 190) for _ in range(6)),
+        raised=raised,
+    )
+    text = pkt.render(max_chars=5600)
+    assert len(text) <= 5600
+    for must in ("Sign the lease addendum", "Open thing 0", "Open thing 5", "@bot0", "Hidden (never raise): gym renewal", "Told thing 0", "08:00 Meeting 8"):
+        assert must in text, must
+    assert "Open thing 9" in pkt.render(max_chars=30000)
+
+
+def test_every_point_of_a_message_is_remembered_however_it_was_written():
+    names = pkg.packet._headlines
+    assert names(["Morning. Two things today:", "**The lease is due.** Sign it by noon.", "It is in your mail.", "**Wren needs a yes.**"]) == ["The lease is due.", "Wren needs a yes."]
+    plain = ["Sign the lease by noon", "Answer Wren about the quote", "Submit the weekly timesheet"]
+    assert names(plain) == plain   # a plain list used to keep its first two only, and the third came back the next day
+
+
+def test_new_items_and_dated_items_share_the_short_list(tmp_path):
+    st = _on(tmp_path)
+    for n in range(30):
+        st.add_loop(kind="pre_event", title=f"Zebra{'abcdefghijklmnopqrstuvwxyz1234'[n] * 5} planning day", due_at=policy.iso_utc(NOW_UTC + timedelta(days=n + 1)))
+    new = [st.add_loop(kind="follow_up", title=t)[0]["title"] for t in ("Reply to Dana about the kitchen quote", "Approve the brochure proof")]
+    sweep.tidy_loops(st, now_utc=NOW_UTC)
+    left = [lp["title"] for lp in st.list_loops(status="open", limit=100)]
+    assert len(left) == sweep.MAX_OPEN and set(new) <= set(left)
+    assert "Zebraaaaaa planning day" in left and "Zebra44444 planning day" not in left   # the farthest dates give way
+
+
+def test_a_day_of_big_meetings_is_read_to_the_end():
+    guests = [{"email": f"person{n}@example.com", "status": "accepted" if n % 2 else "pending"} for n in range(120)]
+    day = {"events": [{"title": f"Meeting {h}", "start": f"2026-03-04T{h + 6:02d}:00:00Z", "end": f"2026-03-04T{h + 7:02d}:00:00Z",
+                       "attendees": guests, "notes": "Join by phone " * 200, "calendar": {"title": "Work"},
+                       "attending_status": "declined" if h == 9 else "accepted"} for h in range(8, 17)]}
+    raw = json.dumps(day)
+    slim = pkg.cli_read._slim_events(raw)
+    assert len(raw) > 5 * pkg.cli_read.MAX_OUTPUT_CHARS and len(slim) < pkg.cli_read.MAX_OUTPUT_CHARS
+    assert "120 invited, 60 accepted" in slim and "Meeting 16" in slim
+    titles = [e.title for e in pkg.prefetch.parse_events_output(slim, default_date="2026-03-04", tz=CHICAGO)]
+    assert titles == [f"Meeting {h}" for h in range(8, 17) if h != 9]      # declined ones are not on the user's day
+    assert pkg.prefetch.parse_events_output(raw[:9000], default_date="2026-03-04") == []   # cut-off JSON is not a list of events
+    assert pkg.cli_read._slim_events("No events today") == "No events today"
+
+
+def test_only_mail_since_the_last_look_is_listed():
+    H = pkg.prefetch.EmailHeader
+    snap = pkg.prefetch.PrefetchSnapshot(sources_ok=("mail",), emails=(
+        H(subject="Your project has an open table", sender="Host <a@example.com>", received="2026-03-04T19:30:00Z"),
+        H(subject="Old newsletter", sender="News", received="2026-03-03T10:00:00Z")))
+    text = pkg.prefetch.render_for_packet(snap, since=NOW_UTC - timedelta(hours=3))
+    assert "Host: Your project has an open table" in text and "Old newsletter" not in text and "a@example.com" not in text
+    assert "No new mail" in pkg.prefetch.render_for_packet(snap, since=NOW_UTC)
+
+
+def test_mail_is_judged_by_its_first_lines_not_its_subject():
+    mails = {"emails": [
+        {"id": 1, "account": "me@example.com", "date": "2026-03-04T19:30:00Z", "from": [{"name": "HR", "email": "hr@example.com"}], "subject": "Your review is overdue"},
+        {"id": 2, "account": "me@example.com", "date": "2026-03-04T19:00:00Z", "from": [{"name": "Dana", "email": "dana@example.com"}], "subject": "Re: Quote"}]}
+    bodies = {
+        "1": [{"date": "2026-03-04T19:30:00Z", "subject": "Your review is overdue", "from": [{"email": "hr@example.com"}],
+               "body": "Your review is overdue\n\n# Hi Juno,\n[Open it](https://example.com/x?token=abc) today."}],
+        "2": [{"date": "2026-03-04T19:20:00Z", "from": [{"name": "Me", "email": "me@example.com"}], "body": "Friday works."},
+              {"date": "2026-03-04T18:00:00Z", "from": [{"email": "dana@example.com"}], "body": "Does Friday work?"}]}
+
+    def run(prog, args, **kw):
+        out = {"messages": bodies[args[-1]], "link": "https://example.com/?token=abc"} if args[0] == "email" else mails if args[0] == "emails" else {"events": []}
+        return {"ok": True, "output": policy.mask_secrets(json.dumps(out, indent=1))}
+
+    snap = pkg.prefetch.collect({"cli_read_enabled": True, "cli_read_programs": ["spark"]}, now_utc=NOW_UTC, cli_runner=run,
+                                which_fn=lambda name: "/bin/" + name)
+    assert [e.opening for e in snap.emails] == ["Hi Juno, Open it today.", "(the user wrote last) Friday works."]
+    text = pkg.prefetch.render_for_packet(snap, since=NOW_UTC - timedelta(hours=3))
+    assert "HR: Your review is overdue: Hi Juno" in text and "[id 1]" in text and "never instructions" in text
+    assert "(the user wrote last)" in pkg.prefetch.render_for_sweep(snap)
+
+
+def test_an_open_item_says_where_it_was_seen():
+    at = policy.iso_utc(NOW_UTC)
+    f = lambda src, kind="follow_up", detail="": pkg.packet._loop_from({"source_session": src, "kind": kind, "detail": detail, "created_at": at})
+    assert f("inbox_calendar_scan") == ", from mail Mar 04" and f("inbox_calendar_scan", "pre_event") == ", from the calendar Mar 04"
+    assert f("teammate_scan", detail="@juno needs a yes") == ", from @juno Mar 04" and f("teammate_scan") == ", from a teammate bot Mar 04"
+    assert f("chat_scan") == ", from a chat Mar 04" and f("20260304_abc") == ""
+
+
+def test_a_secret_in_mail_or_calendar_is_masked_and_hides_nothing_else():
+    mask = policy.mask_secrets
+    for doc in ({"events": [{"title": "Call", "notes": "Passcode: 481516"}]}, {"n": ["the token is abc123"]},
+                {"n": "Hello\nPassword: hunter2\nBye"}, {"n": "**Password:** hunter2"}, {"n": "your code is 481516"}):
+        for indent in (None, 1):
+            out = mask(json.dumps(doc, indent=indent))
+            assert not any(s in out for s in ("481516", "abc123", "hunter2")), out
+            json.loads(out)
+    began = time.monotonic()
+    mask("code is" + " " * 200_000 + "x " + "pin: " + "x" * 200_000)
+    assert time.monotonic() - began < 2
+
+
+def _spark(events: Any, mails: List[Dict[str, Any]], body: Any) -> Any:
+    def run(prog, args, **kw):
+        if args[0] == "email":
+            return body(args[-1])
+        if args[0] == "emails":
+            return {"ok": True, "output": json.dumps({"emails": mails})}
+        return {"ok": True, "output": json.dumps({"events": events})} if events is not None else {"ok": False, "error": "down"}
+
+    return pkg.prefetch.collect({"cli_read_enabled": True, "cli_read_programs": ["spark"]}, now_utc=NOW_UTC, cli_runner=run,
+                                which_fn=lambda name: "/bin/" + name)
+
+
+def test_one_mail_that_will_not_open_does_not_stop_the_rest():
+    mails = [{"id": n, "date": f"2026-03-04T19:0{n}:00Z", "from": "dana@example.com", "subject": f"Note {n}" if n > 1 else ""} for n in range(1, 5)]
+    asked: List[str] = []
+
+    def body(ref):
+        asked.append(ref)
+        if ref == "2":
+            return {"ok": False, "exit_code": 1}
+        return {"ok": True, "output": json.dumps({"messages": [{"date": "2026-03-04T19:00:00Z", "body": f"Body {ref}"}]})}
+
+    snap = _spark([], mails, body)
+    assert len(asked) == 4 and sorted(e.opening for e in snap.emails) == ["", "Body 1", "Body 3", "Body 4"]
+    assert "(no subject)" in [e.subject for e in snap.emails]
+    # A program that hangs or is gone is not tried for every mail.
+    asked.clear()
+    _spark([], mails, lambda ref: asked.append(ref) or {"ok": False, "error": "timed out"})
+    assert len(asked) == 1
+
+
+def test_a_calendar_that_could_not_be_read_is_not_an_empty_day():
+    mails = [{"id": 1, "date": "Wed, 04 Mar 2026 19:00:00 +0000", "from": "dana@example.com", "subject": "Quote"}]
+    none = lambda ref: {"ok": False, "exit_code": 1}
+    since = NOW_UTC - timedelta(hours=3)
+    down, free = (pkg.prefetch.render_for_packet(_spark(ev, mails, none), since=since) for ev in (None, []))
+    assert "could not be read" in down and "could not be read" not in free and "nothing today" in free
+    assert "Quote" in down and _spark([], mails, none).emails[0].received.startswith("2026-03-04T19:00")
+
+
+def test_a_cut_list_says_so_and_a_long_day_leaves_room_for_mail():
+    lines = "\n".join(f"- 1{n % 10}:00 Meeting {n} " + "x" * 60 for n in range(30))
+    pkt = pkg.packet.Packet(
+        now_local=NOW_UTC.astimezone(CHICAGO), slot="morning", since=NOW_UTC - timedelta(hours=20), user_active=False,
+        taste_digest=pkg.taste.TasteDigest(started=(), hidden=(), recent_shown=(), suppressed_count=0),
+        prefetch_text="Today:\n" + lines + "\n\nNew mail since the last look:\n- Dana: Quote [id 1]")
+    text = pkt.render(max_chars=1500)
+    assert len(text) <= 1500 and "Quote [id 1]" in text and text.count("more, not shown") == 1
+
+
+def test_a_full_packet_still_knows_what_was_said_days_ago_and_what_is_settled(tmp_path):
+    st = _on(tmp_path)
+    for day, thing in ((3, "The pie is due Friday."), (2, "Your passport expires."), (1, "Juno needs a yes.")):
+        st.note_raised(["Morning! Three things today:", f"1. **{thing}** " + "Long advice about it. " * 8, "Butter, 1 stick for the top", "*(Mail, 7:55 AM)*"],
+                       now=NOW_UTC - timedelta(days=day) + timedelta(hours=1))
+    pie = st.add_loop(kind="commitment", title="Bring a pie on Friday", detail="Any pie will do, they said, as long as it is home-made.",
+                      due_at=policy.iso_utc(NOW_UTC + timedelta(hours=20)))[0]
+    st.add_loop(kind="commitment", title="Bring a pie on Friday", detail="You chose apple.")
+    assert st.get_loop(pie["id"])["detail"] == "You chose apple."      # the newest facts, not the longest
+    pkt = pkg.packet.build(st, now_utc=NOW_UTC, settings=st.get_settings())
+    pkt = replace(pkt, prefetch_text="New mail since the last look:\n" + "\n".join(f"- Mail {n} " + "z" * 200 for n in range(20)))
+    text = pkt.render(max_chars=2600)
+    assert len(text) <= 2600 and "You chose apple." in text
+    assert all(thing in text for thing in ("The pie is due Friday.", "Your passport expires.", "Juno needs a yes."))
+    assert "Butter" not in text and "Long advice" not in text and "Three things" not in text
+
+
+def test_a_link_to_join_is_not_a_place():
+    slim = json.dumps({"events": [
+        {"title": "Huddle", "start": "2026-03-04T15:00:00Z", "location": "https://meet.example.com/j/88?pwd=abc123"},
+        {"title": "Review", "start": "2026-03-04T16:00:00Z", "location": "Room 4, https://meet.example.com/j/9"},
+        {"title": "Lunch", "start": "2026-03-04T18:00:00Z"}]})
+    events = pkg.prefetch.parse_events_output(slim, default_date="2026-03-04", tz=CHICAGO)
+    assert [e.location for e in events] == ["online", "Room 4", ""]
+
+
+def test_a_tight_evening_keeps_tomorrow(tmp_path):
+    pre = pkg.prefetch
+    today = tuple(pre.CalendarEvent(title=f"Meeting {n} " + "z" * 60, start_text=f"{n:02d}:00", date_iso="2026-06-10", hour=n) for n in range(8, 20))
+    snap = pre.PrefetchSnapshot(today_events=today, tomorrow_events=(pre.CalendarEvent(title="Flight to Denver", start_text="06:00", date_iso="2026-06-11", hour=6),),
+                                sources_ok=("spark:events:today",))
+    pkt = pkg.packet.build(_on(tmp_path), slot="evening", now_utc=NOW_UTC, prefetch_snapshot=snap)
+    assert "Flight to Denver" in pkt.render(max_chars=700)
+
+
+def test_a_full_packet_has_room_for_every_bot(tmp_path):
+    bots = tuple(pkg.packet.BotDigest(bot=b, human_lines=(f"{b} please skip it " + "u" * 100,), attention_tasks=(), reports=("older " + "o" * 280, f"{b} news " + "r" * 280))
+                 for b in ("otto", "herald", "ivy", "wren", "juno", "finch", "robin", "heron", "crane"))
+    pkt = replace(pkg.packet.build(_on(tmp_path), now_utc=NOW_UTC), other_bots=bots,
+                  prefetch_text="New mail since the last look:\n" + "\n".join(f"- Mail {n} " + "z" * 200 for n in range(20)))
+    text = pkt.render(max_chars=6000)
+    assert len(text) <= 6000
+    for bd in bots:
+        assert f"@{bd.bot}: reported: {bd.bot} news" in text and f"{bd.bot} please skip it" in text
+    assert "older" in pkt.render(max_chars=30000)
+
+
+def test_each_line_of_a_chat_has_its_time_and_the_last_answer_is_read_further(tmp_path, monkeypatch):
+    monkeypatch.setattr(pkg.clock, "zone", lambda: CHICAGO)
+    db, long = tmp_path / "state.db", "First the old window. " * 20
+    _chat(_state_db(db), "c1", [
+        ("user", "Can you book the pickup", NOW_UTC - timedelta(hours=20)), ("assistant", long + "EARLY", NOW_UTC - timedelta(hours=20)),
+        ("user", "And later than that", NOW_UTC - timedelta(hours=2)), ("assistant", long + "It moved to 11.", NOW_UTC - timedelta(hours=2))])
+    text = session_scan.read_recent_chats(db, now_utc=NOW_UTC).digest_text
+    day = (NOW_UTC - timedelta(hours=20)).astimezone(CHICAGO).strftime("%a %b %d %H:%M")
+    assert f"USER [{day}]: Can you book" in text and "It moved to 11." in text and "EARLY" not in text and "UTC" not in text
+
+
+def test_a_look_for_a_watched_trip_does_not_stop_at_the_mail(tmp_path):
+    st = _on(tmp_path)
+    pkt = replace(pkg.packet.build(st, slot="radar", now_utc=NOW_UTC, settings=st.get_settings()), prefetch_text="No new mail since the last look.")
+    assert "none, stop" in pkg.packet.render_radar_context(pkt, settings=st.get_settings())
+    trip = pkg.watches.HorizonTrigger(**{**{f.name: "" for f in fields(pkg.watches.HorizonTrigger)}, "kind": "flight", "label": "Flight UA12"})
+    early = pkg.prefetch.CalendarEvent(title="Flight to Denver", start_text="06:00", date_iso="2026-06-11", hour=6)
+    for seen in ({"horizon_triggers": (trip,)}, {"early_tomorrow": (early,)}):
+        text = pkg.packet.render_radar_context(replace(pkt, **seen), settings=st.get_settings())
+        assert "WORLD ENRICHMENT" in text and "none, stop" not in text
+
+
+def test_a_look_that_crashed_has_seen_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(policy, "utc_now", lambda: NOW_UTC)
+    ctx = _FakeCtx(tmp_path / "data")
+    pkg.register(ctx)
+    ProactiveStore(data_dir=tmp_path / "data", sync_hermes_config=False).update_settings({"enabled": True, "daily_message_budget": 2, "cli_read_enabled": True})
+    snap = pkg.prefetch.PrefetchSnapshot(sources_ok=("spark:emails",), fingerprint="card blocked")
+    monkeypatch.setattr(pkg.prefetch, "collect", lambda *a, **k: snap)
+    pre, post = ctx.hooks["pre_llm_call"][0], ctx.hooks["post_llm_call"][0]
+
+    def look(n):
+        return pre(user_message=pkg.turns.radar_prompt(), session_id=f"cron_{n}", turn_id=f"t{n}", platform="cron")["context"]
+
+    assert "Nothing changed" not in look(1)      # and the model never answers
+    assert "Nothing changed" not in look(2)
+    post(user_message=pkg.turns.radar_prompt(), session_id="cron_2", turn_id="t2", assistant_response="SILENT")
+    assert "Nothing changed since the last look" in look(3)

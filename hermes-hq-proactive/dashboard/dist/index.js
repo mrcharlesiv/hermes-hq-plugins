@@ -91,7 +91,10 @@
     idea_dismissed: "you, by dismissing it in Tasks › Ideas",
     offer: "you, by marking its suggestion done",
     not_wanted: "you, by telling the bot you did not want it brought up",
-    elapsed: "the time passing",
+    elapsed: "the date passing",
+    aged_out: "the bot, because nobody mentioned it again",
+    same_thing: "the bot, because it was on the list twice",
+    over_limit: "the bot, to keep the list short",
   };
 
   // Where a find goes. The value is the setting's; the words are the choice as the page offers it.
@@ -158,6 +161,7 @@
     sweep_completed: { group: "found", icon: "magnifier", tone: "tint" },
     deck_offered: { group: "found", icon: "lightbulb", tone: "tint" },
     loop_closed_by_scan: { group: "found", icon: "check-circle", tone: "green" },
+    loops_tidied: { group: "found", icon: "check-circle", tone: "grey" },
     loop_closed_by_tasks: { group: "found", icon: "check-circle", tone: "green" },
     said_in_chat: { group: "messages", icon: "bubble", tone: "tint" },
     live_radar_alert: { group: "messages", icon: "bubble", tone: "orange" },
@@ -3776,7 +3780,7 @@
 
       h(
         Group,
-        { title: "Quiet hours and limits", saved: app.saved === "quiet", foot: "In quiet hours the bot does not message you. What it finds waits until after." },
+        { title: "Quiet hours and limits", saved: app.saved === "quiet", foot: "In quiet hours the bot does not message you. What it finds stays for the next check-in." },
         h(
           CardBox,
           null,
@@ -3928,12 +3932,12 @@
             "looks",
             "magnifier",
             "Background looks",
-            cfg.idle_sweep_enabled === false ? "Off" : "Every hour · nudges after " + plural(Number(cfg.stale_waiting_days || 3), "quiet day"),
+            cfg.idle_sweep_enabled === false ? "Off" : "Every hour · gone quiet after " + plural(Number(cfg.stale_waiting_days || 3), "day"),
             differs(cfg, ["idle_sweep_enabled", "allow_llm_in_sweep", "stale_waiting_days", "scan_lookback_hours"]),
             [
               toggle("idle_sweep_enabled", "Look every hour", "Looks at what is due, overdue or has gone quiet. Free when nothing is new.", "advanced"),
               toggle("allow_llm_in_sweep", "Let a small model read new messages", "It catches what is left open. Off: fixed rules only, at no cost.", "advanced"),
-              stepper("stale_waiting_days", "Days with no news before a nudge", null, 1, 30, "advanced"),
+              stepper("stale_waiting_days", "Days before something counts as gone quiet", null, 1, 30, "advanced"),
               stepper("scan_lookback_hours", "Days of chats to read the first time", null, 1, 14, "advanced", {
                 value: days,
                 send: function (next) { return next * 24; },
