@@ -85,7 +85,7 @@ _STATUS = {
     "storage_unavailable": 503, "runtime_retired": 503, "send_timeout": 504,
     # a question or approval no longer waiting, or answered with something it doesn't take
     "ask_gone": 410, "already_answered": 409, "invalid_choice": 400, "wrong_kind": 400, "command_too_long": 422,
-    "jobs_need_iphone": 422,
+    "jobs_need_iphone": 422, "edit_needs_iphone": 422, "invalid_command": 422,
 }
 
 router = APIRouter(prefix="/watch/v1")
@@ -352,7 +352,11 @@ def _require_plugin_consent(profile):
         from hermes_cli.web_server import _get_dashboard_plugins
         from hermes_cli.web_server_dashboard import _plugin_consent_withheld
         from hermes_cli.web_server_profiles import _config_profile_scope
-        with _config_profile_scope(profile):
+        named = "named" in inspect.signature(_config_profile_scope).parameters
+        if not named and profile.casefold() == "current":
+            # Older core treats this valid profile name as an ambient-home alias.
+            raise WatchError("feature_unavailable")
+        with _config_profile_scope(profile, **({"named": True} if named else {})):
             plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == "hermes-hq-push"),
                           {"name": "hermes-hq-push", "source": "user"})
             withheld = _plugin_consent_withheld(plugin)
@@ -671,73 +675,92 @@ async def _steer(authority, actor, ref, text, mode):
     return {"status": "unconfirmed", "execution_generation": handle.execution_generation}
 
 
-_inflight = {}   # memo key -> [asyncio.Lock, waiting]: one send per client_id at a time (all on the server's loop)
+_inflight = {}   # (loop, subject, profile_id, canonical session, client_id) -> (digest, Task)
 
 
-async def _bounded(coro):
-    """``coro`` for at most SEND_TIMEOUT seconds. It is shielded: a slow store write still commits after the answer
-    went out, and the watch's retry with the same ``client_id`` gets that same admission."""
-    task = asyncio.ensure_future(coro)
+async def _finish_send(authority, actor, ref, request_id, text, mode, origin, memo_key, digest):
+    """One operation survives HTTP timeouts/cancellation; retries await it, not another steer.
+
+    Limit its life to MEMO_TTL. An operation still uncertain then becomes a timeout
+    memo rather than permission to dispatch it again. No worker thread or global send lock.
+    """
+    async with _owner_scope(authority):
+        cursor = _cursor_now(authority, ref.session_id)
+        answer, reason = None, None
+        try:
+            async with asyncio.timeout(MEMO_TTL):
+                from gateway.session_contract import Submission
+                if mode != "queue":
+                    if not probe()["features"].get("steer"):
+                        reason = "steer_unavailable"
+                    elif _admitted_before(authority, actor, ref.session_id, request_id):
+                        reason = "already_queued"
+                    else:
+                        steered = await _steer(authority, actor, ref, text, mode)
+                        if isinstance(steered, dict):
+                            answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
+                        else:
+                            reason = steered
+                if answer is None:
+                    payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
+                    receipt = await authority.submit(actor, Submission(request_id, ref, payload, "queue"))
+                    answer = {"ok": True, "status": receipt.status, "admission_id": receipt.admission_id,
+                              "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
+                              "cursor": cursor, "mode": mode}
+                    if mode != "queue":
+                        answer["fallback"], answer["fallback_reason"] = "queue", reason
+        except TimeoutError:
+            answer = {"ok": False, "error": "send_timeout"}
+        _memo_put(memo_key, digest, answer)
+        return answer
+
+
+async def _bounded(task):
+    """Wait at most SEND_TIMEOUT; the shared operation survives an HTTP timeout."""
     try:
         return await asyncio.wait_for(asyncio.shield(task), SEND_TIMEOUT)
     except asyncio.TimeoutError:
-        task.add_done_callback(lambda done: done.cancelled() or done.exception())
         raise WatchError("send_timeout") from None
 
 
 @router.post("/sessions/{sid}/messages", status_code=202)
 @_route
 async def send_message(sid: str, request: Request, profile: str = "", bot: str = ""):
-    """Send the watch's message into a chat: ``queue`` (Hermes's durable FIFO, the default), ``steer`` (into the running
-    turn, else queued) or ``auto`` (steer only when the chat's busy mode is ``steer``). Idempotent on ``client_id``."""
+    """Send once per client_id: retries await the same queued or steered operation."""
     _require("send")
     sid = _session_id(sid)
     client_id, text, mode, origin = _message_in(await _json_body(request))
     authority, http_actor = _caller(request, bot or profile)
     actor = _actor(authority, http_actor)
-    request_id = "hq-watch:" + client_id
+    async with _owner_scope(authority):
+        ref = await _authorize(authority, actor, sid, "session:submit")
     digest = hashlib.sha256(json.dumps([text, mode, origin], sort_keys=True).encode()).hexdigest()
-    memo_key = (actor.subject, authority.profile_id, sid, client_id)
-    # Keyed by the loop too: an asyncio.Lock must never be shared across event loops (a waiter on another loop would
-    # never wake). The gateway has one loop; across loops Hermes's own admission still makes a retry idempotent.
+    memo_key = (actor.subject, authority.profile_id, ref.session_id, client_id)
+    answer = _memo_get(memo_key, digest)
+    if answer is not None:
+        return JSONResponse(answer, status_code=_STATUS.get(answer.get("error"), 202))
     inflight_key = (id(asyncio.get_running_loop()),) + memo_key
-    entry = _inflight.setdefault(inflight_key, [asyncio.Lock(), 0])
-    entry[1] += 1
-    try:
-        async with entry[0], _owner_scope(authority):
-            ref = await _authorize(authority, actor, sid, "session:submit")
-            sid = ref.session_id
-            answer = _memo_get(memo_key, digest)
-            if answer is not None:
-                return JSONResponse(answer, status_code=202)
-            cursor = _cursor_now(authority, sid)   # before the send: the turn's first frame comes after it
-            from gateway.session_contract import Submission
-            answer, reason = None, None
-            if mode != "queue":
-                if not probe()["features"].get("steer"):
-                    reason = "steer_unavailable"
-                elif _admitted_before(authority, actor, sid, request_id):
-                    reason = "already_queued"   # a retry of a send that already fell back to the queue
-                else:
-                    steered = await _bounded(_steer(authority, actor, ref, text, mode))
-                    if isinstance(steered, dict):
-                        answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
-                    else:
-                        reason = steered
-            if answer is None:
-                payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
-                receipt = await _bounded(authority.submit(actor, Submission(request_id, ref, payload, "queue")))
-                answer = {"ok": True, "status": receipt.status, "admission_id": receipt.admission_id,
-                          "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
-                          "cursor": cursor, "mode": mode}
-                if mode != "queue":
-                    answer["fallback"], answer["fallback_reason"] = "queue", reason
-            _memo_put(memo_key, digest, answer)
-            return JSONResponse(answer, status_code=202)
-    finally:
-        entry[1] -= 1
-        if entry[1] == 0 and _inflight.get(inflight_key) is entry:
-            del _inflight[inflight_key]
+    entry = _inflight.get(inflight_key)
+    if entry is not None:
+        if entry[0] != digest:
+            raise WatchError("admission_conflict")
+        task = entry[1]
+    else:
+        if len(_inflight) >= MEMO_MAX:
+            raise WatchError("storage_unavailable")
+        task = asyncio.create_task(_finish_send(authority, actor, ref, "hq-watch:" + client_id,
+                                                text, mode, origin, memo_key, digest))
+        _inflight[inflight_key] = (digest, task)
+
+        def finished(done):
+            if _inflight.get(inflight_key, (None, None))[1] is done:
+                del _inflight[inflight_key]
+            if not done.cancelled():
+                done.exception()   # also retrieve errors when the HTTP caller has left
+
+        task.add_done_callback(finished)
+    answer = await _bounded(task)
+    return JSONResponse(answer, status_code=_STATUS.get(answer.get("error"), 202))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1173,9 +1196,11 @@ def ask_view(prompt):
                 "allows_text": True}
     elif kind == "approval":
         offered = prompt.get("choices") or []
-        command = prompt.get("command") if isinstance(prompt.get("command"), str) else ""
+        command = prompt.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
         description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""
-        whole = _shown_whole(command, description)
+        whole = "edit" not in prompt and _shown_whole(command, description)
         choices = [choice for choice in _APPROVAL_CHOICES if choice in offered and (whole or choice == "deny")]
         if not choices:
             return None
@@ -1400,9 +1425,13 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
             if prompt.get("kind") != kind:
                 raise WatchError("wrong_kind")
             if kind == "approval":
+                command = prompt.get("command")
+                if not isinstance(command, str) or not command.strip():
+                    raise WatchError("invalid_command")
+                if response["choice"] != "deny" and "edit" in prompt:
+                    raise WatchError("edit_needs_iphone")   # the API never sends the diff
                 if response["choice"] not in (prompt.get("choices") or ()):
                     raise WatchError("invalid_choice")
-                command = prompt.get("command") if isinstance(prompt.get("command"), str) else ""
                 description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""
                 if response["choice"] != "deny" and not _shown_whole(command, description):
                     raise WatchError("command_too_long")   # the watch never showed all of it

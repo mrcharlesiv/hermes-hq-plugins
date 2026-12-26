@@ -227,16 +227,17 @@ def test_lists_a_question_and_an_approval(watch, monkeypatch):
     assert _list(client, "session=s1&profile=default").json()["asks"] == body["asks"]
 
 
-def test_an_edit_approval_offers_once_or_deny(watch, monkeypatch):
+def test_an_edit_approval_offers_only_deny(watch, monkeypatch):
     authority = AskAuthority()
     authority.add("s1")
     entry = ask_approval(authority, "s1", command="write notes.md", description="edit a file",
                          edit={"path": "notes.md", "diff": "+ one line"})
     client, _ = _client(watch, monkeypatch, authority)
     [view] = _list(client).json()["asks"]
-    assert view["choices"] == ["once", "deny"] and view["edit"] is True and "diff" not in str(view)
+    assert view["choices"] == ["deny"] and view["edit"] is True and "diff" not in str(view)
+    assert view["whole_command"] is False
     response = _answer(client, entry.data["request_id"], {"choice": "session"})
-    assert (response.status_code, response.json()["error"]) == (400, "invalid_choice")
+    assert (response.status_code, response.json()["error"]) == (422, "edit_needs_iphone")
     assert not entry.event.is_set()
 
 
