@@ -1,5 +1,6 @@
 """Clarify context: real core staging/inline callback, no network or user state."""
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -104,16 +105,19 @@ def test_real_core_persists_and_emits_before_inline_card(monkeypatch):
         raise Done
 
     a._execute_tool_calls = execute
+    newer = {}
+    if "turn_compaction_guard" in inspect.signature(turn_tool_round.run_tool_round).parameters:
+        newer["turn_compaction_guard"] = NS(paused=True, observe_tool_rows=lambda rows: None)
     with pytest.raises(Done):
         turn_tool_round.run_tool_round(a, assistant_message=message, finish_reason="tool_calls", messages=[],
             conversation_history=[], api_call_count=1, effective_task_id="s", user_message="help", system_message={},
             active_system_prompt="", compression_attempts=0, max_compression_attempts=1, final_response="",
-            failed=False, _turn_exit_reason="", truncated_tool_call_retries=0, current_turn_user_idx=0)
+            failed=False, _turn_exit_reason="", truncated_tool_call_retries=0, current_turn_user_idx=0, **newer)
     assert [kind for kind, _ in events] == ["persist", "message.interim", "card"]
     assert events[0][1] == events[1][1] == TEXT
 
 
-def test_rocky_first_miss_accepts_explicit_context_but_no_context_second_miss_blocks():
+def test_a_first_miss_accepts_explicit_context_but_no_context_second_miss_blocks():
     assert guard.check("clarify", ASK, "s")["action"] == "block"
     assert guard.check("clarify", {**ASK, "context": TEXT}, "s") is None
     guard.note_turn("other")
