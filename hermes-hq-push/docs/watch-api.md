@@ -35,7 +35,7 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 `false` flag means: keep relaying through the iPhone.
 
 ```json
-{"ok": true, "api": 1, "plugin": "0.9.118", "hermes": "1.0.6", "authority": true,
+{"ok": true, "api": 1, "plugin": "0.9.119", "hermes": "1.0.6", "authority": true,
  "features": {"send": true, "steer": true, "events_poll": true, "events_sse": true,
               "approvals": false, "questions": false, "model": false, "reasoning": false, "favorites": false},
  "limits": {"text_max": 16000, "wait_max": 25.0, "queue_max": 512, "streams_per_caller": 2,
@@ -114,9 +114,13 @@ Retries:
   queued message's retry after that, or after a gateway restart, gets the same `admission_id` back, because Hermes
   keeps the admission. Its `status` is whatever Hermes says now.
 - The same `client_id` with different content is 409 `admission_conflict`.
-- 504 `send_timeout`: Hermes took longer than 20 s to admit the message. The admission still completes afterwards, so
-  retry with the same `client_id` and you get it.
-- Two concurrent sends with one `client_id` run one after the other, so only one is admitted.
+- 504 `send_timeout`: the shared operation exceeded the HTTP wait (20 s). It continues on the same event loop;
+  a retry with the same `client_id` awaits it instead of starting another steer or queue fallback. A request
+  disconnect also leaves that operation intact. Different chats and client IDs proceed independently.
+- Concurrent sends with one `client_id` share one operation, keyed by person, profile and canonical chat.
+  At most 512 operations may be pending. Each has a 15-minute lifetime; if still unresolved it is cancelled and
+  remembered as 504 `send_timeout` for the normal memo window, never automatically dispatched again within that window.
+  Steer deduplication is process-local and bounded: it does not survive restart or expiry of that memo.
 
 `cursor` is the chat's event cursor taken just before the send: poll `events` from it to see this message's turn
 start.
@@ -187,6 +191,11 @@ restart. A malformed cursor is 400 `invalid_cursor`; an unknown or old one answe
 - Each person can have 2 open polls or streams per chat. A third closes that person's oldest (answered with
   `superseded`), which helps a watch that reconnects.
 - A chat can have 8 open polls or streams in total. Past that, 429 `too_many_streams`.
+  SSE checks capacity before returning its response, but reserves only when its generator starts.
+  Concurrent openings can race after the precheck; the losing stream then closes after headers.
+  Reserving in the route alone would leak if the response is abandoned before iteration: generator
+  `finally` and response background callbacks do not guarantee cleanup on that path. No hard pre-header
+  reservation guarantee is made here.
 - One request holds at most 512 frames. Past that it stops listening and answers what it has (the stream ends), and
   the next request replays the rest from Hermes.
 - Listening never slows a turn down. The listener only appends to its own bounded queue, and a closed request stops
@@ -227,8 +236,12 @@ waiting, or no turn running, is an empty list.
 - A card that is not a command carries Hermes's own `approval_kind` (`schedule`, `schedule_edit`...). A schedule card
   that lists several jobs carries `jobs` (`[{"index", "name"}]`) and its `choices` is only `["deny"]`: allowing it
   means choosing which jobs to save, which the watch cannot show. Allowing it anyway is 422 `jobs_need_iphone`.
-- An approval's `choices` are the ones Hermes offers for it, in this order. `session` and `always` are missing where
-  Hermes doesn't offer them (for example for a file edit, `edit: true`, which offers only `once` and `deny`).
+- An approval's `choices` are the ones Hermes offers for it, restricted to what the API sends whole.
+  A file edit (`edit: true`) is always `whole_command: false` and deny-only: the diff is not sent.
+  Any allow (`once`, `session`, `always`, or `decision: approve`) is 422 `edit_needs_iphone`, including a direct
+  POST without a prior listing. The current and previous watch clients additionally make edits review-only;
+  this API change does not enable a Deny button in those clients.
+- Missing, non-string, empty or blank commands are not listed; answering one is 422 `invalid_command`.
 - `summary` is the command's first line, at most 140 characters, for a card's title.
 - A command longer than 8,000 characters or a description longer than 1,000 characters is cut; `whole_command` is
   `false`, and `choices` is only `["deny"]`: the
@@ -267,7 +280,7 @@ waiting turn and publishes `approval.settled` / `clarify.settled`, so the card g
 | 410 | `ask_gone` |
 | 413 | `text_too_long`, `body_too_large` |
 | 415 | `unsupported_media_type` |
-| 422 | `command_too_long` |
+| 422 | `command_too_long`, `edit_needs_iphone`, `invalid_command`, `jobs_need_iphone` |
 | 429 | `too_many_streams` |
 | 500 | `internal_error` (logged with the route and the exception type only) |
 | 501 | `feature_unavailable` |
@@ -279,7 +292,9 @@ waiting turn and publishes `approval.settled` / `clarify.settled`, so the card g
 - **The bot Hermes was started for** (the launch profile, usually `default`): everything in v1.
 - **Another served bot on the same Hermes (1.0.2/1.0.5):** use `?bot=<bot>` on capabilities, send,
   state, events and asks. The gateway selects that bot's own authority, requires the target profile's
-  plugin consent (403 `plugin_consent_withheld` if disabled/not enabled), and accepts only owned LOCAL
+  plugin consent (403 `plugin_consent_withheld` if disabled/not enabled). Names are literal, including `current`;
+  on an older core without literal-name scoping, that alias (any letter case) is refused as `feature_unavailable`.
+  The API accepts only owned LOCAL
   Bot Chat sessions (`same_owner`, never operator access to arbitrary routed sessions). Unknown or
   unserved bots never fall back to the launch authority. `?profile=<bot>` still forwards to an isolated
   plugin host without authority and is not an alternative for chat routes.

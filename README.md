@@ -14,6 +14,10 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.119, watch consent is checked for the named bot even when its profile is called `current`.
+File edits whose diff is not sent by the API may only be denied; missing or malformed commands are refused.
+A timed-out send retains its in-flight operation, so a retry waits for that operation instead of steering twice.
+
 With version 0.9.118, the watch API checks JSON media types and consent availability; a cut approval description may
 only be denied, and the unused watch bot-list and avatar routes are removed.
 

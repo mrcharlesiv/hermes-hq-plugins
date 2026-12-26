@@ -110,6 +110,8 @@ after a picture hold; explaining before more work resets the first refusal, and 
 0.9.118: the watch API checks JSON media types and consent availability, allows only deny for a cut approval
 description, answers 429 (not a broken stream) when a chat has too many listeners, and no longer serves the unused
 bot-list and avatar routes.
+0.9.119: watch consent uses literal profile names, including current; file edits are deny-only and malformed commands
+are refused. A timed-out send keeps its in-flight operation so retrying cannot steer twice within its retention window.
 """
 import importlib.util
 import logging
