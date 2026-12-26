@@ -5,8 +5,8 @@ A watch on LTE can't open a WebSocket, and Hermes takes a typed message and send
 (``/api/ws``). These routes give the watch the same verbs over HTTP, in the gateway's own process, behind the dashboard's
 own sign-in (cookie, bearer, Cloudflare Access): no new secret, no new login.
 
-The chat routes are ``capabilities``, sending a message (queued, or steered into the
-running turn), a chat's ``state`` and its turn ``events`` (long-poll JSON, or SSE). The others are for the bot's
+The chat routes are ``capabilities``, sending a message through the durable queue,
+its ``state`` and its turn ``events`` (long-poll JSON, or SSE). The others are for the bot's
 questions (``clarify``) and command approvals waiting in a chat: ``GET /watch/asks`` lists them and
 ``POST /watch/asks/{id}`` answers one through Hermes's own ``SessionAuthority.respond``, as the iPhone's
 ``clarify.respond`` / ``approval.respond`` do. Model and favourites come later; their flags are false.
@@ -41,7 +41,6 @@ import uuid
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -59,8 +58,6 @@ SSE_HEARTBEAT = 15.0
 SSE_MAX_SECONDS = 300.0      # one SSE response's life; the watch reconnects with Last-Event-ID
 BATCH_WINDOW = 0.25          # a long-poll that got a frame waits this long for more (fewer LTE round trips)
 DONE_TEXT_MAX = 32_000       # characters of the final reply in ``turn.done``
-MEMO_TTL = 900.0             # seconds a send's answer is kept for an exact retry (a steer has no durable receipt)
-MEMO_MAX = 512
 SEND_TIMEOUT = 20.0          # seconds a send waits for Hermes's admission (it still commits after; retry the client_id)
 
 CHAT_FEATURES = ("send", "steer", "events_poll", "events_sse")
@@ -85,7 +82,8 @@ _STATUS = {
     "storage_unavailable": 503, "runtime_retired": 503, "send_timeout": 504,
     # a question or approval no longer waiting, or answered with something it doesn't take
     "ask_gone": 410, "already_answered": 409, "invalid_choice": 400, "wrong_kind": 400, "command_too_long": 422,
-    "jobs_need_iphone": 422, "edit_needs_iphone": 422, "invalid_command": 422,
+    "jobs_need_iphone": 422, "edit_needs_iphone": 422, "effect_needs_iphone": 422, "invalid_command": 422,
+    "send_cancelled": 409,
 }
 
 router = APIRouter(prefix="/watch/v1")
@@ -192,13 +190,6 @@ def _checks():
         return (_params(SessionAuthority.submit)[:3] == ["self", "actor", "request"]
                 and inspect.iscoroutinefunction(SessionAuthority.submit))
 
-    def steer():
-        from gateway import session_busy_controls as busy
-        return (_params(busy.correct)[:3] == ["connection", "ref", "params"] and "verb" in _kwonly(busy.correct)
-                and inspect.iscoroutinefunction(busy.correct)
-                and _params(busy.busy_config)[:3] == ["connection", "ref", "params"]
-                and inspect.iscoroutinefunction(busy.busy_config))
-
     def events():
         from gateway.session_events import SessionEvents
         stream = SessionEvents()
@@ -227,7 +218,7 @@ def _checks():
                 and _params(PendingControls.snapshot)[:3] == ["self", "session_id", "generation"])
 
     for name, test in (("context", context), ("consent", consent), ("contract", contract), ("authority", authority),
-                       ("submit", submit), ("steer", steer), ("events", events), ("prompts", prompts)):
+                       ("submit", submit), ("events", events), ("prompts", prompts)):
         check(name, test)
     return found
 
@@ -241,7 +232,7 @@ def probe(refresh=False):
             chat = c["context"] and c["consent"] and c["contract"] and c["authority"]
             send = chat and c["submit"]
             events = chat and c["events"]
-            features = {"send": send, "steer": send and c["steer"], "events_poll": events, "events_sse": events,
+            features = {"send": send, "steer": False, "events_poll": events, "events_sse": events,
                         "approvals": chat and c["prompts"], "questions": chat and c["prompts"]}
             features.update({name: False for name in LATER})
             failed = sorted(name for name, ok in c.items() if not ok)
@@ -357,8 +348,14 @@ def _require_plugin_consent(profile):
             # Older core treats this valid profile name as an ambient-home alias.
             raise WatchError("feature_unavailable")
         with _config_profile_scope(profile, **({"named": True} if named else {})):
-            plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == "hermes-hq-push"),
-                          {"name": "hermes-hq-push", "source": "user"})
+            plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == "hermes-hq-push"), None)
+            if plugin is None:
+                from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
+                home = secondary_profile_home()
+                if home is not None:
+                    plugin = rescanned_plugin(home, "hermes-hq-push")
+            if plugin is None:
+                raise WatchError("feature_unavailable")
             withheld = _plugin_consent_withheld(plugin)
     except (ImportError, AttributeError, TypeError):
         # A Hermes without this gate, or with another one: consent can't be checked, so nothing is served.
@@ -505,31 +502,6 @@ async def capabilities(request: Request, profile: str = "", bot: str = ""):
 # Sending a message
 # ---------------------------------------------------------------------------------------------------------------------
 
-_memo = OrderedDict()   # (subject, profile_id, session, client_id) -> (time, digest, answer)
-_memo_lock = threading.Lock()
-
-
-def _memo_get(key, digest):
-    now = time.monotonic()
-    with _memo_lock:
-        for stale in [k for k, v in _memo.items() if now - v[0] > MEMO_TTL]:
-            _memo.pop(stale, None)
-        hit = _memo.get(key)
-    if hit is None:
-        return None
-    if hit[1] != digest:
-        raise WatchError("admission_conflict")   # the same client_id with another message
-    return dict(hit[2])
-
-
-def _memo_put(key, digest, answer):
-    with _memo_lock:
-        _memo[key] = (time.monotonic(), digest, dict(answer))
-        _memo.move_to_end(key)
-        while len(_memo) > MEMO_MAX:
-            _memo.popitem(last=False)
-
-
 def _clusters(text):
     """``text`` split into user-perceived characters, close enough to Swift's ``Character`` for a device name: a
     combining or spacing mark, a variation selector or an emoji skin tone joins the character before it, and two
@@ -624,145 +596,40 @@ def _cursor_now(authority, sid):
     return f"{epoch}:{seq}"
 
 
-def _admitted_before(authority, actor, sid, request_id):
-    """Whether Hermes already holds this exact send as an admission (an LTE retry of a send that fell back to the
-    queue). Optional: an older store without the lookup just answers False."""
-    try:
-        return authority.persistence.admissions.find(principal_id=actor.subject, session_id=sid,
-                                                     request_id=request_id) is not None
-    except Exception:
-        return False
-
-
-async def _steer(authority, actor, ref, text, mode):
-    """Hermes's own ``session.steer`` (``correct``): the text joins the running turn after its current tool batch.
-    Never interrupts. Like the app's own steer, the text goes as typed, without the origin line (a steer has no
-    ``api_text``).
-
-    A string (why) when it is queued instead: ``idle`` (no turn running), ``busy_mode`` (``auto`` while the chat's
-    busy mode isn't ``steer``), ``no_open_tool``, ``not_delivered`` (Hermes's own refusal: another turn, a managed
-    worker, the turn ended meanwhile).
-
-    ``no_open_tool``: Hermes hands a steer to the turn's next model call (after the open tool batch, or before
-    the next request). A steer that arrives while the final answer streams has no next call: Hermes gives it back only
-    to a classic CLI client, and an app chat's turn ends without it (it is never sent to the model and
-    never shows in the chat). So the watch steers only while a tool call is open, and otherwise queues: never lost."""
-    from gateway import session_busy_controls as busy
-    connection = SimpleNamespace(authority=authority, actor=actor)
-    handle = await authority.resolve(actor, ref)
-    if handle.execution_state != "running":
-        return "idle"
-    if mode == "auto":
-        config = await busy.busy_config(connection, ref, {"session_id": ref.session_id, "key": "busy"})
-        if (config or {}).get("value") != "steer":
-            return "busy_mode"
-    live = authority.sessions.get(ref.session_id)
-    if live is None or not live.event_stream.progress_for(handle.execution_generation).get("tool"):
-        return "no_open_tool"
-    params = {"session_id": ref.session_id, "text": text, "execution_generation": handle.execution_generation}
-    try:
-        result = await busy.correct(connection, ref, params, verb="steer")
-    except Exception as exc:
-        if _is_store_error(exc) and exc.reason in ("stale_generation", "unsupported_control", "execution_not_ready"):
-            return "not_delivered"
-        raise
-    if result.get("status") == "queued":
-        return {"status": "steered", "execution_generation": handle.execution_generation}
-    if result.get("status") == "rejected" and result.get("delivered") is False:
-        return "not_delivered"   # Hermes's own "not delivered, send it as the next prompt"
-    # A live agent's "rejected" may follow delivery (Hermes says so; the app reads it as unconfirmed too): never
-    # send it a second time. The watch shows it as not confirmed.
-    return {"status": "unconfirmed", "execution_generation": handle.execution_generation}
-
-
-_inflight = {}   # (loop, subject, profile_id, canonical session, client_id) -> (digest, Task)
-
-
-async def _finish_send(authority, actor, ref, request_id, text, mode, origin, memo_key, digest):
-    """One operation survives HTTP timeouts/cancellation; retries await it, not another steer.
-
-    Limit its life to MEMO_TTL. A steer still uncertain then becomes a timeout memo
-    rather than permission to dispatch it again; a queued send stays retryable. No worker thread or global send lock.
-    """
-    async with _owner_scope(authority):
-        cursor = _cursor_now(authority, ref.session_id)
-        answer, reason = None, None
-        try:
-            async with asyncio.timeout(MEMO_TTL):
-                from gateway.session_contract import Submission
-                if mode != "queue":
-                    if not probe()["features"].get("steer"):
-                        reason = "steer_unavailable"
-                    elif _admitted_before(authority, actor, ref.session_id, request_id):
-                        reason = "already_queued"
-                    else:
-                        steered = await _steer(authority, actor, ref, text, mode)
-                        if isinstance(steered, dict):
-                            answer = {"ok": True, **steered, "cursor": cursor, "mode": mode}
-                        else:
-                            reason = steered
-                if answer is None:
-                    payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
-                    receipt = await authority.submit(actor, Submission(request_id, ref, payload, "queue"))
-                    answer = {"ok": True, "status": receipt.status, "admission_id": receipt.admission_id,
-                              "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
-                              "cursor": cursor, "mode": mode}
-                    if mode != "queue":
-                        answer["fallback"], answer["fallback_reason"] = "queue", reason
-        except TimeoutError:
-            if mode == "queue":
-                raise WatchError("send_timeout") from None   # Hermes admits one request_id once: a retry may ask again
-            answer = {"ok": False, "error": "send_timeout"}
-        _memo_put(memo_key, digest, answer)
-        return answer
-
-
-async def _bounded(task):
-    """Wait at most SEND_TIMEOUT; the shared operation survives an HTTP timeout."""
-    try:
-        return await asyncio.wait_for(asyncio.shield(task), SEND_TIMEOUT)
-    except asyncio.TimeoutError:
-        raise WatchError("send_timeout") from None
-
-
 @router.post("/sessions/{sid}/messages", status_code=202)
 @_route
 async def send_message(sid: str, request: Request, profile: str = "", bot: str = ""):
-    """Send once per client_id: retries await the same queued or steered operation."""
+    """Every send is a durable queue admission; Hermes owns identity and retry conflicts."""
     _require("send")
     sid = _session_id(sid)
     client_id, text, mode, origin = _message_in(await _json_body(request))
     authority, http_actor = _caller(request, bot or profile)
     actor = _actor(authority, http_actor)
+    from gateway.session_contract import Submission
     async with _owner_scope(authority):
         ref = await _authorize(authority, actor, sid, "session:submit")
-    digest = hashlib.sha256(json.dumps([text, mode, origin], sort_keys=True).encode()).hexdigest()
-    memo_key = (actor.subject, authority.profile_id, ref.session_id, client_id)
-    answer = _memo_get(memo_key, digest)
-    if answer is not None:
-        return JSONResponse(answer, status_code=_STATUS.get(answer.get("error"), 202))
-    inflight_key = (id(asyncio.get_running_loop()),) + memo_key
-    entry = _inflight.get(inflight_key)
-    if entry is not None:
-        if entry[0] != digest:
-            raise WatchError("admission_conflict")
-        task = entry[1]
-    else:
-        if len(_inflight) >= MEMO_MAX:
-            raise WatchError("storage_unavailable")
-        task = asyncio.create_task(_finish_send(authority, actor, ref, "hq-watch:" + client_id,
-                                                text, mode, origin, memo_key, digest))
-        _inflight[inflight_key] = (digest, task)
-
-        def finished(done):
-            if _inflight.get(inflight_key, (None, None))[1] is done:
-                del _inflight[inflight_key]
-            if not done.cancelled():
-                done.exception()   # also retrieve errors when the HTTP caller has left
-
-        task.add_done_callback(finished)
-    answer = await _bounded(task)
-    return JSONResponse(answer, status_code=_STATUS.get(answer.get("error"), 202))
+        # Owner preparation and restoration may suspend. Check consent again before the only dispatch.
+        _require_plugin_consent(bot or profile)
+        cursor = _cursor_now(authority, ref.session_id)
+        payload = {"text": text, "api_text": text + "\n\n" + origin_line(origin)}
+        try:
+            # Only this submit survives HTTP timeout/cancellation, never owner preparation or a fallback.
+            receipt = await asyncio.wait_for(asyncio.shield(authority.submit(
+                actor, Submission("hq-watch:" + client_id, ref, payload, "queue"))), SEND_TIMEOUT)
+        except TimeoutError:
+            raise WatchError("send_timeout") from None
+    if not receipt.admission_id and receipt.status == "terminal" and receipt.outcome == "cancelled":
+        raise WatchError("send_cancelled")   # pre-admission tombstone: the watch must show not sent
+    # A receipt is admission, not successful execution. A terminal retry still names its durable row.
+    if (not isinstance(receipt.admission_id, str) or not receipt.admission_id.strip()
+            or receipt.status not in ("queued", "started", "unknown", "terminal")):
+        raise WatchError("internal_error")
+    answer = {"ok": True, "status": receipt.status, "admission_id": receipt.admission_id,
+              "sequence": receipt.sequence, "execution_generation": receipt.execution_generation,
+              "cursor": cursor, "mode": mode}
+    if mode != "queue":
+        answer["fallback"], answer["fallback_reason"] = "queue", "steer_unavailable"
+    return JSONResponse(answer, status_code=202)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1153,6 +1020,8 @@ async def session_events(sid: str, request: Request, profile: str = "", after: s
 # runs; ``bot`` keeps the request in the gateway's own process, which serves every bot's chats
 # (``_session_mutation_context`` picks that bot's authority, as for ``/api/sessions?profile=``).
 
+ASK_REPLAY_TTL = 900.0       # exact retries of answers only; sends use core's durable identity
+ASK_REPLAY_MAX = 512
 ASK_TEXT_MAX = 16_000         # characters of an answer in the person's own words (Hermes takes 16384)
 ASK_COMMAND_MAX = 8_000       # characters of a command the watch shows; a longer one may only be denied there
 ASK_DESCRIPTION_MAX = 1_000   # the same for why an approval is needed
@@ -1202,7 +1071,7 @@ def ask_view(prompt):
         if not isinstance(command, str) or not command.strip():
             return None
         description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""
-        whole = "edit" not in prompt and _shown_whole(command, description)
+        whole = "edit" not in prompt and "effect" not in prompt and _shown_whole(command, description)
         choices = [choice for choice in _APPROVAL_CHOICES if choice in offered and (whole or choice == "deny")]
         if not choices:
             return None
@@ -1338,7 +1207,7 @@ def _ask_answer_in(body):
 def _answered_get(key):
     with _answered_lock:
         found = _answered.get(key)
-        if found is not None and time.monotonic() - found[2] > MEMO_TTL:
+        if found is not None and time.monotonic() - found[2] > ASK_REPLAY_TTL:
             del _answered[key]
             found = None
         return found
@@ -1348,7 +1217,7 @@ def _answered_put(key, digest, answer):
     with _answered_lock:
         _answered[key] = (digest, answer, time.monotonic())
         _answered.move_to_end(key)
-        while len(_answered) > MEMO_MAX:
+        while len(_answered) > ASK_REPLAY_MAX:
             _answered.popitem(last=False)
 
 
@@ -1432,6 +1301,8 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
                     raise WatchError("invalid_command")
                 if response["choice"] != "deny" and "edit" in prompt:
                     raise WatchError("edit_needs_iphone")   # the API never sends the diff
+                if response["choice"] != "deny" and "effect" in prompt:
+                    raise WatchError("effect_needs_iphone")   # recipients/account are not sent by this API
                 if response["choice"] not in (prompt.get("choices") or ()):
                     raise WatchError("invalid_choice")
                 description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""

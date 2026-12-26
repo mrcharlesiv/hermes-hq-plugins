@@ -94,117 +94,14 @@ def test_malformed_command_is_not_a_whole_approval(watch, monkeypatch, command):
     assert not entry.event.is_set()
 
 
-@pytest.mark.parametrize("retry_after_completion", [False, True])
-@pytest.mark.parametrize("fallback", [False, True])
-def test_timed_out_steer_retry_awaits_same_operation(monkeypatch, retry_after_completion, fallback):
-    module = _load("watch_inflight_retry")
-    authority = Authority()
-    authority.add("s1")
-    authority.add("s2")
-    monkeypatch.setattr(module, "_require", lambda feature: None)
-    monkeypatch.setattr(module, "probe", lambda: {"features": {"steer": True}})
-    monkeypatch.setattr(module, "_caller", lambda *a: (authority, SimpleNamespace(subject="alice")))
-    monkeypatch.setattr(module, "SEND_TIMEOUT", 0.01)
-
-    async def scenario():
-        gate = asyncio.Event()
-        started = []
-
-        async def steer(owner, actor, ref, text, mode):
-            started.append((ref.session_id, text))
-            if text == "slow":
-                await gate.wait()
-                if fallback:
-                    return "idle"
-            return {"status": "steered", "execution_generation": 1}
-
-        monkeypatch.setattr(module, "_steer", steer)
-
-        async def send(text="slow", sid="s1", client_id="retry-watch-1"):
-            body = json.dumps({"client_id": client_id, "text": text, "mode": "steer"}).encode()
-            async def receive():
-                return {"type": "http.request", "body": body}
-            request = Request({"type": "http", "headers": [(b"content-type", b"application/json")]}, receive)
-            return await module.send_message(sid, request, profile="default")
-
-        first = await send()
-        assert first.status_code == 504
-        if retry_after_completion:
-            gate.set()
-            await asyncio.gather(*(entry[1] for entry in module._inflight.values()))
-        retry = asyncio.create_task(send())
-        await asyncio.sleep(0)
-        assert (await send("other", client_id="retry-watch-2")).status_code == 202
-        assert (await send("other-chat", sid="s2")).status_code == 202
-        conflict = await send("changed")
-        assert conflict.status_code == 409
-        gate.set()
-        result = await retry
-        assert result.status_code == 202
-        assert json.loads(result.body)["status"] == ("queued" if fallback else "steered")
-        assert len(authority.submits) == int(fallback)
-        assert (await send()).body == result.body
-        assert started.count(("s1", "slow")) == 1
-        assert not module._inflight
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("expiry", [False, True])
-def test_send_operation_survives_http_cancel_and_has_bounded_life(monkeypatch, expiry):
-    module = _load("watch_inflight_lifetime")
-    authority = Authority()
-    authority.add("s1")
-    monkeypatch.setattr(module, "_require", lambda feature: None)
-    monkeypatch.setattr(module, "probe", lambda: {"features": {"steer": True}})
-    monkeypatch.setattr(module, "_caller", lambda *a: (authority, SimpleNamespace(subject="alice")))
-    monkeypatch.setattr(module, "MEMO_TTL", 0.1 if expiry else 900)
-
-    async def scenario():
-        entered, release = asyncio.Event(), asyncio.Event()
-        deliveries = []
-
-        async def steer(*args):
-            deliveries.append("attempt")
-            entered.set()
-            await release.wait()
-            return {"status": "steered", "execution_generation": 1}
-
-        monkeypatch.setattr(module, "_steer", steer)
-
-        async def send():
-            async def receive():
-                return {"type": "http.request", "body": json.dumps(
-                    {"client_id": "cancel-watch-1", "text": "hi", "mode": "steer"}).encode()}
-            request = Request({"type": "http", "headers": [(b"content-type", b"application/json")]}, receive)
-            return await module.send_message("s1", request, profile="default")
-
-        request = asyncio.create_task(send())
-        await entered.wait()
-        request.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await request
-        if not expiry:
-            release.set()
-        result = await send()
-        if expiry:
-            assert result.status_code == 504
-            assert json.loads(result.body) == {"ok": False, "error": "send_timeout"}
-        else:
-            assert json.loads(result.body)["status"] == "steered"
-        assert (await send()).body == result.body
-        assert deliveries == ["attempt"]
-        assert module._inflight == {}
-
-    asyncio.run(scenario())
-
-
-def test_a_queued_send_can_be_retried_after_the_store_timed_out(monkeypatch):
+@pytest.mark.parametrize("mode", ["queue", "steer", "auto"])
+def test_a_queued_send_can_be_retried_after_the_store_timed_out(monkeypatch, mode):
     """Hermes admits one request_id once, so a retry asks it again instead of repeating a remembered timeout."""
     module = _load("watch_queue_retry")
     authority = Authority()
     authority.add("s1")
     monkeypatch.setattr(module, "_require", lambda feature: None)
+    monkeypatch.setattr(module, "_require_plugin_consent", lambda profile: None)
     monkeypatch.setattr(module, "_caller", lambda *a: (authority, SimpleNamespace(subject="alice")))
     submit, tries = authority.submit, []
 
@@ -218,7 +115,8 @@ def test_a_queued_send_can_be_retried_after_the_store_timed_out(monkeypatch):
 
     async def send():
         async def receive():
-            return {"type": "http.request", "body": json.dumps({"client_id": "queue-watch-1", "text": "hi"}).encode()}
+            return {"type": "http.request", "body": json.dumps(
+                {"client_id": "queue-watch-1", "text": "hi", "mode": mode}).encode()}
         request = Request({"type": "http", "headers": [(b"content-type", b"application/json")]}, receive)
         return await module.send_message("s1", request, profile="default")
 
@@ -227,6 +125,6 @@ def test_a_queued_send_can_be_retried_after_the_store_timed_out(monkeypatch):
         assert (first.status_code, json.loads(first.body)["error"]) == (504, "send_timeout")
         second = await send()
         assert second.status_code == 202 and json.loads(second.body)["ok"] is True
-        assert tries == ["hq-watch:queue-watch-1"] * 2 and not module._inflight
+        assert tries == ["hq-watch:queue-watch-1"] * 2
 
     asyncio.run(scenario())

@@ -27,6 +27,9 @@ Cloudflare Access, or the loopback session token in `X-Hermes-Session-Token`).
   `404 {"detail": "Profile '<name>' does not exist."}`.
 - Only the chat's owner gets in. The watch acts as the signed-in person without operator rights, so Hermes's own
   `authorize` admits only that person's own chats (403 `permission_denied` for anyone else's).
+- Target consent uses literal profile names (including `current`) and that profile's discovered metadata. On a
+  secondary-profile cache miss it uses core's rate-limited rescan, preserving install-directory aliases and disable
+  policy. If metadata is still missing, chat routes refuse with 501 `feature_unavailable`; capabilities offer nothing.
 - Message text, tokens and cookies are never logged.
 
 ## Start-up: `GET /capabilities`
@@ -36,7 +39,7 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 
 ```json
 {"ok": true, "api": 1, "plugin": "0.9.113", "hermes": "1.0.8", "authority": true,
- "features": {"send": true, "steer": true, "events_poll": true, "events_sse": true,
+ "features": {"send": true, "steer": false, "events_poll": true, "events_sse": true,
               "approvals": false, "questions": false, "model": false, "reasoning": false, "favorites": false},
  "limits": {"text_max": 16000, "wait_max": 25.0, "queue_max": 512, "streams_per_caller": 2,
             "sse_max_seconds": 300.0, "sse_heartbeat": 15.0}}
@@ -46,8 +49,9 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
   host with `plugins.isolation: host`, or another bot's profile that Hermes serves from its own plugin host. Then
   `send`, `steer`, `events_poll` and `events_sse` are `false`, and those routes answer 503 `authority_unavailable`.
 - The routes use these Hermes modules: `gateway.session_authority`, `session_contract`, `session_events`,
-  `session_pending_controls`, `session_busy_controls`, `session_cli_turn` and `owner_identity`, and
-  `hermes_cli.web_server_sessions`, `web_server`, `web_server_dashboard` and `web_server_profiles`.
+  `session_pending_controls`, `session_cli_turn` and `owner_identity`, and
+  `hermes_cli.web_server_sessions`, `web_server`, `web_server_dashboard`, `web_server_profiles` and
+  `web_server_plugin_profiles`.
 - A flag is also `false` when this Hermes's internals don't match what the plugin checked at start (Hermes's internals
   aren't a public API). Its routes then answer 501 `feature_unavailable`.
 - On a Hermes where the plugin cannot check who is asking, or whether the bot's profile allows the plugin,
@@ -68,15 +72,13 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 - `client_id` (required): 8 to 128 characters from `A-Za-z0-9._:-`. Make one per message the person sends and reuse it
   for every retry of that message. The send is idempotent on it (for the same person, bot and chat).
 - `text` (required): not blank, at most 16,000 characters (413 `text_too_long`).
-- `mode`: `queue` (default), `steer` or `auto`.
-  - `queue`: Hermes's own durable queue. The message runs as the chat's next turn, or now if the chat is idle.
-  - `steer`: into the running reply, when it can safely get there. Otherwise it is queued (see `fallback_reason`).
-  - `auto`: steer only when the chat's own busy mode is `steer` (as the app does). Otherwise it is queued.
+- `mode`: `queue` (default), `steer` or `auto`. Every mode uses Hermes's own durable queue: the message runs
+  as the chat's next turn, or now if the chat is idle. `steer` and `auto` are compatibility spellings only;
+  the response includes `fallback: "queue"` and `fallback_reason: "steer_unavailable"`. `features.steer` is always false.
 - `origin` (default `{"kind": "watch"}`): only `kind: "watch"` exists. `name` is the device's name, or null. A queued
   message reaches the model with the app's own attribution line, `[Sent from HQ on Apple Watch “Name”]` (without the
   name when it is generic, like "Apple Watch", or empty once cleaned). The chat itself shows only `text`. The cleaning
-  matches the app's `MessageOrigin` byte for byte (`watch-origin-vectors.json`). A steer goes in as typed, without the
-  line, as the app's own steer does.
+  matches the app's `MessageOrigin` byte for byte (`watch-origin-vectors.json`).
 - `voice` (optional bool): accepted, not used in v1.
 - Any other field is 400 `invalid_params`.
 
@@ -84,43 +86,27 @@ The answer is 202. When queued:
 
 ```json
 {"ok": true, "status": "queued", "admission_id": "5ba612b9...", "sequence": 4, "execution_generation": null,
- "cursor": "ff2ff7b7...:0", "mode": "auto", "fallback": "queue", "fallback_reason": "idle"}
+ "cursor": "ff2ff7b7...:0", "mode": "auto", "fallback": "queue", "fallback_reason": "steer_unavailable"}
 ```
 
-`status` is Hermes's own (`queued`, or `started` when it began at once). `fallback` and `fallback_reason` appear only
-when `mode` wasn't `queue` and the message was queued instead:
-
-| `fallback_reason` | Why it was queued |
-|---|---|
-| `idle` | No turn was running: the message is the next turn. |
-| `busy_mode` | `auto`, and the chat's busy mode isn't `steer`. |
-| `no_open_tool` | A turn runs but has no tool call open. Hermes hands a steer to the turn's next model call. While the final answer streams there is no next call, and an app chat's turn would end without the steer. So it is queued, never lost. |
-| `not_delivered` | Hermes refused the steer (another turn, the turn ended meanwhile, a worker that can't take one). |
-| `already_queued` | A retry of a send that already fell back to the queue: Hermes holds it, and it is never steered as well. |
-| `steer_unavailable` | This Hermes has no steer the plugin can use (`features.steer` is false). |
-
-When steered:
-
-```json
-{"ok": true, "status": "steered", "execution_generation": 5, "cursor": "ff2ff7b7...:76", "mode": "steer"}
-```
-
-`status: "unconfirmed"` means Hermes's agent refused the steer after it may already have reached the turn. It is not
-sent again. Show it as "not confirmed" and let the person resend it.
+`status` is Hermes's own (`queued` or `started`; a retry can also be `unknown` or `terminal`). Success means
+admitted, not executed: a non-empty `admission_id` must name the durable submission. A pre-admission cancellation
+(`terminal` / `cancelled` with an empty ID) answers 409 `send_cancelled`, not success. The watch treats this typed
+4xx as not sent, rather than retrying or relaying it through the iPhone. An invalid receipt answers 500 `internal_error`.
 
 Retries:
 
-- The same `client_id` with the same text, mode and origin returns the same answer from memory for 15 minutes. A
-  queued message's retry after that, or after a gateway restart, gets the same `admission_id` back, because Hermes
-  keeps the admission. Its `status` is whatever Hermes says now.
-- The same `client_id` with different content is 409 `admission_conflict`.
-- 504 `send_timeout`: the shared operation exceeded the HTTP wait (20 s). It continues on the same event loop;
-  a retry with the same `client_id` awaits it instead of starting another steer or queue fallback. A request
-  disconnect also leaves that operation intact. Different chats and client IDs proceed independently.
-- Concurrent sends with one `client_id` share one operation, keyed by person, profile and canonical chat.
-  At most 512 operations may be pending. Each has a 15-minute lifetime; if still unresolved it is cancelled and
-  remembered as 504 `send_timeout` for the normal memo window, never automatically dispatched again within that window.
-  Steer deduplication is process-local and bounded: it does not survive restart or expiry of that memo.
+- Hermes owns deduplication: `request_id: hq-watch:<client_id>`, scoped to the same person, bot and canonical chat.
+  The same ID and payload returns the same admission, including after a restart; its status and cursor may change.
+  There is no plugin send memo or in-flight registry.
+- The same `client_id` with different durable content is 409 `admission_conflict`, as core returns it. The original
+  `mode` is echoed but is not part of the durable payload: changing only between accepted modes cannot create a send.
+- Submission starts inside the HTTP request's owner scope after authorization and a fresh consent check. Owner
+  preparation and authorization are not detached. There is no direct steer or later queue fallback.
+- 504 `send_timeout`: at most 20 seconds waiting for the individual shielded core submit. Only that already-started
+  operation can finish after HTTP timeout/cancellation. A slow store commit can still succeed; retry the same ID.
+  A `TimeoutError` raised by the store also answers 504 and stays retryable, with no remembered timeout.
+- Concurrent retries each call core submit, which serializes and deduplicates admission. Different IDs/chats are independent.
 
 `cursor` is the chat's event cursor taken just before the send: poll `events` from it to see this message's turn
 start.
@@ -235,6 +221,9 @@ waiting, or no turn running, is an empty list.
   A file edit (`edit: true`) is always `whole_command: false` and deny-only: the diff is not sent.
   Any allow (`once`, `session`, `always`, or `decision: approve`) is 422 `edit_needs_iphone`, including a direct
   POST without a prior listing. Watch clients may additionally keep edits review-only even when deny is offered.
+  A connector approval carrying an `effect` is also `whole_command: false` and deny-only: recipients/account are not
+  sent by this API. Any allow, including a direct POST or `decision: approve`, is 422 `effect_needs_iphone`.
+  The rule tests presence of `effect` or `edit`, not whether its value is truthy. Review these on the iPhone.
 - Missing, non-string, empty or blank commands are not listed; answering one is 422 `invalid_command`.
 - `summary` is the command's first line, at most 140 characters, for a card's title.
 - A command longer than 8,000 characters, or a description longer than 1,000, is cut: `whole_command` is then `false`
@@ -269,11 +258,11 @@ waiting turn and publishes `approval.settled` / `clarify.settled`, so the card g
 | 401 | `unauthorized` (also Hermes's own `{"detail": "Unauthorized"}`) |
 | 403 | `permission_denied` (another person's chat), `profile_mismatch`, `plugin_consent_withheld` |
 | 404 | `not_found`, `profile_not_found` |
-| 409 | `admission_conflict`, `stale_generation`, `runtime_draining`, `already_answered`, and other refusals Hermes's store names |
+| 409 | `send_cancelled`, `admission_conflict`, `stale_generation`, `runtime_draining`, `already_answered`, and other refusals Hermes's store names |
 | 410 | `ask_gone` |
 | 413 | `text_too_long`, `body_too_large` |
 | 415 | `unsupported_media_type` |
-| 422 | `command_too_long`, `edit_needs_iphone`, `invalid_command`, `jobs_need_iphone` |
+| 422 | `command_too_long`, `edit_needs_iphone`, `effect_needs_iphone`, `invalid_command`, `jobs_need_iphone` |
 | 429 | `too_many_streams` |
 | 500 | `internal_error` (logged with the route and the exception type only) |
 | 501 | `feature_unavailable` |
