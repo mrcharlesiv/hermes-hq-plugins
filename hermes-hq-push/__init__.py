@@ -99,6 +99,11 @@ its due reminders unopened (push.TasksWatcher).
 ``claude setup-token``), from what each reply says, and tells apps why another provider has no number.
 0.9.112: config_yaml.py reads config.yaml with the reader Hermes itself uses, so a connector tool set to Needs approval
 or Auto-review asks on an install without PyYAML too (it ran without asking there).
+0.9.113: watch_api.py adds the Apple Watch's HTTP routes, /watch/v1/... and /watch/asks (hermes-hq-app#1149): send into
+a chat through the durable queue, follow the reply and answer the bot's questions and command approvals behind the
+dashboard's sign-in. Legacy steer/auto requests queue instead; only a shielded submit can outlive HTTP. Named-profile
+consent requires discovered metadata. Unshown file edits and connector effects are deny-only; empty-id cancellations
+are not accepted as sent.
 """
 import importlib.util
 import logging
