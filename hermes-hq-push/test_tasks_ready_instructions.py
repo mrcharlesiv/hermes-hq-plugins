@@ -60,7 +60,8 @@ def test_existing_check_job_refreshes_instruction_without_rescheduling(monkeypat
     at = 1_700_000_000.0
     when = time.strftime("%Y-%m-%dT%H:%M", time.localtime(at))
     job = {"id": "check-fixture", "prompt": old_prompt, "enabled": True,
-           "schedule": {"display": f"once at {when.replace('T', ' ')}"}}
+           "schedule": {"run_at": time.strftime("%Y-%m-%dT%H:%M:00%z", time.localtime(at)),
+                        "display": f"once at {when.replace('T', ' ')}"}}
     updates = []
     cron = types.ModuleType("cron")
     cron.jobs = types.SimpleNamespace(update_job=lambda job_id, patch: updates.append((job_id, patch)))

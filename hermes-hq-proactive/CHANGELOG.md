@@ -2,6 +2,36 @@
 
 What changed in hermes-hq-proactive, newest first. What it does today is in [README.md](README.md).
 
+## 0.9.0-beta.1
+
+This release adds no settings. It makes the plugin say less, and makes what it says worth reading.
+
+- **A nudge is now a question the bot answers first.** An urgent find used to be posted whatever the bot found when it looked. Now the bot looks, and says nothing if it is already handled, not yours, or can wait. A nudge that says nothing, fails or arrives late does not use up the day's allowance.
+- **Never the same thing twice in other words.** Check-ins, heads-ups and nudges share one memory of what you were told in the last three days, and each reads it before it speaks, however long the chat has grown. When something changed (moved, cancelled, delayed), that is news and it is told. A full briefing no longer drops that memory, and a date that only comes closer is not news.
+- **Your other bots all get a word in.** A full briefing used to keep the news of one bot and drop the rest. Now each bot's news is shortened instead, and on a Hermes from late December 2026 on, which takes a longer briefing, a full day fits without shortening. A nudge about something another bot told you also checks if you are already dealing with it there.
+- **A window is not a deadline.** "Pickup 9 to 10" no longer becomes "do this by 9". The scan sees the time of every chat line and every report of your other bots, so an old "tomorrow" stays on its own day, and it reads the newest answer further.
+- **Never too late, never on top of each other.** A find that is less than 20 minutes away, or already past, is not posted. A nudge waits when the bot spoke in the last hour or a check-in is due within 45 minutes, unless waiting would make it too late. When one of two things cannot wait, both go in one message.
+- **The open list stays short and true.** It holds 25 items at most, plus what you put there yourself: urgent ones, then the nearest dates and the newest finds side by side, so far-off dates no longer push out what came in today. A passed date, something nobody mentioned again and a second copy of the same thing are let go, and the page says why. What you added by hand, reopened or keep in Tasks stays. Something let go comes back when it matters again.
+- **It writes down far less.** The chat scan keeps only what is really open and really yours: someone is waiting on you, your own work is overdue, or money, access, security or a legal date is at stake.
+- **Mail is judged by what it says.** With **Read Mail and Calendar Directly** on, the hourly scan, check-ins and heads-ups now see the first lines of each new mail (with `spark`), not only its subject. A reminder addressed to someone else, a thank-you or a thread you already answered no longer becomes an open item, and a real warning behind a dull subject gets noticed.
+- **A full day fits, and so does a full week.** Only the first 8 meetings of a day and the first 30 of a week were looked at, so an afternoon clash or a free gap at the end of the week went unseen. A day of big meetings was cut off and read as nonsense, and a long briefing lost whole parts (your open items, other bots' news, even your mail). Each part is now shortened instead, and says so. A calendar that could not be read is no longer taken for an empty day.
+- **A warning that comes back is not old news.** The daytime look used to stay silent when an old chat already mentioned the matter, even if nobody had done anything about it. Now only what you were told lately or have settled counts, and your own chat is checked before anything is said. When two things cannot wait, one message says both. And when something broke this morning, the time it broke is no longer taken for a deadline that has passed.
+- **Passwords and codes in mail and invites are masked in more places**, and one in an invite no longer hides the rest of the calendar.
+- **It knows what you have settled.** An item that is close now carries its latest facts, so a check-in does not suggest again what you already chose.
+- **Check-ins leave out** news with nothing to do, other people's matters and the bot's own bookkeeping, and put related things together.
+- **An urgent find is not held back by the page's daily limit on suggestions.** Only the nudge allowance counts.
+- **It keeps up when plans move.** When a watched trip or event moves, its warnings move with it, and when you say it is cancelled they stop. A deadline that moves up to an earlier day is news, even if you heard about the item this morning. Times on the other side of a clock change are no longer an hour off.
+- **Like things stay apart.** The water bill and the gas bill are two items, and so are the same request from two people.
+- **Nothing is lost on the way.** A nudge whose turn failed goes back in line and keeps its own deadline, a heads-up found while you were typing is said within the hour, a look that crashed looks again, a known item that turns urgent speaks up, a find that meets a used-up allowance goes in the next check-in, and a busy week no longer hides what has gone quiet.
+- **A date with no time means the end of that day** (5 PM), so something due today is not late all day. A watched date is never brought up after it has passed.
+- **Put Overdue Items First** and **Days before something counts as gone quiet** now shape the check-in itself.
+- A morning check-in that ran out of time is tried once more, even if it had already started reading.
+
+### Removed
+
+- The hourly scan no longer writes its own drafts and briefs with the small model. The bot does the work itself when it speaks. `force_brief` is still accepted from an older app and does nothing.
+- `/proactivity brief` now shows the same list as `/proactivity loops`.
+
 ## 0.8.0-beta.4
 
 - GBrain check-ins now use the page snippets returned by GBrain’s keyword search. They skip private fact results.

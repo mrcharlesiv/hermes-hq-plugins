@@ -2,6 +2,7 @@
 nothing a test reads or writes can reach the computer's own ~/.hermes (its config.yaml, state.db or plugins)."""
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,26 @@ def _isolate_task_title_worker(request, monkeypatch):
     if request.node.path.name != 'test_task_titles.py':
         import tasks
         monkeypatch.setattr(tasks.task_titles, 'schedule', lambda store: None)
+
+
+@pytest.fixture
+def two_clocks(monkeypatch, tmp_path):
+    """``two_clocks(server, hermes, bot="otto")``: this process on ``server``'s time zone, and a bot's home whose
+    config.yaml sets ``hermes``. Its path. The process gets its own zone back afterwards."""
+    pytest.importorskip("hermes_time")
+    monkeypatch.delenv("HERMES_TIMEZONE", raising=False)
+
+    def setup(server, hermes, bot="otto"):
+        monkeypatch.setenv("TZ", server)
+        time.tzset()
+        home = tmp_path / bot
+        home.mkdir()
+        (home / "config.yaml").write_text(f"timezone: {hermes}\n", encoding="utf-8")
+        return home
+
+    yield setup
+    monkeypatch.undo()
+    time.tzset()
 
 
 os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="hermes-hq-push-tests-")

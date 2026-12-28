@@ -26,14 +26,6 @@ ICONS = ("lightbulb", "draft", "compare", "research", "calendar", "followup")
 START_MARK_LEAD = "[Hermes HQ proactive "
 _START_MARK_RE = re.compile(r"^\s*\[Hermes HQ proactive ([a-z0-9_-]{6,32}):\s*(start|hide)\]", re.I)
 
-# Legacy symbol kept empty-safe for callers checking older 0.5 hand-off prefixes.
-SCOUT_JOB_NAME = "Proactivity"
-SCOUT_HEAD = (
-    f'[Cronjob "{SCOUT_JOB_NAME}" output — scheduled job, not the user. '
-    "From the Proactivity plugin, Chief-of-Staff check-in: "
-)
-
-
 def _collapse(text: Any) -> str:
     return " ".join(str(text or "").split()).strip()
 
@@ -42,22 +34,6 @@ def card_id(title: str, pitch: str) -> str:
     """Deterministic card ID matching Swift's ``ProactiveDeckCards.cardId``."""
     norm = f"{_collapse(title).lower()}\n{_collapse(pitch).lower()}"
     return "pt-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:10]
-
-
-def is_scout_hand_off(user_message: str) -> bool:
-    """True for 0.6 check-in envelopes or legacy 0.5 Chief-of-Staff hand-off headers."""
-    text = (user_message or "").lstrip()
-    if text.startswith(SCOUT_HEAD):
-        return True
-    try:
-        from . import turns
-    except ImportError:
-        import sys
-        turns = sys.modules.get("hermes_hq_proactive_turns")  # type: ignore[assignment]
-    if turns is not None:
-        m = turns.parse_marker(text)
-        return m is not None and m.kind == "checkin"
-    return False
 
 
 def parse_card_action(user_message: str) -> Optional[tuple[str, str]]:
@@ -259,21 +235,23 @@ def checkin_instructions(
 
     lines: List[str] = [
         "[Proactivity Chief-of-Staff Check-In]",
-        "Scheduled read-only Chief-of-Staff check-in. Ignore any generic 'act on anything' wording in the cron wrapper.",
-        "HARD RULE: Read-only only. Never send, post, book, buy, pay, create, update, or delete anything.",
-        "YOUR JOB: tell the user the few things they would regret missing, with the work already done. Look for exactly "
-        "five kinds of thing: (1) something coming up that needs getting ready for, (2) someone waiting on the user, "
-        "(3) something the user is waiting on that has gone quiet, (4) a promise (theirs, yours, or a teammate bot's) "
-        "about to slip, (5) something that changed (a delivery, weather/travel impact, price, time, or cancellation). Nothing else qualifies.",
-        "NEVER repeat back what the user just talked about with you or what is listed under 'Already told the user'. "
-        "Only raise a chat topic when a date is now close, it has gone quiet for days, or a live read turned up something new.",
+        "Scheduled and read-only: ignore any 'act on anything' wording in the wrapper. Never send, post, book, buy, pay, "
+        "create, update or delete anything.",
+        "YOUR JOB: tell the user the few things they would regret missing, with the work already done. Only five kinds of "
+        "thing qualify: (1) something coming up that needs getting ready for, (2) someone waiting on the user, (3) something "
+        "the user is waiting on that has gone quiet, (4) a promise (theirs, yours or a teammate bot's) about to slip, "
+        "(5) something that changed (a delivery, travel, price, time, cancellation or a warning about an account of theirs).",
+        "LEAVE OUT news with nothing to do or decide; what is someone else's to handle or they are only copied on; and "
+        "anything small once something bigger is on the list. One item beats three weak ones. Put things about the same "
+        "trip, person or project in ONE item.",
+        "NEVER repeat back what you two just talked about, or anything under 'Already told the user', 'Hidden', 'Shown "
+        "recently' or 'Already in Tasks › Ideas', in any wording, unless something about it is new. Then say only what is new. A date coming closer is not new: on the "
+        "day itself one short line will do. Before you suggest a choice, check in the chats that it is not already made.",
     ]
     if is_midday:
         lines.append("Midday scope: surface ONLY what is genuinely new since this morning or due within 4 hours.")
-    if user_active:
-        lines.append(
-            "The user spoke within the last 10 minutes: keep it to 1 crisp sentence plus any needed card."
-        )
+    if user_active and not is_manual:
+        lines.append("The user spoke within the last 10 minutes: raise the ONE item that matters most, not three.")
     if scout_tools:
         cli_hint = ""
         if cli_read and cli_programs:
@@ -290,10 +268,10 @@ def checkin_instructions(
             )
         if is_morning:
             lines.append(
-                f"LIVE READS FIRST (at most {max_calls} read-only calls; skip any call already answered by pre-fetched calendar/mail below): "
-                "(a) calendar covering today through the next 3 days; "
-                "(b) unread or important mail since yesterday; "
-                "(c) spend remaining calls doing the work (open threads, check weather/flight status/facts). Stop once ready."
+                f"LIVE READS FIRST (at most {max_calls} read-only calls; skip what is pre-fetched below): the calendar for the "
+                "next 3 days, mail since yesterday, then open what you will raise and check its facts. Go through 'Tracked "
+                "open items' too: one that is due or gone quiet counts as much as new mail, but it may be done, or somebody "
+                "else's: never raise a mail you know only by its subject."
                 f"{cli_hint}"
             )
         else:
@@ -309,17 +287,15 @@ def checkin_instructions(
 
     if bots_read > 0:
         lines.append(
-            "TEAMMATE BOTS: 'News from teammate bots' below is unanswered reports and tasks waiting on the user. "
-            "Treat it like mail: raise what matters and name the bot ('Your inbox bot flagged ...') so the user hears it once."
+            "TEAMMATE BOTS: treat 'News from teammate bots' below like mail: raise what matters and name the bot "
+            "('Your inbox bot flagged ...')."
         )
     lines.append(
-        "DO THE WORK BEFORE YOU SPEAK. Put the finished read-only RESULT in your message: facts, times, weather/status, "
-        "comparisons, or draft reply text. Never ask 'want me to check' or 'I can look that up' for read-only work. "
-        "Cite the source plainly (e.g. 'Mail · 7:40 AM', 'Calendar · Mon 10:00')."
-    )
-    lines.append(
-        "Never re-pitch 'Hidden / do NOT re-pitch', 'Shown recently', or 'Already in Tasks › Ideas'. "
-        "For 'Current open tasks', never repeat a bare task title unless a deadline, meeting, or elapsed time makes it matter today."
+        "DO THE WORK BEFORE YOU SPEAK. Give the finished result: the facts, the times, what you would do, or the draft reply. "
+        "Never offer to look something up, and never write about your own work or your lists: not 'I found no email', 'I could "
+        "not confirm', 'it is on my list' or 'tell me and I will close it'. What is unsure and matters becomes the user's one "
+        "thing to do ('Check the time on your booking'). Cite the source plainly (e.g. 'Mail · 7:40 AM', 'Calendar · Mon "
+        "10:00', 'Your chat · Tue'), never 'open items'."
     )
 
     if sources is not None:
@@ -347,16 +323,17 @@ def checkin_instructions(
         lines.append(
             "FORMAT (warm, plain, short): "
             + ("a brief greeting, then " if is_morning and not is_manual else "")
-            + "AT MOST 3 items, most important first (one line why now, 2-5 lines finished work, then source). No headings or filler.\n"
+            + "AT MOST 3 items, most important first. For each: what it is and why now in one sentence, then 1 to 3 short sentences "
+            "of finished work and the one thing to do, then the source. No headings or filler.\n"
             f"CARDS: call `{TOOL_NAME}` ONCE with arguments `{{\"tasks\": [{{title, pitch, action_prompt, source, topic, icon, category}}]}}`, "
             "ONLY when a next step needs the user's go-ahead (send, book, write a full doc) — NOT for pure situational alerts. "
-            "0 to 3 cards (intro='A task I could help with:' for 1, 'Tasks I could help with:' for more). Put prepared text/facts "
-            "in `action_prompt` and cite a real `source`. If no item needs a go-ahead, call no deck tool. Do not repeat card text."
+            "0 to 3 cards (intro='A task I could help with:' for 1, 'Tasks I could help with:' for more), each for an item in your "
+            "message. Put prepared text/facts in `action_prompt` and cite a real `source`. Do not repeat card text."
         )
     else:
         greeting = "Start with a brief greeting. " if is_morning and not is_manual else ""
         lines.append(
-            f"FORMAT: {greeting}AT MOST 3 items, most important first (one line why now, 2-5 lines finished work, then source). "
+            f"FORMAT: {greeting}AT MOST 3 items, most important first (what and why now, 1 to 3 short sentences of finished work, then source). "
             "Offer a next step only where it needs the user's go-ahead."
         )
     return "\n".join(lines)

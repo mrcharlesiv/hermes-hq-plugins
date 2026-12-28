@@ -67,6 +67,7 @@ HISTORY_WEEKS = 12
 PAGE_KEY = "goal:"            # a goal's page in task_pages: "goal:<id>" (a task's is its bare id)
 FOLDED = "folded"             # a held offer its lead was handed at a check-in: folded in, or dropped
 PERSON_TTL = 6 * 3600         # how long a typed turn says "the person is in this chat"
+RUN_ROOM = 15 * 60            # planned from inside a check-in run, the next one is at least this far off
 SETUP_KEYS = ("name", "why", "due", "measure")   # a plan offer's set-up fields: what it may set on the goal
 BUILT_ON_CAP = 3              # a plan offer's built_on: what the plan rests on, a line each
 BUILT_ON_MAX = 90
@@ -163,7 +164,8 @@ def progress(goal: dict, under: list[dict]) -> tuple[float | None, str | None]:
 
 def _day(iso) -> date | None:
     try:
-        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone().date()
+        moment = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return (moment.astimezone(tasks.hermes_zone()) if moment.tzinfo else moment).date()
     except ValueError:
         try:
             return date.fromisoformat(str(iso)[:10])
@@ -177,7 +179,7 @@ def pace(goal: dict, under: list[dict], now: float) -> dict:
     share, basis = progress(goal, under)
     out = {"progress": None if share is None else round(share, 3), "basis": basis}
     due, made, today = _day(goal.get("due")) if goal.get("due") else None, _day(goal.get("created_at")), \
-        datetime.fromtimestamp(now).date()
+        tasks.local_time(now).date()
     if due and made:
         total, gone = (due - made).days, (today - made).days
         out.update(days_total=total, days_gone=gone, days_left=(due - today).days,
@@ -186,11 +188,11 @@ def pace(goal: dict, under: list[dict], now: float) -> dict:
 
 
 def _slot(review: dict, now: float, weeks: int = 0) -> float:
-    """This week's (Monday-based) check-in moment in the gateway's own time, ``weeks`` on from it."""
-    today = datetime.fromtimestamp(now).date()
+    """This week's (Monday-based) check-in moment on Hermes's clock, ``weeks`` on from it."""
+    today = tasks.local_time(now).date()
     day = today - timedelta(days=today.weekday()) + timedelta(days=review["day"] + 7 * weeks)
     hour, minute = (int(p) for p in review["time"].split(":"))
-    return datetime(day.year, day.month, day.day, hour, minute).timestamp()
+    return tasks.from_wall(datetime(day.year, day.month, day.day, hour, minute)).timestamp()
 
 
 def last_slot(goal: dict, now: float) -> float | None:
@@ -400,7 +402,7 @@ def _clean_built_on(value) -> list[str]:
 
 
 def _slot_words(at: float) -> str:
-    moment = datetime.fromtimestamp(at)
+    moment = tasks.local_time(at)
     return f"{moment.strftime('%a %b')} {moment.day}"
 
 
@@ -923,8 +925,8 @@ def context_for(*, store, profile: str, platform: str = "", parent_session_id: s
 # ---------------------------------------------------------------------------
 
 def _quiet_at(settings: dict, moment: float) -> bool:
-    local = time.localtime(moment)
-    minutes = local.tm_hour * 60 + local.tm_min
+    local = tasks.local_time(moment)
+    minutes = local.hour * 60 + local.minute
     start, end = tasks._hhmm_minutes(settings["quiet_start"]), tasks._hhmm_minutes(settings["quiet_end"])
     if start == end:
         return False
@@ -934,9 +936,9 @@ def _quiet_at(settings: dict, moment: float) -> bool:
 def _quiet_end_after(settings: dict, moment: float) -> float:
     """The first quiet-hours end after ``moment`` (the same day's, or the next day's)."""
     hour, minute = (int(p) for p in settings["quiet_end"].split(":"))
-    day = datetime.fromtimestamp(moment).date()
+    day = tasks.local_time(moment).date()
     for add in (0, 1):
-        when = datetime(day.year, day.month, day.day, hour, minute) + timedelta(days=add)
+        when = tasks.from_wall(datetime(day.year, day.month, day.day, hour, minute) + timedelta(days=add))
         if when.timestamp() > moment:
             return when.timestamp()
     return moment + 86400
@@ -953,9 +955,10 @@ def run_at(store, profile: str) -> float | None:
     if not slots:
         return None
     at = max(min(slots), now + 90)
-    today = datetime.fromtimestamp(now).date()
-    if datetime.fromtimestamp(at).date() == today and store.prep_runs_left() <= 0:
-        at = datetime.combine(today + timedelta(days=1), datetime.min.time()).timestamp()   # the limit is per day
+    today = tasks.local_time(now).date()
+    if tasks.local_time(at).date() == today and store.prep_runs_left() <= 0:
+        tomorrow = datetime.combine(today + timedelta(days=1), datetime.min.time())
+        at = tasks.from_wall(tomorrow).timestamp()   # the limit is per day
     if _quiet_at(settings, at):
         at = _quiet_end_after(settings, at)
     return at
@@ -965,15 +968,17 @@ def ensure_checkin_job(at: float, store, profile: str) -> str | None:
     """"Goal check-in": one run at ``at`` for ``profile``, in the active schedule (made, moved, or turned back on).
     Its id. Known by the id recorded when it was made, never by its name alone."""
     from cron import jobs as cron_jobs
-    when = time.strftime("%Y-%m-%dT%H:%M", time.localtime(at))
+    when = tasks.local_time(at).isoformat(timespec="minutes")   # with its offset, like tasks.ensure_check_job
     job = tasks.own_job(cron_jobs, store, "checkin", profile, CHECKIN_JOB_NAME, CHECKIN_JOB_MARK)
-    if job is None:
+    if job is None or tasks.spent(job):
+        tasks.clear_finished_jobs(cron_jobs, CHECKIN_JOB_NAME, CHECKIN_JOB_MARK)
         job = tasks.create_own_job(cron_jobs, store, "checkin", profile, CHECKIN_JOB_NAME, prompt=CHECKIN_JOB_PROMPT,
                                    schedule=when)
         log.info("hermes-hq-push: goal check-in job set for %s", when)
         return job["id"]
     updates = {}
-    if (job.get("schedule") or {}).get("display") != f"once at {when.replace('T', ' ')}" or not job.get("enabled", True):
+    if (tasks._when((job.get("schedule") or {}).get("run_at")) != tasks._when(when)
+            or not job.get("enabled", True)):
         updates.update(schedule=when, enabled=True, state="scheduled")
     if job.get("prompt") != CHECKIN_JOB_PROMPT:
         updates["prompt"] = CHECKIN_JOB_PROMPT
@@ -986,14 +991,15 @@ def remove_checkin_job(store, profile: str) -> None:
     tasks.remove_own_job(store, "checkin", profile, CHECKIN_JOB_NAME, CHECKIN_JOB_MARK)
 
 
-def reconcile_checkin_job(store, profile: str, home=None) -> None:
-    """``profile``'s check-in job: armed for its next due slot while it leads an active goal with a check-in (and
-    Tasks and Goals are on), removed otherwise. In ``home``'s schedule (``None`` = the active one). Never raises."""
+def reconcile_checkin_job(store, profile: str, home=None, wait: float = 0) -> None:
+    """``profile``'s check-in job: armed for its next due slot (``wait`` seconds from now at the earliest) while it
+    leads an active goal with a check-in (and Tasks and Goals are on), removed otherwise. In ``home``'s schedule
+    (``None`` = the active one). Never raises."""
     try:
         with tasks._cron_home(home):
             at = run_at(store, profile)
             if at is not None:
-                ensure_checkin_job(at, store, profile)
+                ensure_checkin_job(max(at, store.clock() + wait), store, profile)
             else:
                 remove_checkin_job(store, profile)
     except Exception:
@@ -1031,7 +1037,7 @@ def in_checkin_run(session_id, store_for: Callable, profile: str) -> bool:
     if not job_id:
         return False
     try:
-        return job_id == tasks.recorded_job_id(store_for(), "checkin", profile)
+        return tasks.was_own_job(store_for(), "checkin", profile, job_id)
     except Exception:
         return False
 
@@ -1329,7 +1335,9 @@ def register_tools(ctx, store_for: Callable, profile: Callable[[], str], notify:
                     notify(goal, made, bot)
                 except Exception:
                     log.debug("hermes-hq-push: goal check-in push not sent", exc_info=True)
-            reconcile_checkin_job(store, bot, tasks.bot_home(bot))
+            # The other goals due now are still this run's to look at: no second run starts beside it.
+            wait = RUN_ROOM if in_checkin_run(session_id, store_for, bot) else 0
+            reconcile_checkin_job(store, bot, tasks.bot_home(bot), wait)
         return json.dumps(out, ensure_ascii=False)
 
     def handle_update(args, **kwargs):

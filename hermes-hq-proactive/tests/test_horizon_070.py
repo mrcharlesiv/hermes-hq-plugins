@@ -88,10 +88,10 @@ class _FakeRes:
             self.usage = _FakeUsage()
 
 
-# ── 1. Hard 8,800-char pre_llm_call ceiling across ALL slots ───────────────────
+# ── 1. Hard pre_llm_call ceiling across ALL slots ───────────────────
 
-def test_hard_8800_char_ceiling_across_all_slots_and_huge_packets(tmp_path: Path):
-    """Worst-case packet + instructions MUST NEVER exceed 8,800 chars (Hermes spills at 10,000)."""
+def test_hard_ceiling_across_all_slots_and_huge_packets(tmp_path: Path):
+    """Worst-case packet + instructions must never exceed what Hermes hands over whole."""
     home = tmp_path / "home"
     (home / "profiles").mkdir(parents=True)
     main_db = home / "state.db"
@@ -191,7 +191,7 @@ def test_hard_8800_char_ceiling_across_all_slots_and_huge_packets(tmp_path: Path
             rendered = packet.render_evening_context(pkt, settings=cfg)
         else:
             rendered = packet.render_checkin_context(pkt, settings=cfg, deck_cards=True)
-        assert len(rendered) <= packet.MAX_TOTAL_CONTEXT_CHARS, f"slot={slot} exceeded cap: {len(rendered)}"
+        assert len(rendered) <= packet.context_room(), f"slot={slot} exceeded cap: {len(rendered)}"
         assert "FAKESECRETTOKEN" not in rendered
         assert "WORLD ENRICHMENT" in rendered
         assert "Upcoming horizon watches due now" in rendered
@@ -201,7 +201,6 @@ def test_hard_8800_char_ceiling_across_all_slots_and_huge_packets(tmp_path: Path
 
 def test_strict_json_schemas_fallback_and_warning_logging(tmp_path: Path, caplog):
     _assert_all_objects_deny_additional_properties(sweep._SCAN_SCHEMA, "SCAN_SCHEMA")
-    _assert_all_objects_deny_additional_properties(sweep._DRAFT_SCHEMA, "DRAFT_SCHEMA")
 
     # Verify ensure_strict_schema fixes arbitrary nested schemas.
     loose = {
@@ -421,7 +420,7 @@ def test_loop_hygiene_elapsed_pre_event_autoclose_and_passive_waitlist(tmp_path:
 
     # Elapsed pre_event auto-resolves instead of firing "Past its date" urgent nagging!
     st = ProactiveStore(data_dir=tmp_path / "hyg", sync_hermes_config=False)
-    st.update_settings({"enabled": True, "scan_recent_chats": False, "stale_waiting_days": 3})
+    st.update_settings({"enabled": True, "scan_recent_chats": False, "stale_waiting_days": 3, "finds_go_to": "page"})
 
     past_ev, _ = st.add_loop(kind="pre_event", title="Prep for quarterly board demo", due_at=policy.iso_utc(NOW_UTC - timedelta(hours=6)))
     in_progress_ev, _ = st.add_loop(kind="pre_event", title="Prep for lunch workshop", due_at=policy.iso_utc(NOW_UTC - timedelta(hours=1)))
@@ -434,7 +433,7 @@ def test_loop_hygiene_elapsed_pre_event_autoclose_and_passive_waitlist(tmp_path:
         conn.execute("UPDATE loops SET updated_at=? WHERE id IN (?, ?)", (old_ts, passive_wl["id"], normal_stale["id"]))
         conn.commit()
 
-    ev_out = sweep.evaluate_signals(st, now_utc=NOW_UTC, now_local=NOW_UTC.astimezone(CHICAGO))
+    ev_out = sweep.evaluate_signals(st, now_utc=NOW_UTC, now_local=NOW_UTC.astimezone(CHICAGO), in_chat=False)
     sig_loop_ids = [s.loop_id for s in ev_out["signals"]]
     # Past pre_event auto-closed as elapsed; in-progress pre_event quiet; passive waitlist quiet; normal stale surfaced!
     assert st.get_loop(past_ev["id"])["status"] == "resolved"
@@ -451,7 +450,7 @@ def test_loop_hygiene_elapsed_pre_event_autoclose_and_passive_waitlist(tmp_path:
     assert refreshed["updated_at"] == old_ts
     assert refreshed["check_after"] is not None
     # Even if that offer expires 2 days later, check_after prevents immediate re-nagging!
-    ev_later = sweep.evaluate_signals(st, now_utc=NOW_UTC + timedelta(days=2), now_local=(NOW_UTC + timedelta(days=2)).astimezone(CHICAGO))
+    ev_later = sweep.evaluate_signals(st, now_utc=NOW_UTC + timedelta(days=2), now_local=(NOW_UTC + timedelta(days=2)).astimezone(CHICAGO), in_chat=False)
     assert normal_stale["id"] not in [s.loop_id for s in ev_later["signals"]]
 
 
@@ -646,12 +645,12 @@ def test_night_before_flight_horizon_and_situational_alert_lifecycle(tmp_path: P
          mock.patch.object(chat.Door, "say", _fake_say):
         c_ev = pre_llm(user_message=turns.evening_prompt(), session_id="cron_ev_1", turn_id="t_ev_1", platform="cron")
         assert c_ev is not None
-        assert len(c_ev["context"]) <= packet.MAX_TOTAL_CONTEXT_CHARS
+        assert len(c_ev["context"]) <= packet.context_room()
         assert "Proactivity Night-Before Horizon Lookahead" in c_ev["context"]
         assert "WORLD ENRICHMENT" in c_ev["context"]
         assert "UA 412" in c_ev["context"]
         # Recent Bot Chat anti-duplication is present!
-        assert "Already told the user in this chat recently" in c_ev["context"]
+        assert "Already told the user (do not repeat" in c_ev["context"]
         assert "8:30 AM sync instance" in c_ev["context"]
 
         # Flight watch was auto-created!
@@ -681,7 +680,7 @@ def test_night_before_flight_horizon_and_situational_alert_lifecycle(tmp_path: P
 
         # Hand-off delivered into Bot Chat: situational alert FORBIDS proactive_task_deck!
         bc_ctx = pre_llm(user_message=sent_envelopes[0], session_id="bc_priv", turn_id="t_bc_sit", platform="desktop")
-        assert bc_ctx is not None and "[Proactivity Situational Alert]" in bc_ctx["context"]
+        assert bc_ctx is not None and "[Proactivity Heads-Up]" in bc_ctx["context"]
         assert "leave earlier than usual" in bc_ctx["context"]
         assert pre_tool(tool_name="proactive_task_deck", args={}, session_id="bc_priv", turn_id="t_bc_sit")["action"] == "block"
         post_llm(user_message=sent_envelopes[0], session_id="bc_priv", turn_id="t_bc_sit", assistant_response="Alert: weather for tomorrow morning's drive to AUS.")
@@ -997,14 +996,14 @@ def test_gws_prefetch_dashboard_evening_preview_and_anthropic_schema_subset(tmp_
         ev_body = r_ev.json()
         assert ev_body["slot"] == "evening"
         assert "(evening check-in;" in ev_body["rendered"]
-        assert len(ev_body["rendered"]) <= packet.MAX_TOTAL_CONTEXT_CHARS
+        assert len(ev_body["rendered"]) <= packet.context_room()
 
         r_rad = client.get("/api/plugins/hermes-hq-proactive/packet/preview?slot=radar")
         assert r_rad.status_code == 200
         assert r_rad.json()["slot"] == "radar"
         assert "(radar check-in;" in r_rad.json()["rendered"]
 
-    # 3. Verify _SCAN_SCHEMA & _DRAFT_SCHEMA obey Anthropic DirectSDK strict JSON Schema keyword rules.
+    # 3. Verify _SCAN_SCHEMA obeys Anthropic DirectSDK strict JSON Schema keyword rules.
     allowed_keywords = {
         "type", "properties", "required", "additionalProperties", "items", "enum",
         "description", "title", "anyOf", "oneOf", "allOf", "$defs", "$ref", "const", "nullable",
@@ -1028,7 +1027,6 @@ def test_gws_prefetch_dashboard_evening_preview_and_anthropic_schema_subset(tmp_
             assert node.get("additionalProperties") is False, f"Missing additionalProperties=False at {path}"
 
     _check_anthropic_strict(sweep._SCAN_SCHEMA, "SCAN_SCHEMA")
-    _check_anthropic_strict(sweep._DRAFT_SCHEMA, "DRAFT_SCHEMA")
 
 
 # ── 13. Spark --json UTC->local parsing, all_day, from-lists & metadata guard ──
@@ -1244,7 +1242,7 @@ def test_teammate_bots_and_inbox_calendar_open_item_extraction(tmp_path: Path):
             text_in = blocks[0]["text"] if blocks else ""
             self.payloads.append(text_in)
             if purpose == "proactive_teammate_bots_scan":
-                # Return 8 items to prove the old 5-item cap is lifted!
+                # One more than a pass may add: the rest are not worth a place on the list.
                 loops_out = [
                     {"kind": "commitment", "title": "Review Northstar Hosting renewal notice", "detail": "@mailbot flagged due June 15", "due_at": "2026-06-15T17:00:00Z"},
                     {"kind": "waiting_on", "title": "Send signed W-9 to Chris", "counterparty": "Chris", "detail": "@mailbot triage"},
@@ -1280,8 +1278,7 @@ def test_teammate_bots_and_inbox_calendar_open_item_extraction(tmp_path: Path):
         assert res1["ran"] is True
         assert res1["bots_scanned"] == 2
         assert res1["inbox_calendar_scanned"] is True
-        # Captured ALL 7 teammate items (> old cap of 5!) + 2 inbox items = 9 open items!
-        assert res1["loops_captured"] == 9
+        assert res1["loops_captured"] == sweep.MAX_LOOPS_PER_LLM_PASS + 2
         open_titles = [lp["title"] for lp in st.list_loops(status="open", limit=30)]
         assert any("Northstar Hosting" in t for t in open_titles)
         assert any("Q3 vendor contract" in t for t in open_titles)

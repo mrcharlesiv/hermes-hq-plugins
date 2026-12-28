@@ -806,18 +806,18 @@ def test_packet_strict_7000_char_cap_secret_masking_and_watch_bots(tmp_path):
     rendered_full = pkt.render(max_chars=25000)
     assert "News from teammate bots" in rendered_full and "@otto" in rendered_full
     assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in rendered_full
-    # Now verify strict 7,000-char cap priority-trims cleanly without leaking any secrets!
-    rendered = pkt.render(max_chars=packet.MAX_PACKET_CHARS)
-    assert len(rendered) <= packet.MAX_PACKET_CHARS
+    # Now verify a strict 7,000-char cap priority-trims cleanly without leaking any secrets!
+    rendered = pkt.render(max_chars=7000)
+    assert len(rendered) <= 7000
     assert "sk-ant-api03-SECRETTOKEN" not in rendered
     assert "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ" not in rendered
     assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in rendered
     assert "[hidden]" in rendered
     assert "Current open tasks" in rendered
 
-    # Combined pre_llm_call check-in context MUST stay safely below Hermes's 10,000-char spill threshold!
+    # The whole context is handed over by Hermes, not swapped for a stub.
     full_ctx = packet.render_checkin_context(pkt, settings=st.get_settings(), deck_cards=True)
-    assert len(full_ctx) < 9500
+    assert len(full_ctx) <= packet.context_room()
 
 
 def test_end_to_end_checkin_deck_dedupe_and_start_unfence_lifecycle(tmp_path):

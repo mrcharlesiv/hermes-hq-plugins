@@ -225,3 +225,131 @@ def test_in_app_chat_distinguishes_bot_chat_telegram_and_cron_runs(monkeypatch):
     state["key"] = ""
     state["env"] = {"HERMES_SESSION_SOURCE": "desktop"}
     assert plugin._in_app_chat() is True
+
+
+def test_in_app_chat_allows_only_pure_inbox_cron_runs(monkeypatch, tmp_path):
+    import contextvars
+    import types
+
+    spec = importlib.util.spec_from_file_location("hermes_hq_push_inbox_cron_t", HERE / "__init__.py")
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+
+    state = {"key": "", "env": {}, "jobs": {}, "targets": {}, "skipped": {}}
+    run_key_var = contextvars.ContextVar("mcp_cost_run_key", default="")
+
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc.bound_session_key = lambda: state["key"]
+    fake_sc.get_session_env = lambda name, default="": state["env"].get(name, default)
+    fake_gw = types.ModuleType("gateway")
+    fake_gw.session_context = fake_sc
+
+    fake_policy = types.ModuleType("tools.mcp.policy")
+    fake_policy._run_key = run_key_var
+    fake_mcp = types.ModuleType("tools.mcp")
+    fake_mcp.policy = fake_policy
+    fake_tools = types.ModuleType("tools")
+    fake_tools.mcp = fake_mcp
+
+    fake_jobs = types.ModuleType("cron.jobs")
+    fake_jobs.get_job = lambda jid: state["jobs"].get(jid)
+
+    def fake_resolve(job, *, for_failure=False, skipped=None):
+        jid = job["id"]
+        if skipped is not None:
+            skipped.extend(state["skipped"].get(jid, []))
+        return list(state["targets"].get(jid, []))
+
+    fake_delivery = types.ModuleType("cron.scheduler_delivery")
+    fake_delivery._resolve_delivery_targets = fake_resolve
+    fake_cron = types.ModuleType("cron")
+    fake_cron.jobs = fake_jobs
+    fake_cron.scheduler_delivery = fake_delivery
+
+    for mod_name, mod in (
+        ("gateway", fake_gw),
+        ("gateway.session_context", fake_sc),
+        ("tools", fake_tools),
+        ("tools.mcp", fake_mcp),
+        ("tools.mcp.policy", fake_policy),
+        ("cron", fake_cron),
+        ("cron.jobs", fake_jobs),
+        ("cron.scheduler_delivery", fake_delivery),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(plugin, "_serves_app_sessions", lambda: False)
+    monkeypatch.setattr(plugin.gateway_logins, "turn", lambda: None)
+
+    # 1. Pure deliver="inbox" cron run -> allowed, and ask_to_act handler returns waiting card.
+    state["jobs"]["job-inbox"] = {"id": "job-inbox", "deliver": "inbox"}
+    state["targets"]["job-inbox"] = [{"platform": "inbox", "chat_id": "", "thread_id": None}]
+    state["env"] = {"HERMES_CRON_SESSION": "1", "HERMES_CRON_AUTO_DELIVER_PLATFORM": "inbox"}
+    tok = run_key_var.set("cron:job-inbox:exec-1")
+    try:
+        assert plugin._in_app_chat() is True
+        ctx = Ctx()
+        plugin.asks.register_tool(ctx, lambda: tmp_path, plugin._in_app_chat)
+        res = json.loads(ctx.tools["ask_to_act"]["handler"]({
+            "question": "Tea or coffee?",
+            "then": "I will log your choice.",
+            "choices": ["Tea", "Coffee"],
+        }))
+        assert res["ask"] == "waiting" and res["id"].startswith("a-")
+    finally:
+        run_key_var.reset(tok)
+
+    # 2. Multi-target deliver="inbox,telegram:123" cron run -> blocked even though targets[0] is inbox.
+    state["jobs"]["job-multi"] = {"id": "job-multi", "deliver": "inbox,telegram:123"}
+    state["targets"]["job-multi"] = [
+        {"platform": "inbox", "chat_id": "", "thread_id": None},
+        {"platform": "telegram", "chat_id": "123", "thread_id": None},
+    ]
+    state["env"] = {"HERMES_CRON_SESSION": "1", "HERMES_CRON_AUTO_DELIVER_PLATFORM": "inbox"}
+    tok = run_key_var.set("cron:job-multi:exec-2")
+    try:
+        assert plugin._in_app_chat() is False
+        ctx = Ctx()
+        plugin.asks.register_tool(ctx, lambda: tmp_path, plugin._in_app_chat)
+        res = json.loads(ctx.tools["ask_to_act"]["handler"]({
+            "question": "Tea or coffee?",
+            "then": "I will log your choice.",
+            "choices": ["Tea", "Coffee"],
+        }))
+        assert res["status"] == "failed"
+    finally:
+        run_key_var.reset(tok)
+
+    # 3. Inbox + skipped secondary target (e.g. unloaded platform) -> fails closed.
+    state["jobs"]["job-skipped"] = {"id": "job-skipped", "deliver": "inbox,slack:C1"}
+    state["targets"]["job-skipped"] = [{"platform": "inbox", "chat_id": "", "thread_id": None}]
+    state["skipped"]["job-skipped"] = ["slack plugin not loaded"]
+    tok = run_key_var.set("cron:job-skipped:exec-3")
+    try:
+        assert plugin._in_app_chat() is False
+    finally:
+        run_key_var.reset(tok)
+
+    # 4. Normal non-inbox cron run -> blocked.
+    state["env"] = {"HERMES_CRON_SESSION": "1", "HERMES_CRON_AUTO_DELIVER_PLATFORM": "telegram"}
+    tok = run_key_var.set("cron:job-inbox:exec-4")
+    try:
+        assert plugin._in_app_chat() is False
+    finally:
+        run_key_var.reset(tok)
+
+    # 5. Colon inside job_id still resolves cleanly; missing run_key or unknown job fails closed.
+    state["jobs"]["daily:poll"] = {"id": "daily:poll", "deliver": "inbox"}
+    state["targets"]["daily:poll"] = [{"platform": "inbox", "chat_id": "", "thread_id": None}]
+    state["env"] = {"HERMES_CRON_SESSION": "1", "HERMES_CRON_AUTO_DELIVER_PLATFORM": "inbox"}
+    tok = run_key_var.set("cron:daily:poll:exec-5")
+    try:
+        assert plugin._in_app_chat() is True
+    finally:
+        run_key_var.reset(tok)
+
+    assert plugin._in_app_chat() is False
+    tok = run_key_var.set("cron:missing-job:exec-6")
+    try:
+        assert plugin._in_app_chat() is False
+    finally:
+        run_key_var.reset(tok)

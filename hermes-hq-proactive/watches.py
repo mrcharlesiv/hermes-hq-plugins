@@ -104,6 +104,7 @@ class WatchCandidate:
     expires_at: str  # ISO UTC
     target: str = ""
     condition: Dict[str, Any] = field(default_factory=dict)
+    moves: str = ""  # the watch this is a new time for
 
 
 @dataclass(frozen=True)
@@ -415,6 +416,7 @@ def candidates_from_llm_watches(
                 expires_at=cond["expires_at"],
                 target=target,
                 condition=cond,
+                moves=str(raw.get("id") or "").strip(),
             )
         )
     return out
@@ -447,13 +449,26 @@ def _same_watch(cand: WatchCandidate, existing: Mapping[str, Any]) -> bool:
     return False
 
 
+def _move(store: Any, watch: Dict[str, Any], cand: WatchCandidate, **also: Any) -> None:
+    """Give a watch its new time. On another day its warnings start over."""
+    day = lambda iso: clock.to_local(policy.parse_iso(iso)).date()
+    cond = {**watch["condition"], "event_at": cand.event_at, "expires_at": cand.expires_at, **also}
+    if day(cand.event_at) != day(watch["condition"]["event_at"]):
+        cond["milestones_fired"] = []
+    watch["condition"] = cond
+    store.update_watch_state(str(watch["id"]), condition=cond)
+
+
 def sync_auto_watches(
     store: Any,
     candidates: Sequence[WatchCandidate],
     *,
     now_utc: Optional[datetime] = None,
 ) -> Dict[str, int]:
-    """Expire elapsed watches and insert deduplicated autonomous horizon watches."""
+    """Expire elapsed watches, follow the ones that moved and insert deduplicated new ones.
+
+    One name is one watch, on its nearest date. The calendar lists everything, so when the time it gave is gone
+    from it, the event moved (``calendar_at``). A chat moves a watch only by naming it."""
     now_utc = now_utc or policy.utc_now()
     with _lock_for_store(store):
         expired = expire_elapsed(store, now_utc=now_utc)
@@ -468,24 +483,44 @@ def sync_auto_watches(
         recent_cutoff = now_utc - timedelta(days=7)
         comparable = [
             w for w in all_watches
-            if w.get("status") == "active"
+            if w.get("status") in ("active", "cancelled")
             or ((policy.parse_iso(w.get("created_at")) or recent_cutoff) >= recent_cutoff)
         ]
+        calendar = [c for c in candidates if c.condition.get("source") == "calendar_prefetch"]
 
         added = 0
-        for cand in candidates:
-            if len(active_auto) + added >= MAX_ACTIVE_AUTO_WATCHES:
-                break
-            if any(_same_watch(cand, existing) for existing in comparable):
+        for cand in sorted(candidates, key=lambda c: c.event_at):
+            live = next((w for w in active_auto if w["id"] == cand.moves), None)
+            if live is not None:
+                _move(store, live, cand)
                 continue
+            live = next((w for w in active_auto if _same_watch(cand, w)), None)
+            if live is not None and cand in calendar:
+                at, was = live["condition"].get("event_at"), live["condition"].get("calendar_at")
+                listed = {c.event_at for c in calendar if _same_watch(c, live)}
+                if not was:
+                    live["condition"]["calendar_at"] = at if at in listed else cand.event_at
+                    store.update_watch_state(str(live["id"]), condition=live["condition"])
+                elif was not in listed and was > policy.iso_utc(now_utc):
+                    _move(store, live, cand, calendar_at=cand.event_at)
+                continue
+            if len(active_auto) + added >= MAX_ACTIVE_AUTO_WATCHES:
+                continue
+            if any(
+                _same_watch(cand, w) and (w.get("status") != "cancelled" or cand.event_at in
+                                          (w["condition"].get("event_at"), w["condition"].get("calendar_at")))
+                for w in comparable
+            ):
+                continue
+            condition = {**cand.condition, **({"calendar_at": cand.event_at} if cand in calendar else {})}
             created = store.add_watch(
                 kind=cand.kind,
                 label=cand.label,
                 target=cand.target,
-                condition=cand.condition,
+                condition=condition,
                 cooldown_hours=4.0,
             )
-            comparable.append({**created, "condition": dict(cand.condition)})
+            comparable.append({**created, "condition": condition})
             added += 1
             store.log_audit(
                 event_type="watch_auto_added",

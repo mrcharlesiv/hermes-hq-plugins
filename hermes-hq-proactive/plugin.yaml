@@ -1,5 +1,5 @@
 name: hermes-hq-proactive
-version: "0.8.0-beta.4"
+version: "0.9.0-beta.1"
 manifest_version: 2
 kind: standalone
 label: "Proactivity (Beta)"
@@ -30,7 +30,7 @@ config_schema:
     default: "prep"
     choices: ["observe", "prep", "full"]
     label: "Speak up"
-    description: "prep = Speak Up on (recommended): check-ins, heads-ups and extra nudges are posted. observe = Speak Up off: keeping track quietly, nothing is posted until you turn Speak Up back on. full = Speak Up on, and Put Overdue Items First (an overdue item is marked Time-sensitive and comes first; never during quiet hours)."
+    description: "prep = Speak Up on (recommended): check-ins, heads-ups and extra nudges are posted. observe = Speak Up off: keeping track quietly, nothing is posted until you turn Speak Up back on. full = Speak Up on, and Put Overdue Items First (what is past its date comes first in the check-in)."
   morning_checkin:
     type: bool
     default: true

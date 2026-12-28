@@ -14,12 +14,16 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
-With version 0.9.113, the Apple Watch can send into a local chat through Hermes's durable queue, follow events,
+With version 0.9.114, the Apple Watch can send into a local chat through Hermes's durable queue, follow events,
 and answer questions and command approvals over HTTP. Retries reuse core admission identity; legacy `steer`/`auto`
 requests queue instead, and `steer` capability is false. Only the single shielded submit can finish after HTTP timeout.
 Consent uses the named bot and discovered plugin metadata, with core's secondary-profile rescan on a cache miss.
 File edits and connector effects not sent by the API are deny-only; malformed commands and empty-id cancellations
 are not accepted as successful actions.
+
+With version 0.9.113, weekly Goal check-ins and a bot's planned looks at a task keep coming. Before, only the first one
+ran. They also follow the time zone set in Hermes, which matters on a rented server or in Docker, where the computer's
+own clock is usually on UTC. Quiet hours and the check-in time now mean the hour in that zone. Update and restart Hermes.
 
 With version 0.9.112, a connector tool set to **Needs approval** or **Auto-review** asks on every Hermes install. Before,
 on an install without the PyYAML package (Hermes only adds it with some extras, such as voice), those settings were
@@ -550,7 +554,7 @@ on, without waking the phone, and a summary names types by their HealthKit ident
 older Hermes HQ still shares only the four it had. Every bot needs its own copy of this version, and it works after
 Hermes restarts.
 
-From version 0.9.113 it also lets Hermes HQ on an **Apple Watch without its iPhone** (on the watch's own LTE or
+From version 0.9.114 it also lets Hermes HQ on an **Apple Watch without its iPhone** (on the watch's own LTE or
 Wi-Fi) send into a chat through Hermes's durable queue, follow the reply as it comes, and answer the
 **bot's questions and command approvals** waiting in that chat. It uses plain HTTP behind the dashboard's own sign-in,
 with no new key, and only the chat's owner gets in. It works while Hermes's

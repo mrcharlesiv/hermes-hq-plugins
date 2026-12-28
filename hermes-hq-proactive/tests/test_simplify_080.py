@@ -9,6 +9,7 @@ import importlib.util
 import json
 import sqlite3
 import subprocess
+import types
 import unittest.mock as mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -134,6 +135,23 @@ def test_night_before_heads_up_has_its_own_allowance_and_skips_quiet_nights(tmp_
         st.add_loop(kind="pre_event", title="Leave for the 7 AM train", due_at="2026-06-11T07:00:00-05:00")
         ctx_ev = pre_llm(user_message=turns.evening_prompt(), session_id="cron_ev_2", turn_id="t2", platform="cron")
         assert "Night-Before Horizon Lookahead" in ctx_ev["context"] and "Skipped" not in ctx_ev["context"]
+        broke = {"title": "New leads stopped reaching the list", "summary": "It was switched off after three errors.",
+                 "source": "Mail · 5:24 PM", "when": policy.iso_utc(EVENING_UTC - timedelta(hours=2))}
+        late = json.loads(alert_fn(broke, session_id="cron_ev_2"))   # when it broke is not a deadline: say so, do not drop it
+        assert late["alerted"] is False and "without `when`" in late["error"] and not sent
+        soon = json.loads(alert_fn({**broke, "when": policy.iso_utc(EVENING_UTC + timedelta(minutes=5))}, session_id="cron_ev_2"))
+        assert soon["alerted"] is False and "no time left" in soon["error"]
+        # Something on the task list is known; that it changed is not. With the user typing, the next hourly check says it.
+        trip = types.SimpleNamespace(title="Flight to Denver", status="ready")
+        until = EVENING_UTC + timedelta(hours=12)
+        flight = {"summary": "The airline has not rebooked it yet.", "source": "Mail · 8:10 PM", "when": policy.iso_utc(until)}
+        with mock.patch.object(pkg.tasks_link, "open_tasks", lambda *a, **k: [trip]), \
+             mock.patch.object(chat.Door, "say", lambda self, text, **kw: {"said": False, "why": "busy"}):
+            known = json.loads(alert_fn({**flight, "title": "Flight to Denver"}, session_id="cron_ev_2"))
+            assert "task list" in known["error"]
+            news = json.loads(alert_fn({**flight, "title": "Flight to Denver cancelled"}, session_id="cron_ev_2"))
+        assert news["why"] == "busy" and st.get_offer(news["offer_id"])["delivered_to"] == "chat"
+        assert policy.parse_iso(st.get_offer(news["offer_id"])["expires_at"]) == until - timedelta(minutes=policy.LEAD_MINUTES)
         res = json.loads(alert_fn({
             "title": "Early train: leave 20 minutes sooner",
             "summary": "Heavy rain is forecast at 6 AM along the station road, so plan extra time.",
@@ -143,6 +161,11 @@ def test_night_before_heads_up_has_its_own_allowance_and_skips_quiet_nights(tmp_
         }, session_id="cron_ev_2"))
         assert res["ok"] is True and res["alerted"] is True and len(sent) == 1
         post_llm(user_message=turns.evening_prompt(), session_id="cron_ev_2", turn_id="t2", assistant_response="ALERTED")
+
+        hour_on = EVENING_UTC + timedelta(hours=1, minutes=5)
+        quiet_from = policy.is_quiet_hours(hour_on.astimezone(CHICAGO), "22:00", "08:00")
+        said = chat.say_waiting(st, chat.Door(tmp_path), quiet=quiet_from, now_utc=hour_on)
+        assert said["said"] == 1 and "Flight to Denver cancelled" in sent[-1]
 
         # The heads-up never counts against the extra nudges, and it is one an evening.
         assert st.nudge_budget(now=EVENING_UTC)["used"] == 1
@@ -261,7 +284,6 @@ def test_waiting_nudges_hold_while_paused_and_count_from_midnight(tmp_path):
         st.update_settings({"paused_until": "tomorrow"})
         out = chat.say_waiting(st, _Door(), now_utc=DAY_UTC)
         assert out["held"] == "paused" and _Door.said == []
-        assert "paused" in chat.HELD["paused"].lower()
         st.update_settings({"paused_until": ""})
         assert chat.say_waiting(st, _Door(), now_utc=DAY_UTC)["said"] == 1
 
@@ -312,7 +334,8 @@ def test_times_without_offset_read_as_local_and_the_scan_prompt_states_now():
     sweep._extract_from_chats_with_llm(_Llm(), "user: the form is due tomorrow 5 pm", open_loops=[],
                                        now_local=DAY_UTC.astimezone(CHICAGO))
     assert seen["instructions"].startswith("Now: 2026-06-10T10:00-05:00 (America/Chicago).")
-    assert "with that offset (-05:00)" in seen["instructions"]
+    # Today's offset would be an hour wrong on the other side of a clock change.
+    assert "like 2026-06-10T17:00, with no offset" in seen["instructions"]
 
 
 # ── 4. "Check In Now": morning path, always an answer, plain failure words ──────────────────────
@@ -617,9 +640,9 @@ def test_watch_bots_follows_config_like_every_other_setting_and_versions_agree(t
         cfg = st.get_settings()
     assert cfg["paused_until"] == "" and cfg["checkin_time"] == "06:00" and cfg["morning_checkin"] is False
 
-    assert policy.BETA_VERSION == "0.8.0-beta.4"
+    assert policy.BETA_VERSION == "0.9.0-beta.1"
     yaml_text = (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert 'version: "0.8.0-beta.4"' in yaml_text and "- proactive_not_this" in yaml_text
+    assert 'version: "0.9.0-beta.1"' in yaml_text and "- proactive_not_this" in yaml_text
 
 
 # ── Review fixes: settings reads, Undo, the morning retry, the upgrade ──────────────────────────

@@ -1758,7 +1758,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
   assert.deepEqual(folds().map((fold) => text(byClass(fold, "hq-pro-row-sub")[0])), [
     "In the order things come",
     "Keeping track · 6 of 6 kinds suggested",
-    "Every hour · nudges after 3 quiet days",
+    "Every hour · gone quiet after 3 days",
     "4 suggestions · 2 time-sensitive",
     "Through connected apps only · no teammates",
   ]);
@@ -1822,7 +1822,7 @@ test("Settings: Advanced is five groups, one open at a time, each in plain words
     { watch_bots: ["wren"] },
   ]);
   assert.equal(text(byClass(ui.tree, "is-center").slice(-1)[0]), "For this bot only · Proactivity (Beta) " + version);
-  assert.equal(version, "0.8.0-beta.4");
+  assert.equal(version, "0.9.0-beta.1");
   assert.equal(manifest.label, "Proactivity", "the page is called Proactivity; the app's settings page keeps (Beta)");
 });
 

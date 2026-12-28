@@ -8,6 +8,7 @@ Registered as `proactive_cli_read` only when `cli_read_enabled` is true in setti
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -108,7 +109,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 DEFAULT_PROGRAMS: Tuple[str, ...] = ("gh", "gws", "spark")
-MAX_READ_BYTES = 128_000
+MAX_READ_BYTES = 400_000   # a full week of meetings, before it is slimmed
 
 _SAFE_ENV_PASSTHROUGH = (
     "HOME",
@@ -380,6 +381,30 @@ def _run_bounded(argv: List[str], *, cwd: str, env: Dict[str, str], timeout: flo
     return rc, out_buf.decode("utf-8", errors="replace"), err_buf.decode("utf-8", errors="replace"), out_over[0]
 
 
+def _slim_events(text: str) -> str:
+    """Spark's calendar JSON without the invite boilerplate. One busy day of guest lists and dial-in notes
+    is longer than the output cap, so the end of the day used to be cut off."""
+    try:
+        events = json.loads(text)["events"]
+        rows = []
+        for ev in events:
+            guests = [g for g in ev.get("attendees") or [] if g.get("email")]
+            row = {k: ev.get(k) for k in ("title", "start", "end", "all_day", "attending_status")}
+            row["calendar"] = (ev.get("calendar") or {}).get("title")
+            row["organizer"] = (ev.get("organizer") or {}).get("email")
+            row["location"] = str(ev.get("location") or "")[:120]
+            row["notes"] = " ".join(str(ev.get("notes") or "").split())[:160]
+            if len(guests) <= 8:
+                row["guests"] = ", ".join(f"{g['email']} ({g.get('status') or 'no answer'})" for g in guests)
+            else:
+                yes = sum(g.get("status") == "accepted" for g in guests)
+                row["guests"] = f"{len(guests)} invited, {yes} accepted"
+            rows.append({k: v for k, v in row.items() if v})
+        return json.dumps({"events": rows}, ensure_ascii=False)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return text
+
+
 def run(
     program: str,
     args: Any,
@@ -389,8 +414,10 @@ def run(
     which_fn: Optional[Callable[[str], Optional[str]]] = None,
     runner: Any = None,
     timeout: float = TIMEOUT_SECONDS,
+    max_chars: int = MAX_OUTPUT_CHARS,
 ) -> Dict[str, Any]:
-    """Validate and execute one read-only CLI command with `shell=False` and bounded memory."""
+    """Validate and execute one read-only CLI command with `shell=False` and bounded memory.
+    *max_chars* is for our own pre-fetch, which parses the answer: cut-off JSON cannot be parsed."""
     ok, err, clean_args = validate_invocation(program, args, allowed_programs=allowed_programs)
     if not ok:
         return {"ok": False, "error": err}
@@ -431,9 +458,11 @@ def run(
     except OSError as exc:
         return {"ok": False, "error": f"Could not run '{prog}': {exc}"}
 
-    truncated = stream_truncated or (len(stdout) > MAX_OUTPUT_CHARS)
-    if len(stdout) > MAX_OUTPUT_CHARS:
-        stdout = stdout[:MAX_OUTPUT_CHARS].rstrip() + "\n… [truncated]"
+    if prog == "spark" and clean_args[0] == "events":
+        stdout = _slim_events(stdout)
+    truncated = stream_truncated or (len(stdout) > max_chars)
+    if len(stdout) > max_chars:
+        stdout = stdout[:max_chars].rstrip() + "\n… [truncated]"
     elif stream_truncated:
         stdout = stdout.rstrip() + "\n… [truncated]"
     stderr = stderr[:2000]

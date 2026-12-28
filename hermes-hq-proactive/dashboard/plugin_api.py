@@ -300,7 +300,7 @@ class WatchCreateBody(BaseModel):
 
 
 class SweepRunBody(BaseModel):
-    force_brief: bool = False
+    force_brief: bool = False   # retired in 0.9; an older app may still send it
 
 
 class CalibrationResetBody(BaseModel):
@@ -501,7 +501,7 @@ def _check_state_unlocked(state: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
+def _run_check(store, key: str, profile: str) -> None:
     pol = _policy()
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
@@ -510,7 +510,6 @@ def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
             store,
             llm=_optional_llm(),
             redact_fn=_optional_redact,
-            force_brief=force_brief,
             trigger="manual",
             home=_checkin().bot_home(),
             profile=profile,
@@ -518,7 +517,6 @@ def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
             door=_door(),
             send=False,   # [proactivity-080] "Update Open Items": nothing is sent
         )
-        result.pop("brief", None)
     except Exception as exc:
         error = f"The check stopped: {type(exc).__name__}: {exc}"[:300]
     with _CHECKS_LOCK:
@@ -531,7 +529,7 @@ def _run_check(store, force_brief: bool, key: str, profile: str) -> None:
         }
 
 
-def _start_check(st, force_brief: bool = False) -> tuple:
+def _start_check(st) -> tuple:
     """Start one background chat scan unless one is already running: ``(started, check_state)``."""
     key = str(st.db_path)
     with _CHECKS_LOCK:
@@ -546,7 +544,7 @@ def _start_check(st, force_brief: bool = False) -> tuple:
     prof = _bot()
     run_ctx = contextvars.copy_context()
     threading.Thread(
-        target=run_ctx.run, args=(_run_check, bound, force_brief, key, prof),
+        target=run_ctx.run, args=(_run_check, bound, key, prof),
         name="hq-proactive-check", daemon=True,
     ).start()
     return True, _check_state(st)
@@ -557,8 +555,7 @@ def trigger_sweep(body: Optional[SweepRunBody] = None) -> Dict[str, Any]:
     st = _store()
     if not st.is_enabled():
         raise HTTPException(status_code=400, detail="Turn Proactivity (Beta) on before running a check.")
-    force_brief = bool(body.force_brief) if body is not None else False
-    started, check = _start_check(st, force_brief)
+    started, check = _start_check(st)
     return {"ok": True, "started": started, "check": check}
 
 

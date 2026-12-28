@@ -30,9 +30,12 @@ It does three kinds of thing. The first two post in the bot's chat. The chat sca
 **The chat scan** runs every hour and keeps the open items current.
 
 - It keeps track of what is left open: things you say you will do, things you are waiting on, and things the bot says it will come back to. These are kept apart from your task list, and it reads your Hermes HQ tasks (read-only) so it never repeats one.
+- It writes down only what is really open and really yours. News, sales mail, threads you are only copied in on, and what the bot is doing right now are left out.
 - It closes an item when the chat shows it got done. You can also close, snooze, edit, drop or reopen one on the page.
+- It keeps the list short: 25 items at most, plus what you added by hand, reopened or keep in Tasks. It lets go of a date that has passed, something nobody mentioned again, and a second copy of the same thing. Those of yours stay until you close them.
 - It reads a chat once the chat has been quiet for 20 minutes. **Update Open Items** on the page reads now, and nothing is sent.
-- When something is overdue or due within a few hours and cannot wait for the next check-in, it may hand one extra nudge to the bot's chat (see Limits). The bot looks into it first, reading only, and writes one message.
+- When something is due within a few hours, or just came in as urgent, and cannot wait for the next check-in, it may hand one extra nudge to the bot's chat (see Limits). The bot looks into it first, reading only, and then decides: one message if you need it now, nothing if it is already handled. A nudge that says nothing does not use up the day's allowance.
+- A nudge is dropped when it comes too late to help or repeats something you were already told, and it waits when the bot spoke in the last hour or a check-in is due within 45 minutes, unless that would make it too late.
 
 **And in ordinary chats:**
 
@@ -66,14 +69,14 @@ The basic settings are the ones in the app and on Hermes's own settings screen. 
 | **Night-Before Heads-Up** (`evening_lookahead`, `evening_time`) | on, 20:30 | See above. |
 | **Daytime Heads-Ups** (`live_radar_hours`) | off | Every 2, 3 or 4 waking hours, on active days. |
 | **Extra Nudges a Day** (`daily_message_budget`) | 1 | Beyond scheduled check-ins. See Limits. |
-| Quiet hours (`quiet_start`, `quiet_end`) | 22:00–08:00 | Extra nudges wait until quiet hours end, heads-ups are skipped, and the hourly scan uses no model. A check-in set inside quiet hours still posts at its time. |
+| Quiet hours (`quiet_start`, `quiet_end`) | 22:00–08:00 | Extra nudges wait; one that is more than 3 hours old by then is dropped, and its open item stays for the next check-in. Heads-ups are skipped, and the hourly scan uses no model. A check-in set inside quiet hours still posts at its time. |
 | **Where It Tells You** (`finds_go_to`) | the chat | The chat; **Tasks › Ideas** in the Hermes HQ app (needs the `hermes-hq-push` add-on); or **Only on the Proactivity page**, which posts nothing in chat at all, not even check-ins. A place that is not there falls back to the next one, and the app shows where finds really go. |
 | Read connected apps (`scout_tools_enabled`) | on | Check-ins and heads-ups read this bot's connected calendar, mail, Slack, Notion and docs, strictly read-only. |
 | GBrain Knowledge Base (`gbrain_enabled`) | off | Look up people, projects and companies in [GBrain](../hermes-hq-gbrain/README.md) during check-ins. Requires the GBrain CLI on the bot’s host. |
 | Main bot reads your other bots (`watch_all_bots`) | on | See [What it reads](#what-it-reads). |
 | Watch For / Leave Alone (`focus_note`, `skip_note`) | empty | In your own words. |
-| **Put Overdue Items First** (Advanced; `autonomy_mode: full`) | off | Something past its date is marked **Time-sensitive** and comes first. Never during quiet hours. |
-| **Read Mail and Calendar Directly** (Advanced; `cli_read_enabled`) | off | Lets runs use `proactive_cli_read` for a strict read-only list of `gh`, `gws` and `spark` commands, with no shell. It also lets a run read mail and calendar before the model starts. |
+| **Put Overdue Items First** (Advanced; `autonomy_mode: full`) | off | What is past its date comes first in the check-in. An urgent one is also marked **Time-sensitive** in Tasks › Ideas and on the page. |
+| **Read Mail and Calendar Directly** (Advanced; `cli_read_enabled`) | off | Lets runs use `proactive_cli_read` for a strict read-only list of `gh`, `gws` and `spark` commands, with no shell. It also lets a run read mail (subjects, and with `spark` the first lines) and calendar before the model starts. |
 | Other Advanced settings | | Only these other bots (`watch_bots`), the hourly scan and its small model (`idle_sweep_enabled`, `allow_llm_in_sweep`), reading recent 1:1 chats and how far back the first scan looks (`scan_recent_chats`, `scan_lookback_hours`), going one step further in chats (`in_turn_enabled`, `max_context_loops`), days before something counts as gone quiet (`stale_waiting_days`), and noticing repeated requests (`pattern_detection_enabled`). |
 
 Times are read on the clock Hermes is set to (`timezone:` in `config.yaml`), or the machine's clock when Hermes has none. That includes dates the model reads out of a chat: it is told the local time and zone, and a time with no offset is read as local time.
@@ -89,7 +92,7 @@ Most settings changed in the app are also written to Hermes's `config.yaml`, and
 | Morning check-in | once a local day |
 | Items in a check-in | 3 at most, with 3 cards at most |
 | Finds in one nudge | 3 at most |
-| The same open item | brought up twice at most |
+| The same thing, in any words | once in three days between check-ins, unless it changed (moved, cancelled, delayed) |
 | Suggestions on the page (`daily_offer_budget`, web page only) | 6 a day (resets at midnight on the Hermes clock) |
 | **Time-sensitive** ones (`daily_interrupt_budget`, web page only) | 2 a day (resets at midnight on the Hermes clock) |
 | Read-only look-ups in a check-in | about 10 (the fence stops it at 14) |
@@ -101,7 +104,7 @@ Most settings changed in the app are also written to Hermes's `config.yaml`, and
 - **This bot's 1:1 chats:** the app, the desktop, the terminal, and a direct message on a messenger. Never group chats and channels, scheduled jobs and their results, or helper agents. A chat it cannot place counts as a group on a messenger and as your own on your machine, so a private note never lands in a group.
 - **Its connected apps,** read-only, during check-ins and heads-ups: calendar, mail, Slack, Notion, docs and memory, through whatever this bot has connected.
 - **Your Hermes HQ tasks and Tasks › Ideas,** read-only, so it never repeats what is already on your list.
-- **On your main bot, your other bots** (16 at most, unless you name some): what each said after its own scheduled jobs that you have not answered, and its tasks waiting on you. The hourly scan also reads new messages in your 1:1 chats with up to 6 of them, to keep their open items current. **Main bot reads your other bots** turns this off; a bot that is not the main one reads only the bots you name for it.
+- **On your main bot, your other bots** (16 at most, unless you name some): what each said after its own scheduled jobs that you have not answered, and its tasks waiting on you. The hourly scan also reads new messages in your 1:1 chats with them, to keep their open items current. **Main bot reads your other bots** turns this off; a bot that is not the main one reads only the bots you name for it.
 - **With Read Mail and Calendar Directly on:** read-only `gh`, `gws` and `spark` commands.
 - **With GBrain Knowledge Base on** under **What It May Read**, check-ins use keyword searches for up to two topics from open items, upcoming events or tasks. The switch also controls access to GBrain tools during check-ins. This permission is independent of the GBrain plugin’s automatic recall for ordinary chats.
 
@@ -130,7 +133,7 @@ All are hidden while Proactivity is off.
 
 ## Commands
 
-- **In a chat:** `/proactivity` (status), `/proactivity on`, `off`, `pause`, `resume`, `mode observe|prep|full`, `scout` (a check-in now), `check` (scan chats now; unlike **Update Open Items** it may post a waiting nudge), `loops`, `taste` (what it has learned), `packet` (what the next check-in would see), `brief` (the open items in short), `reset` (forget what it learned).
+- **In a chat:** `/proactivity` (status), `/proactivity on`, `off`, `pause`, `resume`, `mode observe|prep|full`, `scout` (a check-in now), `check` (scan chats now; unlike **Update Open Items** it may post a waiting nudge), `loops`, `taste` (what it has learned), `packet` (what the next check-in would see), `brief` (the same as `loops`), `reset` (forget what it learned).
 - **In a terminal:** `hermes proactivity on` and the same words. (`hermes proactive …` from 0.2.0 still works.)
 
 It is set per bot. Install and turn it on for each bot you want it on.

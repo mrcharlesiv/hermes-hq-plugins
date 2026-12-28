@@ -29,6 +29,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+try:
+    from . import clock
+except ImportError:
+    import importlib.util as _ilu
+    import sys
+
+    clock = sys.modules.get("hermes_hq_proactive_clock")   # type: ignore[assignment]
+    if clock is None:
+        _spec = _ilu.spec_from_file_location("hermes_hq_proactive_clock", Path(__file__).with_name("clock.py"))
+        clock = _ilu.module_from_spec(_spec)
+        sys.modules["hermes_hq_proactive_clock"] = clock
+        _spec.loader.exec_module(clock)
+
 EXCLUDED_SOURCES = frozenset({
     "cron",
     "subagent",
@@ -71,6 +84,7 @@ _PROMISE_RE = re.compile(
 
 USER_DIGEST_CHARS = 420
 ASSISTANT_DIGEST_CHARS = 260
+LAST_ANSWER_CHARS = 700   # the newest answer is how things stand now
 
 
 @dataclass(frozen=True)
@@ -166,6 +180,11 @@ def _compact_for_digest(text: str, max_chars: int) -> str:
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def stamp(ts: float) -> str:
+    """"Tue Dec 22 19:52": without it "tomorrow" in an old line reads as tomorrow from now."""
+    return clock.to_local(datetime.fromtimestamp(ts, tz=timezone.utc)).strftime("%a %b %d %H:%M")
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -522,9 +541,8 @@ def read_recent_chats(
                         continue
                     newest_human = max(settled_human_ts)
 
-                dt_label = datetime.fromtimestamp(max(activity_ts, newest_human), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 chat_prefix = f"Teammate @{bot_label} chat" if bot_label else "Chat"
-                header = f"--- {chat_prefix} ({source}, {dt_label})" + (f": {title[:80]}" if title else "") + " ---"
+                header = f"--- {chat_prefix} ({source}, {stamp(newest_human)})" + (f": {title[:80]}" if title else "") + " ---"
                 kept_lines: List[str] = []
                 session_turns: List[ScannedTurn] = []
                 section_len = len(header) + 1
@@ -542,14 +560,14 @@ def read_recent_chats(
                             last_id = max(last_id, mid)
                             continue
                         in_human_turn = True
-                        line = f"USER: {_compact_for_digest(text, USER_DIGEST_CHARS)}"
+                        line = f"USER [{stamp(ts)}]: {_compact_for_digest(text, USER_DIGEST_CHARS)}"
                     else:
                         # Assistant row: only pair with an actual human turn, skip hidden/failed/[SILENT].
                         if not in_human_turn or dk in SKIP_ASSISTANT_DISPLAY_KINDS or text.strip() == "[SILENT]":
                             last_ts = max(last_ts, ts)
                             last_id = max(last_id, mid)
                             continue
-                        line = f"ASSISTANT: {_compact_for_digest(text, ASSISTANT_DIGEST_CHARS)}"
+                        line = f"ASSISTANT [{stamp(ts)}]: {_compact_for_digest(text, ASSISTANT_DIGEST_CHARS)}"
 
                     if len(session_turns) >= limit or (
                         digest_len + section_len + len(line) + 1 > max_digest_chars and (kept_lines or digest_sections)
@@ -590,6 +608,13 @@ def read_recent_chats(
                     if cut_short:
                         break
                     continue
+
+                last = session_turns[-1]
+                if last.role == "assistant":
+                    whole = f"ASSISTANT [{stamp(last.timestamp)}]: {_compact_for_digest(last.content, LAST_ANSWER_CHARS)}"
+                    if digest_len + section_len + len(whole) - len(kept_lines[-1]) <= max_digest_chars:
+                        section_len += len(whole) - len(kept_lines[-1])
+                        kept_lines[-1] = whole
 
                 sessions_scanned += 1
                 total_messages += len(session_turns)
