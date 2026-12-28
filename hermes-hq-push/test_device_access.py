@@ -469,3 +469,77 @@ def test_the_health_schema_names_its_groups_and_takes_any_key():
     assert "enum" not in properties["metrics"]["items"]
     assert properties["categories"]["items"]["enum"] == list(device_access.HEALTH_CATEGORIES)
     assert properties["action"]["enum"] == ["summary", "types"]
+
+
+HRV = "HKQuantityTypeIdentifierHeartRateVariabilitySDNN"
+
+
+def test_hourly_is_explicit_and_daily_stays_compatible():
+    plan = device_access.plan
+    assert plan("device_health", {"interval": "daily"}) == plan("device_health", {})
+    assert plan("device_health", {"interval": "hourly"}) == (
+        "health.summary", {"format": "types", "interval": "hourly", "metrics": [HEART, HRV]}, (HEART, HRV))
+    assert plan("device_health", {"interval": "hourly", "metrics": [HRV, HRV]})[2] == (HRV,)
+    assert device_access.HEALTH_SCHEMA["parameters"]["properties"]["interval"]["enum"] == ["daily", "hourly"]
+
+
+@pytest.mark.parametrize("args", [
+    {"metrics": ["heart"]}, {"metrics": [HEART, GLUCOSE]}, {"metrics": []}, {"metrics": None},
+    {"metrics": [HRV], "categories": ["heart"]}, {"interval": "minute"},
+])
+def test_invalid_hourly_requests_never_widen_to_all_types(args):
+    assert isinstance(device_access.plan("device_health", {"interval": "hourly", **args}), str)
+
+
+def test_hourly_requires_the_specific_switch_and_skips_legacy_phones(tmp_path):
+    wakes = []
+    s, registered = tools(tmp_path, wakes)
+    handler = registered["device_health"][0]
+    s.share(PHONE, {"health": {"heart": True}})
+    old = json.loads(asyncio.run(handler({"interval": "hourly"})))
+    assert old["status"] == "unavailable" and "hourly" in old["error"]
+    s.share(PHONE, {"health": {"heart": True, HRV: True}})
+    off = json.loads(asyncio.run(handler({"interval": "hourly", "metrics": [HEART]})))
+    assert off["status"] == "unavailable" and "Heart Rate" in off["error"]
+    assert not wakes and not s.pending(PHONE)
+
+
+@pytest.mark.parametrize("status,result,error", [
+    ("done", {"types": {HEART: {"average": 72, "by_day": {}}}}, ""),
+    ("done", {"heart": {"average_bpm": 72}}, ""),
+    ("unavailable", {}, "Health can be read only while this phone is unlocked."),
+])
+def test_delayed_hourly_result_discards_daily_answers_and_preserves_lock(tmp_path, monkeypatch, status, result, error):
+    monkeypatch.setattr(device_access, "WAIT_SECONDS", 0)
+    s, registered = tools(tmp_path, [])
+    s.share(PHONE, {"health": {HEART: True}})
+    waiting = json.loads(asyncio.run(registered["device_health"][0]({"interval": "hourly"})))
+    assert waiting["status"] == "waiting"
+    rid = waiting["request_id"]
+    s.complete(PHONE, rid, status, result, error)
+    answer = json.loads(asyncio.run(registered["device_request_result"][0]({"request_id": rid})))
+    assert answer["status"] == "unavailable"
+    assert answer["error"] == (error or device_access.HOURLY_UNSUPPORTED)
+    assert not s.get(rid)["result"] and "types" not in answer and "heart" not in answer
+
+
+def test_hourly_round_trip_keeps_offsets_and_omitted_hours_out_of_logs(tmp_path, caplog):
+    caplog.set_level("INFO")
+    s, registered = tools(tmp_path, [])
+    s.share(PHONE, {"health": {HRV: True}})
+    start, end = "2026-11-01T01:00:00-04:00", "2026-11-01T03:00:00-05:00"
+    args = {"interval": "hourly", "metrics": [HRV], "start": start, "end": end}
+    hour = {"start": start, "average": 43.75, "min": 40, "max": 47.5, "unit": "ms", "count": 2}
+    result = {"interval": "hourly", "types": {HRV: {"by_hour": [hour]}}, "count": 1, "trimmed": True,
+              "left_out_hours": {HRV: ["2026-11-01T01:00:00-05:00"]}}
+
+    async def run():
+        task = asyncio.create_task(registered["device_health"][0](args))
+        await asyncio.sleep(0)
+        [asked] = s.pending(PHONE)
+        assert asked["args"] == {**args, "format": "types"}
+        s.complete(PHONE, asked["id"], "done", result)
+        return json.loads(await task)
+
+    assert asyncio.run(run()) == {"status": "done", "device": None, **result}
+    assert start not in caplog.text and end not in caplog.text and "43.75" not in caplog.text
