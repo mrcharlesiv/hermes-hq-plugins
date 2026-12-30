@@ -14,12 +14,17 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
-With version 0.9.115, the Apple Watch can send into a local chat through Hermes's durable queue, follow events,
+With version 0.9.116, the Apple Watch can send into a local chat through Hermes's durable queue, follow events,
 and answer questions and command approvals over HTTP. Retries reuse core admission identity; legacy `steer`/`auto`
 requests queue instead, and `steer` capability is false. Only the single shielded submit can finish after HTTP timeout.
 Consent uses the named bot and discovered plugin metadata, with core's secondary-profile rescan on a cache miss.
 File edits and connector effects not sent by the API are deny-only; malformed commands and empty-id cancellations
 are not accepted as successful actions.
+
+With version 0.9.115, a question you didn't answer in time stays in your notifications as a silent **Still open: …**,
+because you can still answer it in the chat. It goes when you open the chat, write in it, or the bot asks something new
+there. A monthly task due on the 31st goes back to the 31st after a shorter month instead of staying on the 28th. A task
+that already moved stays where it is until you set its date again. Update and restart Hermes.
 
 With version 0.9.114, a reply that breaks off, for example at a usage limit, ends its Lock Screen card with **Failed**
 instead of **Done**. An app that supports it also alerts you while it's closed, if **Turn Failed** is on in
@@ -124,7 +129,9 @@ was written in the app. Files in an answer aren't sent. It works after `hermes s
 From version 0.9.5 it also alerts your phone when a bot **waits for you to type something**: a login to save, a
 one-time code, a password manager's master password, a skill's API key, your computer password for `sudo`, or a
 question it asked. The alert names the bot and what it needs ("Wants you to save a login for online.adp.com"), never
-the value, and goes away once the prompt is answered, skipped or times out. Tap it to open the chat and answer. Hermes
+the value, and goes away once the prompt is answered, skipped or times out. Tap it to open the chat and answer. A
+question that times out leaves a quiet "Still open: …" in its place, because its card in the chat still takes an answer
+(Answer Now); it goes when you open the chat or write in it, or the bot asks something new there. Hermes
 announces logins, codes, unlocks and API keys to plugins only from the `feat/prompt-request-hook` change on;
 an older Hermes alerts for `sudo` and questions only. It works after `hermes serve` restarts.
 
@@ -559,7 +566,7 @@ on, without waking the phone, and a summary names types by their HealthKit ident
 older Hermes HQ still shares only the four it had. Every bot needs its own copy of this version, and it works after
 Hermes restarts.
 
-From version 0.9.115 it also lets Hermes HQ on an **Apple Watch without its iPhone** (on the watch's own LTE or
+From version 0.9.116 it also lets Hermes HQ on an **Apple Watch without its iPhone** (on the watch's own LTE or
 Wi-Fi) send into a chat through Hermes's durable queue, follow the reply as it comes, and answer the
 **bot's questions and command approvals** waiting in that chat. It uses plain HTTP behind the dashboard's own sign-in,
 with no new key, and only the chat's owner gets in. It works while Hermes's

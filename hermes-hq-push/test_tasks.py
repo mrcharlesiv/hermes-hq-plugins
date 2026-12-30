@@ -163,6 +163,53 @@ def test_repeat_only_rolls_forward_for_a_me_task(tmp_path):
     assert done["status"] == "done" and done["done_at"]  # no repeat field at all: stays done
 
 
+def finish(s, task, times=1, **patch):
+    """The dues ``task`` comes back with, each time it is ticked."""
+    dues = []
+    for _ in range(times):
+        task = s.update_route(task["id"], s.get(task["id"])["rev"], {"status": "done", **patch})
+        dues.append(task["due"])
+    return dues
+
+
+@pytest.mark.parametrize("repeat, due, following", [
+    ("monthly", "2027-01-31", ["2027-02-28", "2027-03-31", "2027-04-30", "2027-05-31"]),
+    ("monthly", "2027-12-30", ["2028-01-30", "2028-02-29", "2028-03-30"]),
+    ("yearly", "2028-02-29", ["2029-02-28", "2030-02-28", "2031-02-28", "2032-02-29", "2033-02-28"]),
+])
+def test_repeat_goes_back_to_its_own_day_after_a_short_month(tmp_path, repeat, due, following):
+    s = store(tmp_path)
+    task = s.create(me(repeat=repeat, due=due, starts=due), created_by="you", source={"kind": "app"})
+    assert finish(s, task, len(following)) == following
+    assert s.get(task["id"])["starts"] == following[-1]   # its start day moves with it
+    assert s.get(task["id"])["repeat_day"] == (29 if repeat == "yearly" else None)   # kept only while it's needed
+
+
+def test_a_task_moved_to_another_date_repeats_on_that_day(tmp_path):
+    s = store(tmp_path)
+
+    def in_february():
+        task = s.create(together(repeat="monthly", due="2027-01-31"), created_by="you", source={"kind": "app"})
+        assert finish(s, task) == ["2027-02-28"]
+        return s.get(task["id"])
+
+    kept = in_february()   # another title or time, or the same date sent again, is no new date
+    kept = s.update_route(kept["id"], kept["rev"], {"title": "Pay the rent", "due": "2027-02-28", "repeat": "monthly"})
+    s.update_route(kept["id"], kept["rev"], {"due": "2027-02-28T09:00"})
+    assert finish(s, kept, 2) == ["2027-03-31T09:00:00", "2027-04-30T09:00:00"]
+    moved = in_february()
+    s.update_route(moved["id"], moved["rev"], {"due": "2027-02-27"})
+    assert finish(s, moved, 2) == ["2027-03-27", "2027-04-27"]
+    assert finish(s, in_february(), due="2027-02-26") == ["2027-03-26"]   # moved and ticked in one go
+    by_bot = in_february()
+    s.update_bot(by_bot["id"], "otto", due="2027-03-05")
+    assert finish(s, by_bot) == ["2027-04-05"]
+    ruled = in_february()
+    for rule in ("weekly", "monthly"):
+        ruled = s.update_route(ruled["id"], ruled["rev"], {"repeat": rule})
+    assert finish(s, ruled) == ["2027-03-28"]
+
+
 # ---------------------------------------------------------------------------
 # Bot tool permission rules, enforced in the store (docs/tasks.md), not only in the schema text
 # ---------------------------------------------------------------------------

@@ -157,7 +157,7 @@ EDIT_KEYS = ("title", "notes", "due", "repeat", "steps", "who", "bot", "priority
 COLUMNS = ("id", "rev", "title", "notes", "who", "bot", "status", "status_note", "due", "repeat", "prep",
            "steps", "made", "source", "created_at", "updated_at", "done_at", "created_by", "log", "section", "position",
            "watch", "chat", "page_at", "next_check", "choices", "priority", "tags", "alert", "starts", "edited", "offer",
-           "goal", "milestone", "suggested_title", "suggested_for_title")
+           "goal", "milestone", "suggested_title", "suggested_for_title", "repeat_day")
 
 # 0.9.65, owner 2026-11-18 ("on top of the tasks section, what if we had an area for goals … things that I want to
 # achieve over time"): a goal is a finish line, an optional day, a one-line why, milestones, and ordinary tasks under
@@ -444,11 +444,12 @@ def _days_in_month(year: int, month: int) -> int:
     return 31 if month == 12 else (date(year, month + 1, 1) - date(year, month, 1)).days
 
 
-def _add_months(dt: datetime, months: int) -> datetime:
+def _add_months(dt: datetime, months: int, day: int | None = None) -> datetime:
+    """``day``: the day of the month it is meant for, when a short month has ``dt`` on an earlier one."""
     total = dt.month - 1 + months
     year = dt.year + total // 12
     month = total % 12 + 1
-    return dt.replace(year=year, month=month, day=min(dt.day, _days_in_month(year, month)))
+    return dt.replace(year=year, month=month, day=min(day or dt.day, _days_in_month(year, month)))
 
 
 def _parse_due(due):
@@ -558,7 +559,7 @@ def due_plain(due) -> str | None:
     return words
 
 
-def roll_forward(due, repeat: str, now: Callable[[], float] = time.time) -> str | None:
+def roll_forward(due, repeat: str, now: Callable[[], float] = time.time, day: int | None = None) -> str | None:
     """The next due date for a repeating ``me`` task (docs/tasks.md #7): same clock time, the next day/weekday/
     week/month/year. An unparsable or missing due date rolls from now instead of blocking the reopen."""
     parsed = _parse_due(due)
@@ -572,9 +573,9 @@ def roll_forward(due, repeat: str, now: Callable[[], float] = time.time) -> str 
         while nxt.weekday() >= 5:
             nxt += timedelta(days=1)
     elif repeat == "monthly":
-        nxt = _add_months(base, 1)
+        nxt = _add_months(base, 1, day)
     elif repeat == "yearly":
-        nxt = _add_months(base, 12)
+        nxt = _add_months(base, 12, day)
     else:
         return due
     return nxt.isoformat() if has_time else nxt.strftime("%Y-%m-%d")
@@ -997,6 +998,8 @@ class Store:
                 db.execute("alter table tasks add column goal text")
             if "milestone" not in have:
                 db.execute("alter table tasks add column milestone text")
+            if "repeat_day" not in have:   # the day a monthly or yearly task goes back to after a short month
+                db.execute("alter table tasks add column repeat_day integer")
             if "position" not in have:
                 db.execute("alter table tasks add column position real")
                 for task_id, made in db.execute("select id, created_at from tasks").fetchall():
@@ -1590,6 +1593,8 @@ class Store:
         for key in ("title", "notes", "who", "bot", "status_note", "due", "repeat"):
             if key in patch:
                 updated[key] = patch[key]
+        if (updated["due"] or "")[:10] != (task["due"] or "")[:10] or updated["repeat"] != task["repeat"]:
+            updated["repeat_day"] = None   # moved to another date, or another rule: it goes by the new day
         if updated["title"] != task["title"]:
             updated["suggested_title"] = updated["suggested_for_title"] = None
         if "watch" in patch and patch["watch"] is not None:
@@ -1658,9 +1663,13 @@ class Store:
         if updated["status"] == "done" and updated["who"] in ("me", "together") and updated.get("repeat"):
             # 0.9.53: a task they share with a bot repeats too. It opens again with every step unticked (the bot's
             # as well: its part is to do again), its status line cleared, and a start day moved on with its date.
-            next_due = roll_forward(updated.get("due"), updated["repeat"], self.clock)
             old_due, old_start = _parse_due(updated.get("due")), _parse_due(updated.get("starts"))
+            day = updated.get("repeat_day") or (old_due[0].day if old_due else None)
+            next_due = roll_forward(updated.get("due"), updated["repeat"], self.clock, day)
             new_due = _parse_due(next_due)
+            # Due on the 31st: Feb 28 keeps the 31 here, so March goes back to it.
+            short = updated["repeat"] in ("monthly", "yearly") and new_due and new_due[0].day != day
+            updated["repeat_day"] = day if short else None
             if old_due and old_start and new_due:
                 gap = old_due[0].date() - old_start[0].date()
                 updated["starts"] = (new_due[0].date() - gap).isoformat() if gap.days >= 0 else None
@@ -1679,7 +1688,7 @@ class Store:
         db.execute("""update tasks set rev=?, title=?, notes=?, who=?, bot=?, status=?, status_note=?, due=?,
             repeat=?, prep=?, steps=?, made=?, updated_at=?, done_at=?, log=?, section=?, position=?, watch=?,
             chat=?, page_at=?, next_check=?, choices=?, priority=?, tags=?, alert=?, starts=?, edited=?, offer=?,
-            source=?, goal=?, milestone=?, suggested_title=?, suggested_for_title=? where id=?""",
+            source=?, goal=?, milestone=?, suggested_title=?, suggested_for_title=?, repeat_day=? where id=?""",
             (task["rev"], task["title"], task["notes"], task["who"], task["bot"], task["status"],
              task["status_note"], task["due"], task["repeat"], int(task["prep"]), json.dumps(task["steps"]),
              json.dumps(task["made"]), task["updated_at"], task["done_at"], json.dumps(task["log"]),
@@ -1690,7 +1699,7 @@ class Store:
              int(bool(task.get("edited"))), json.dumps(task["offer"], ensure_ascii=False) if task.get("offer") else "",
              json.dumps(task.get("source") or {}, ensure_ascii=False), task.get("goal") or None,
              (task.get("milestone") or None) if task.get("goal") else None,
-             task.get("suggested_title"), task.get("suggested_for_title"), task["id"]))
+             task.get("suggested_title"), task.get("suggested_for_title"), task.get("repeat_day"), task["id"]))
         if task.get("suggested_for_title") is None:
             db.execute("delete from task_title_queue where task_id=? and title<>?", (task["id"], task["title"]))
 

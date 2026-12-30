@@ -483,6 +483,49 @@ def test_mounted_with_the_plugin(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# notification lifecycle shared with the watch
+# ---------------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("outcome", ["submitted", "timed_out"])
+def test_watch_polls_and_answers_do_not_duplicate_or_hide_question_alerts(watch, tmp_path, monkeypatch, outcome):
+    """HTTP reads never announce or dismiss a question. The producer's one lifecycle
+    hook owns the push, also when a watch answers its real PendingControls waiter."""
+    from test_unanswered_question import House, QUESTION, OPEN
+
+    house = House(tmp_path, monkeypatch)
+    authority = AskAuthority()
+    authority.add("chat")
+    entry = ask_question(authority, "chat", question=QUESTION)
+    query = "session=chat&bot=default"
+    client, _ = _client(watch, monkeypatch, authority)
+    house.ask(request=entry.clarify_id)
+    for _ in range(2):
+        assert _list(client, query).json()["asks"][0]["id"] == entry.clarify_id
+    assert len(house.pushes) == 2  # one announcement per subscribed phone
+
+    if outcome == "submitted":
+        first = _answer(client, entry.clarify_id, {"answer": "Thursday"}, query)
+        retry = _answer(client, entry.clarify_id, {"answer": "Thursday"}, query)
+        assert first.status_code == retry.status_code == 200
+        assert retry.json()["replayed"] is True
+        assert entry.event.is_set() and entry.response == "Thursday"
+    else:
+        entry.event.set()  # the producer's wait ended without an answer
+    house.end(outcome, request=entry.clarify_id)
+    house.end(outcome, request=entry.clarify_id)
+    assert len(house.pushes) == 4  # one update per phone, despite retries
+    assert house.lines() == ([] if outcome == "submitted" else OPEN)
+    assert _list(client, query).json()["asks"] == []
+    if outcome == "timed_out":
+        gone = _answer(client, entry.clarify_id, {"answer": "Thursday"}, query)
+        assert (gone.status_code, gone.json()["error"]) == (410, "ask_gone")
+        assert house.lines() == OPEN  # stale HTTP answer must not dismiss Answer Now
+        house.ask("next", prompt="Morning or afternoon?")
+        assert house.lines() == ["Asks: Morning or afternoon?"]
+        assert not house.store.question_open(entry.clarify_id)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # a real SessionAuthority
 # ---------------------------------------------------------------------------------------------------------------------
 

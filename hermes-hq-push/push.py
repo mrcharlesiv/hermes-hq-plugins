@@ -70,6 +70,9 @@ CHOICES = ("once", "deny")
 RELEVANCE = {"approval": 1.0, "input": 1.0, "task": 0.8, "turnError": 0.8, "turnDone": 0.6}
 # on_human_input_request kinds an "input" alert covers: a bot waiting on a value (approvals have their own alert).
 ASKS = ("sudo", "clarify", "secret", "vault_unlock", "vault_save_login", "vault_code", "browser_ask")
+# [still-open] Not one of Hermes's kinds: a clarify question whose waiting time ran out. The bot went on without the
+# answer, but the card in the chat still takes one (Answer Now), so a quiet alert takes the place of the first.
+STILL_OPEN = "still_open"
 APP_PLATFORMS = {"desktop", "tui", "local"}
 # Chats people have with a bot through another app (the desktop app's messaging sources). Their replies and approvals
 # alert only a device that turned Outside Chats on (kind "outside", off unless the app says so), titled with the app.
@@ -212,6 +215,10 @@ class Store:
             db.execute("""create table if not exists reply_reads (
                 session text not null, profile text not null, at real not null, through_id integer not null,
                 primary key (session, profile))""")
+            # [still-open] Questions whose alert stayed after their time ran out, until the chat is opened, written in
+            # or asks something else (closed_questions).
+            db.execute("""create table if not exists open_questions (
+                request text primary key, session text not null, profile text not null, at real not null)""")
             db.execute("create index if not exists live_session on live (session)")
             db.execute("create index if not exists live_profile on live (profile)")
 
@@ -302,9 +309,16 @@ class Store:
         with closing(self._db()) as db:
             candidates = [r[0] for r in db.execute(
                 "select session from alerted where profile = ? and at > ?", (profile, now - ALERTED_KEEP))]
+        for candidate in self._segments(session, profile, candidates):
+            if (through := self._claim(candidate, profile, now)) is not None:
+                yield candidate, through
+
+    @staticmethod
+    def _segments(session: str, profile: str, candidates: Iterable[str]) -> Iterable[str]:
+        """Those of ``candidates`` that are this chat under another id (compression)."""
         if not candidates:
             return
-        # Only on screen entry, only outstanding marks in this profile. No state-table scan, no lock wait, and
+        # Only for an event in the chat, only outstanding marks in this profile. No state-table scan, no lock wait, and
         # no long-lived cache of a lineage that may still be growing. Live Activities keep their shorter walk.
         lineage = Lineage(hops=Lineage.LIMIT, timeout=0)
         source, ancestors = lineage.info(profile, session)
@@ -315,8 +329,32 @@ class Store:
             if not related:
                 source, parents = lineage.info(profile, candidate)
                 related = source != "subagent" and session in parents
-            if related and (through := self._claim(candidate, profile, now)) is not None:
-                yield candidate, through
+            if related:
+                yield candidate
+
+    # [still-open] Noted before the quiet alert goes out, so whatever closes the question finds it.
+
+    def note_open_question(self, push: "Push") -> None:
+        now = time.time()
+        with closing(self._db()) as db, db:
+            db.execute("delete from open_questions where at <= ?", (now - ALERTED_KEEP,))
+            db.execute("insert or replace into open_questions values (?,?,?,?)",
+                       (push.request, push.session, push.profile, now))
+
+    def question_open(self, request: str) -> bool:
+        with closing(self._db()) as db:
+            return db.execute("select 1 from open_questions where request = ?", (request,)).fetchone() is not None
+
+    def take_open_questions(self, session: str, profile: str) -> list[str]:
+        """The requests noted for this chat, each handed out once."""
+        with closing(self._db()) as db:
+            rows = db.execute("select request, session from open_questions where profile = ?", (profile,)).fetchall()
+        if not rows:
+            return []
+        same = {session, *self._segments(session, profile, {asked for _, asked in rows if asked != session})}
+        with closing(self._db()) as db, db:
+            return [request for request, asked in rows if asked in same
+                    and db.execute("delete from open_questions where request = ?", (request,)).rowcount]
 
     def clear_viewing(self, device_id: str, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -536,17 +574,20 @@ def set_viewing(root: Path, device_id: str, session: str, profile: str, ttl=45, 
     before = store.set_viewing(device_id, session, profile, at + ttl, now=at)
     # [read] The chat just came on this screen (not a heartbeat of one already there) and a reply alert for it went
     # out unread: every other device takes that alert out of its Notification Center (app issue 784). Silent, sealed
-    # like a settled approval; a device that doesn't know "read" only wakes for a moment.
+    # like a settled approval; a device that doesn't know "read" only wakes for a moment. An unanswered question's
+    # quiet alert goes too, by its request, as every version of the app knows.
     if session != "*" and profile != "*" and before != (session, profile):
         try:
-            for alerted_session, through in store.take_alerted_chat(session, profile, now=at):
+            reads = (Push("read", session=alerted_session, profile=profile, settled=True, skip=device_id,
+                          read_us=int(at * 1_000_000), through_id=through)
+                     for alerted_session, through in store.take_alerted_chat(session, profile, now=at))
+            for item in itertools.chain(reads, closed_questions(store, session, profile)):
                 if submit is None:
                     reader = _readers.get(str(root))
                     if reader is None:
                         reader = _readers[str(root)] = Dispatcher(Store(root / "devices.db"))
                     submit = reader.submit
-                submit(Push("read", session=alerted_session, profile=profile, settled=True, skip=device_id,
-                            read_us=int(at * 1_000_000), through_id=through))
+                submit(item)
         except Exception as error:  # clearing elsewhere is a nicety: the report itself still counts
             log.info(f"{NAME} read push failed (%s)", type(error).__name__)
     return {"ok": True, "ttl": ttl}
@@ -791,9 +832,13 @@ class Push:
         if self.outside:
             sender = f"{sender} · {OUTSIDE_LABELS.get(self.outside, alert_copy.readable_profile(self.outside))}"
         alert = alert_copy.alert(self.kind, sender, self.text, previews, self.about, self.ask)
-        # Time Sensitive needs an entitlement the app doesn't have: every alert is a normal (active) one.
+        # Time Sensitive needs an entitlement the app doesn't have: every alert is a normal (active) one, but a
+        # question past its time: nobody waits for that answer any more, so it only stays in the list.
         aps: dict = {"alert": alert, "sound": "default", "interruption-level": "active",
                      "relevance-score": RELEVANCE.get(self.kind, 0.5)}
+        if self.ask == STILL_OPEN:
+            del aps["sound"]
+            aps["interruption-level"] = "passive"
         if self.session:
             aps["thread-id"] = self.session
         # Approve/Deny only while the alert shows the whole command being approved: one line, not clipped (the app's
@@ -804,6 +849,11 @@ class Push:
                 and alert_copy.approvable(alert_copy.command_summary(self.text))):
             aps["category"] = APPROVAL_CATEGORY
         return {"aps": aps, "dispatch": dispatch}
+
+    def withdrawal(self) -> "Push":
+        """The silent update that takes this alert away again."""
+        return Push(self.kind, session=self.session, request=self.request, session_key=self.session_key,
+                    profile=self.profile, settled=True)
 
     @property
     def collapse_id(self) -> str:
@@ -873,6 +923,8 @@ def sealed(payload: dict, key: bytes, nonce: bytes | None = None) -> dict:
         aps = {"alert": dict(SEALED_ALERT), "mutable-content": 1, "sound": "default",
                "interruption-level": inner.get("interruption-level", "active"),
                "relevance-score": inner.get("relevance-score", 0.5)}
+        if "sound" not in inner:
+            del aps["sound"]  # the extension keeps the sound and level it finds here
     else:
         aps = {"content-available": 1}
     return {"aps": aps, "seal": seal_box(payload, key, nonce)}
@@ -999,7 +1051,8 @@ def remember_input(sent: dict, push: Push, limit: int = 256) -> bool:
 
 
 def settled_input(kwargs: dict, sent: dict[str, Push | None]) -> Push | None:
-    """Cancel at hook time: a queued alert or due retry can run before the worker sees the withdrawal."""
+    """Cancel at hook time: a queued alert or due retry can run before the worker sees the withdrawal. A question
+    (never a password, login or code) that nobody answered in time keeps its alert, quietly: STILL_OPEN."""
     request = str(kwargs.get("request_id") or "")
     with _input_lock:
         push = sent.get(request)
@@ -1018,8 +1071,16 @@ def settled_input(kwargs: dict, sent: dict[str, Push | None]) -> Push | None:
             sent[request] = None
         else:
             del sent[request]
-    return Push("input", session=push.session, request=push.request, session_key=push.session_key,
-                profile=push.profile, settled=True)
+    if push.ask == "clarify" and kwargs.get("outcome") == "timed_out":
+        return replace(push, ask=STILL_OPEN, question_closed=None, queued=0.0)
+    return push.withdrawal()
+
+
+def closed_questions(store: Store, session: str, profile: str) -> Iterable[Push]:
+    """[still-open] The withdrawals of this chat's STILL_OPEN alerts, each once: the chat was opened, or the person
+    wrote in it or the bot asked something new, after which its card no longer offers Answer Now."""
+    for request in store.take_open_questions(session, profile):
+        yield Push("input", session=session, request=request, profile=profile, settled=True)
 
 
 def approval_signature(kwargs: dict) -> tuple:
@@ -1173,7 +1234,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.115"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.116"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
@@ -2109,6 +2170,8 @@ class Dispatcher:
             alert_log(push, "skipped", "no-sender")
             return 0
         push.queued = push.queued or self.clock()
+        if push.ask == STILL_OPEN and not self.still_open(push):
+            push, attempt, only = push.withdrawal(), 0, ""  # from every device, also when this is one device's retry
         if push.settled and self.retries:
             # Answered: a retry of its alert would only put back what this withdraws.
             kept = [item for item in self.retries if item[5].request != push.request or item[5].settled
@@ -2176,6 +2239,20 @@ class Dispatcher:
                 log.info(f"{NAME} alerted mark failed (%s)", type(error).__name__)
         return sent
 
+    def still_open(self, push: Push) -> bool:
+        """[still-open] Whether this question's alert may stay: its chat isn't on screen, nothing closed it since
+        (closed_questions), and its card can still be answered (a group chat's can't). Else it goes, as an answered
+        one's does; so does one that couldn't be noted, which nothing would take away later."""
+        try:
+            if not self.store.question_open(push.request):
+                return False
+            if not self.being_read(push) and not Lineage().in_group(push.profile, push.session):
+                return True
+            self.store.take_open_questions(push.session, push.profile)
+        except Exception as error:
+            log.info(f"{NAME} open question check failed (%s)", type(error).__name__)
+        return False
+
     def being_read(self, push: Push) -> bool:
         """A device reports this reply's chat (or desktop-wide '*' presence) as active on screen now, or had it on
         screen when the reply was written or since (its words came in there: read, though that screen moved on before
@@ -2223,6 +2300,8 @@ class Dispatcher:
             else:
                 self.health.record(f"failed:{error.code}", str(error))
                 log.warning(f"{NAME} delivery failed: %s", error)
+                if push.ask == STILL_OPEN:  # the first alert would stay, as if the bot still waited
+                    return self._send(sender, device, push.withdrawal(), 0)
             return 0
         except Exception as error:  # delivery is best effort; never disturb the agent
             self.health.record("failed:error", f"{type(error).__name__}: {error}")
@@ -2320,6 +2399,17 @@ class Lineage:
             self.known[key] = found
         return found
 
+    def in_group(self, profile: str, session: str) -> bool:
+        """Whether ``session`` is a group chat member's hidden one (ROOM_TITLE_PREFIX). False when it can't be read."""
+        path = self.path(profile)
+        if not path.is_file():
+            return False
+        try:
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=self.timeout)) as db:
+                row = db.execute("SELECT title FROM sessions WHERE id = ?", (session,)).fetchone()
+        except sqlite3.Error:
+            return False
+        return bool(row) and str(row[0] or "").startswith(ROOM_TITLE_PREFIX)
 
     def chat(self, profile: str, session: str) -> str:
         """The chat a person has open for ``session``: a helper's own working session (``delegate_task``: marked
