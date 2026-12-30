@@ -92,6 +92,8 @@ SWITCHES = {
 HEALTH_TYPE = re.compile(r"HK[A-Za-z0-9]{1,100}")
 HEALTH_MAX_TYPES = 400
 HEALTH_MAX_ASKED = 250
+HEALTH_HOURLY = ("HKQuantityTypeIdentifierHeartRate", "HKQuantityTypeIdentifierHeartRateVariabilitySDNN")
+HOURLY_UNSUPPORTED = "This phone’s Hermes HQ app doesn’t support hourly Health summaries. Update the app and try again."
 # The types each old switch stood for (the app's HealthCatalog.legacy).
 HEALTH_LEGACY_TYPES = {
     "steps": ("HKQuantityTypeIdentifierStepCount", "HKQuantityTypeIdentifierDistanceWalkingRunning",
@@ -353,11 +355,16 @@ class Store:
             status, body, error = "failed", "{}", "The answer was too large."
         now = self.clock()
         with closing(self._db()) as db, db:
-            row = db.execute("select device_id, status, op, file from requests where id=?", (request_id,)).fetchone()
+            row = db.execute("select device_id, status, op, file, args from requests where id=?", (request_id,)).fetchone()
             if row is None or row[0] != device_id:
                 raise AccessError(404, "No such request for this device.")
             if row[1] in TERMINAL:
                 return {"ok": True, "accepted": False, "status": row[1]}
+            # An older phone ignores interval. Discard its daily answer before storing it, including for a
+            # device_request_result call after the original tool returned waiting. Preserve lock and other errors.
+            if (status == "done" and row[2] == "health.summary" and json.loads(row[4]).get("interval") == "hourly"
+                    and (not isinstance(result, dict) or result.get("interval") != "hourly")):
+                status, body, error = "unavailable", "{}", HOURLY_UNSUPPORTED
             file = row[3]
             if status == "done" and row[2] in FILE_OPERATIONS and not file:
                 status, body, error = "failed", "{}", "The phone's photo didn't arrive."
@@ -519,12 +526,17 @@ HEALTH_SCHEMA = _schema(
     "energy_kcal?, distance_km?, average_bpm?}]; others their own fields. by_day only for a range over a day. Keys are "
     "HealthKit identifiers, e.g. HKQuantityTypeIdentifierStepCount, HKQuantityTypeIdentifierHeartRate, "
     "HKQuantityTypeIdentifierBodyMass, HKCategoryTypeIdentifierSleepAnalysis, HKWorkoutTypeIdentifier. Ask for a few "
-    "types or a short range: a large answer is cut down. A phone with an older Hermes HQ app shares only steps, sleep, "
+    "types or a short range: a large answer is cut down. With interval hourly, each entry has by_hour instead: "
+    "[{start with UTC offset, average, min, max, unit, count}]. Empty hours are absent. If trimmed, left_out_hours "
+    "lists omitted starts per key. A phone with an older Hermes HQ app shares only steps, sleep, "
     "workouts and heart (metrics by those names) and answers with sections of those names instead of `types`. Health "
     "can't be read while the phone is locked: the answer then says so. " + DATES_NOTE + " " + WAITING_NOTE,
     {"action": _string("What to do (default summary).", enum=["summary", "types"]),
+     "interval": _string("summary: daily by default. Hourly covers at most 7 days, only "
+                         "HKQuantityTypeIdentifierHeartRate and HKQuantityTypeIdentifierHeartRateVariabilitySDNN "
+                         "(default both). Use metrics to select one. Omit categories.", enum=["daily", "hourly"]),
      "start": _string("summary: from (default the start of today)."),
-     "end": _string("summary: until (default now; at most 31 days after start)."),
+     "end": _string("summary: until (default now; at most 31 days after start, 7 for hourly)."),
      "metrics": {"type": "array", "items": {"type": "string"},
                  "description": "summary: only these types, by key (from action types); steps, sleep, workouts and "
                                 "heart stand for their types. Default: every type switched on."},
@@ -594,6 +606,8 @@ def outcome(request: dict, phone_name: str = "", woke: str = "") -> dict:
             note = f"{woke} {note}"
         return {"status": "waiting", "request_id": request["id"], "note": note}
     if status == "unavailable":
+        if request.get("error") == HOURLY_UNSUPPORTED:
+            return {"status": "unavailable", "error": HOURLY_UNSUPPORTED}
         return {"status": "unavailable", "error": request.get("error") or "The phone doesn't share this.",
                 "hint": f"The user can change what is shared in {SETTINGS_HINT}."}
     return {"status": status, "error": request.get("error") or "The phone couldn't do this."}
@@ -695,6 +709,17 @@ def plan(tool: str, args: dict):
     if tool == "device_health":
         if action not in ("", "summary"):
             return "action is summary or types."
+        interval = args.get("interval", "daily")
+        if interval not in ("daily", "hourly"):
+            return "interval is daily or hourly."
+        if interval == "hourly":
+            metrics = args.get("metrics", list(HEALTH_HOURLY))
+            if (args.get("categories") or not isinstance(metrics, list) or not metrics
+                    or any(key not in HEALTH_HOURLY for key in metrics)):
+                return "Hourly summaries take only metrics " + " and ".join(HEALTH_HOURLY) + ". Omit categories."
+            keys = list(dict.fromkeys(metrics))
+            return "health.summary", {**_pick(args, ("start", "end")), "format": "types",
+                                      "interval": "hourly", "metrics": keys}, tuple(keys)
         metrics = _list(args.get("metrics"))[:HEALTH_MAX_ASKED]
         kept = list(dict.fromkeys(m for m in metrics if m in KINDS["health"] or HEALTH_TYPE.fullmatch(m)))
         categories = list(dict.fromkeys(c for c in _list(args.get("categories")) if c in HEALTH_CATEGORIES))
@@ -782,6 +807,9 @@ def register_tools(ctx, store_for: Callable[[], Store], wake: Callable[[str, str
                            "hint": f"The user can turn it on in {SETTINGS_HINT}."})
         phone = next((p for p in phones if allows(p["access"], op, needed)), None)
         if phone is None:
+            if (op == "health.summary" and args.get("interval") == "hourly"
+                    and all(not _health_types(p["access"][kind]) for p in phones)):
+                return _reply({"status": "unavailable", "error": HOURLY_UNSUPPORTED})
             named = list(dict.fromkeys(switch_name(kind, key) for key in needed))
             names = " or ".join(named[:5]) + (f" (or {len(named) - 5} more)" if len(named) > 5 else "") or TITLES[kind]
             return _reply({"status": "unavailable", "error": f"The phone shares {TITLES[kind]}, but not {names}.",
