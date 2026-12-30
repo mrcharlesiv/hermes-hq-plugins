@@ -103,6 +103,11 @@ or Auto-review asks on an install without PyYAML too (it ran without asking ther
 server with another zone), and each run gets a new job, so the next check comes too.
 0.9.114: a reply that couldn't finish ends its Lock Screen card Failed, and alerts a device that asked for kind
 "turnError" (never why). A job that delivers only to the Inbox may show HQ's cards (_is_pure_inbox_cron).
+0.9.116: watch_api.py adds the Apple Watch's HTTP routes, /watch/v1/... and /watch/asks (hermes-hq-app#1149): send into
+a chat through the durable queue, follow the reply and answer the bot's questions and command approvals behind the
+dashboard's sign-in. Legacy steer/auto requests queue instead; only a shielded submit can outlive HTTP. Named-profile
+consent requires discovered metadata. Unshown file edits and connector effects are deny-only; empty-id cancellations
+are not accepted as sent.
 0.9.115: a question that timed out leaves a silent "Still open: …" alert until the chat is opened, written in or asks
 something new (push.STILL_OPEN). A monthly or yearly task goes back to its day after a short month (repeat_day).
 """
