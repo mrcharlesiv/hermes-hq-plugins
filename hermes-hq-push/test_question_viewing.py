@@ -75,7 +75,7 @@ class QuestionViewing(unittest.TestCase):
 
     def test_only_initial_untargeted_replies_and_open_questions_consult_viewing(self):
         with patch.object(self.d, 'being_read', return_value=False) as read:
-            for kind in ('turnError', 'task', 'tasks.changed', 'approval', 'device', 'input'):
+            for kind in ('task', 'tasks.changed', 'approval', 'device', 'input'):
                 self.d.deliver(push.Push(kind, session='chat', profile='bot'))
             self.d.deliver(replace(self.q, settled=True))
             reply = push.Push('turnDone', session='chat', profile='bot')
@@ -83,9 +83,10 @@ class QuestionViewing(unittest.TestCase):
             self.d.deliver(replace(reply, to='phone-old'))
             read.assert_not_called()
             self.d.deliver(reply)
+            self.d.deliver(replace(reply, kind='turnError'))
             self.d.deliver(self.q)
             self.d.deliver(self.q, attempt=1, only='phone-old')
-            self.assertEqual([call.args[0].kind for call in read.call_args_list], ['turnDone', 'input', 'input'])
+            self.assertEqual([call.args[0].kind for call in read.call_args_list], ['turnDone', 'turnError', 'input', 'input'])
 
     def test_answer_before_worker_even_if_withdrawal_is_still_queued(self):
         queued = replace(self.q)  # per-device copies must share the cancellation

@@ -101,7 +101,9 @@ its due reminders unopened (push.TasksWatcher).
 or Auto-review asks on an install without PyYAML too (it ran without asking there).
 0.9.113: Task check and Goal check-in run at the hour planned on the clock set in Hermes (they were read hours off on a
 server with another zone), and each run gets a new job, so the next check comes too.
-0.9.114: watch_api.py adds the Apple Watch's HTTP routes, /watch/v1/... and /watch/asks (hermes-hq-app#1149): send into
+0.9.114: a reply that couldn't finish ends its Lock Screen card Failed, and alerts a device that asked for kind
+"turnError" (never why). A job that delivers only to the Inbox may show HQ's cards (_is_pure_inbox_cron).
+0.9.115: watch_api.py adds the Apple Watch's HTTP routes, /watch/v1/... and /watch/asks (hermes-hq-app#1149): send into
 a chat through the durable queue, follow the reply and answer the bot's questions and command approvals behind the
 dashboard's sign-in. Legacy steer/auto requests queue instead; only a shielded submit can outlive HTTP. Named-profile
 consent requires discovered metadata. Unshown file edits and connector effects are deny-only; empty-id cancellations
@@ -775,14 +777,14 @@ def _live_step(tool_name, args, kwargs):
         log.debug("hermes-hq-push: live step skipped")
 
 
-def on_session_end(session_id="", interrupted=False, **kwargs):
+def on_session_end(session_id="", interrupted=False, failed=False, **kwargs):
     """[live-steps] A turn ended (fires once per turn; a teardown repeat carries interrupted=True): its Lock Screen card
-    ends Done. An interrupted turn is left to the app: a /stop or a new message comes from someone with the app open,
-    and the next turn may carry on the same card."""
+    ends Done, or Failed. An interrupted turn is left to the app: a /stop or a new message comes from someone with the
+    app open, and the next turn may carry on the same card."""
     try:
         if interrupted or not session_id:
             return
-        _live().ended(session_id, _profile())
+        _live().ended(session_id, _profile(), bool(failed))
     except Exception:
         log.debug("hermes-hq-push: live end skipped")
 

@@ -223,6 +223,24 @@ class RefreshTests(Base):
         self.assertFalse(self.stale("a", 3 * 3600))
         self.assertTrue(self.stale("a", self.fleet.REFRESH_UNUSED + 60))
 
+    def test_a_chrome_untouched_since_its_last_refresh_waits_hours_too(self):
+        # Used once, long ago; this Chrome was started since and nobody came back to it.
+        self.idle.update(a=9 * 3600.0)
+        self.assertFalse(self.stale("a", 4000))
+        self.assertFalse(self.stale("a", 3 * 3600))
+        self.assertTrue(self.stale("a", self.fleet.REFRESH_UNUSED + 60))
+
+    def test_the_pages_brought_back_after_a_refresh_are_not_a_use(self):
+        self.idle.update(a=4000.0 - 12)  # tabs.py opened the bot's page again 12 seconds after this Chrome started
+        self.assertFalse(self.stale("a", 4000))
+        self.idle.update(a=4000.0 - 300)  # the bot itself browsed, five minutes after it started
+        self.assertTrue(self.stale("a", 4000))
+
+    def test_a_newer_chrome_on_disk_does_not_wait_hours(self):
+        self.idle.update(a=9 * 3600.0)
+        self.fleet.installed_version, self.fleet.running_version = lambda: "2", lambda port: "1"
+        self.assertTrue(self.stale("a", 4000))
+
     def test_a_young_chrome_is_left_alone(self):
         self.idle.update(a=5000.0)
         self.assertFalse(self.stale("a", 600))
@@ -344,7 +362,7 @@ class SupervisorTests(Base):
         self.assertTrue(self.until(lambda: self.fleet.answers(port, 1.0)))
         self.supervisor.pass_once()
         [first] = self.mine(jim)
-        self.fleet.REFRESH_AGE = 0.0  # every Chrome counts as old
+        self.fleet.REFRESH_AGE = self.fleet.REFRESH_UNUSED = 0.0  # every Chrome counts as old, an untouched one too
         self.fleet.REFRESH_SPACING = 0.0  # the default bot's Chrome goes first; RefreshTests covers the spacing
         self.supervisor.idle_for = lambda profile: 0.0  # in use
         self.supervisor.pass_once()

@@ -58,14 +58,16 @@ live_steps = importlib.util.module_from_spec(_steps_spec)
 sys.modules[_steps_spec.name] = live_steps  # its dataclass looks its module up there while it's made
 _steps_spec.loader.exec_module(live_steps)
 
-KINDS = ("turnDone", "approval", "outside", "input", "task")
+KINDS = ("turnDone", "approval", "outside", "input", "task", "turnError")
+# How a turn ended: its reply, or one that couldn't finish. The same rules and one alert per chat for both.
+TURN_ENDS = ("turnDone", "turnError")
 # Silent wake-ups a device asks for when it registers (never an alert): the shared task list changed somewhere.
 WAKES = ("tasks",)
 TOPIC = "com.charlesmcdowell.dispatch"
 APPROVAL_CATEGORY = "DISPATCH_APPROVAL"
 CHOICES = ("once", "deny")
 # Notification Center order, as the app's local alerts: what needs an answer first.
-RELEVANCE = {"approval": 1.0, "input": 1.0, "task": 0.8, "turnDone": 0.6}
+RELEVANCE = {"approval": 1.0, "input": 1.0, "task": 0.8, "turnError": 0.8, "turnDone": 0.6}
 # on_human_input_request kinds an "input" alert covers: a bot waiting on a value (approvals have their own alert).
 ASKS = ("sudo", "clarify", "secret", "vault_unlock", "vault_save_login", "vault_code", "browser_ask")
 APP_PLATFORMS = {"desktop", "tui", "local"}
@@ -164,7 +166,8 @@ class Device:
     account: str = ""  # the app's opaque account tag, echoed in alerts so it knows which gateway sent them
 
     def wants(self, kind: str) -> bool:
-        if kind == "outside" or kind in WAKES:  # opt-in: an app that never asked for these wouldn't know them
+        # Opt-in: an app that never asked for these wouldn't know them.
+        if kind in ("outside", "turnError") or kind in WAKES:
             return self.kinds.get(kind) is True
         return self.kinds.get(kind, True) is not False
 
@@ -617,11 +620,12 @@ def live_linger(row: LiveRow, ended: float) -> int:
 
 
 def live_payload(row: LiveRow, trail, event: str, now: float, device: Device, nonce: bytes | None = None,
-                 ended: float | None = None) -> dict:
-    """The ActivityKit push: `update` (working, its steps) or `end` (done). The steps ride sealed with the phone's push
-    key, like an alert, so Apple and the relay carry no words; only a direct send to a phone without a key carries them
-    plainly. An end says when the turn ended (`ended`, default now), so its copy sent later says the same."""
-    state: dict = {"phase": "working" if event == "update" else "done", "startedAt": row.started_at}
+                 ended: float | None = None, failed: bool = False) -> dict:
+    """The ActivityKit push: `update` (working, its steps) or `end` (done, or `failed`). The steps ride sealed with the
+    phone's push key, like an alert, so Apple and the relay carry no words; only a direct send to a phone without a key
+    carries them plainly. An end says when the turn ended (`ended`, default now), so its copy sent later says the same."""
+    phase = "working" if event == "update" else "failed" if failed else "done"
+    state: dict = {"phase": phase, "startedAt": row.started_at}
     ended = now if ended is None else ended
     if event == "end":
         state["endedAt"] = ended - APPLE_EPOCH
@@ -703,7 +707,8 @@ def status_body(root: Path, sender) -> dict:
     dashboard-tile skill's template fits itself to its tile and its check draws the app's real windows (a tester's
     status boards came out cut off and crowded); the app can offer an update to a plugin without it.
     `taskChanges` (0.9.110): a device that registers kind "tasks" gets a silent push whenever the shared task list
-    changes, and connected apps the plugin event `tasks.changed` (TasksWatcher)."""
+    changes, and connected apps the plugin event `tasks.changed` (TasksWatcher). A device that registers kind
+    "turnError" is told when a reply couldn't finish, never why (failed_replies)."""
     store = Store(root / "devices.db")
     return {"ok": True, "version": 6, "plugin": NAME, "pluginVersion": PLUGIN_VERSION,
             "delivery": type(sender).__name__ if sender else None,
@@ -802,7 +807,9 @@ class Push:
 
     @property
     def collapse_id(self) -> str:
-        return (self.request or f"{self.kind}:{self.session}")[:64]
+        # A reply that couldn't finish shares its chat's reply alert: the retry that does takes its place.
+        kind = "turnDone" if self.kind in TURN_ENDS else self.kind
+        return (self.request or f"{kind}:{self.session}")[:64]
 
     def for_device(self, device: Device) -> tuple[dict, str]:
         """What one device gets: its payload and collapse id. Sealed for a device that gave a key, with a collapse id
@@ -1166,7 +1173,7 @@ class DirectAPNs:
         return DeliveryError(code, f"APNs {code} {reason or (stderr or '').strip()[:120]}".strip(), transient)
 
 
-PLUGIN_VERSION = "0.9.114"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
+PLUGIN_VERSION = "0.9.115"   # keep in step with plugin.yaml (test_tasks.py: test_the_reported_version_is_the_manifests)
 
 
 class Relay:
@@ -1356,6 +1363,27 @@ _ENDINGS_SQL = f"""SELECT COALESCE(m.finish_reason, 'none'), COUNT(*) FROM messa
   WHERE m.id > ? AND m.id <= ? AND {_APP_REPLY} {{replay}} GROUP BY 1"""
 _OPEN_SQL = f"""SELECT m.id FROM messages m JOIN sessions s ON s.id = m.session_id
   WHERE m.id > ? AND m.id <= ? AND m.finish_reason IS NULL AND {_APP_REPLY} {{replay}}"""
+# A reply that couldn't finish, in the same chats: Hermes closes that turn with a notice of its own.
+_FAILURES_SQL = f"""SELECT m.id, m.session_id, s.source, m.display_metadata
+  FROM messages m JOIN sessions s ON s.id = m.session_id
+  WHERE m.id > ? AND m.id <= ? AND m.display_kind = 'failed_turn' AND {_APP_REPLY} {{replay}} ORDER BY m.id"""
+
+
+def failed_replies(db: sqlite3.Connection, replay: str, params: tuple) -> list[tuple]:
+    """(row, chat, "", source) of each reply that couldn't finish, as the watcher's reply rows but without words: why
+    it failed stays in the chat. Hermes writes the same notice for a turn the person stopped or a restart cut off; only
+    a failure's says why (`error`, `error_surface` in its display_metadata: _close_durable_failed_turn)."""
+    if not {"display_kind", "display_metadata"} <= {row[1] for row in db.execute("PRAGMA table_info(messages)")}:
+        return []  # an older Hermes, without the notice
+    found = []
+    for row_id, session, source, metadata in db.execute(_FAILURES_SQL.format(replay=replay), params):
+        try:
+            why = json.loads(metadata or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(why, dict) and (why.get("error") or why.get("error_surface")):
+            found.append((row_id, session, "", source))
+    return found
 
 
 def reply_stamps(db: sqlite3.Connection, row_ids: list[int]) -> dict[int, float]:
@@ -1438,7 +1466,7 @@ def alert_log(push: "Push", outcome: str, reason: str = "", devices: int = 0) ->
     """One INFO line per alert sent or skipped, metadata only: its category and kind, the chat as a hash, the length
     of its text, and why it went nowhere. Never the words, the chat's id or the bot's name."""
     category = ("update" if push.settled else "request" if priority(push) == 0
-                else "reply" if push.kind == "turnDone" else "other")
+                else "reply" if push.kind in TURN_ENDS else "other")
     chat = hashlib.sha256(push.session.encode()).hexdigest()[:12] if push.session else "-"
     tail = f"devices={devices}" if outcome == "sent" else f"reason={reason or 'none'}"
     log.info(f"{NAME} alert %s category=%s kind=%s chat=%s len=%d %s",
@@ -1717,7 +1745,9 @@ class ReplyWatcher:
     A reply row written before its finish_reason (set to `stop` afterwards) would be passed over for good once the
     watcher moved past its id, so rows with no finish_reason yet are rechecked for ten minutes. How rows end, by
     finish_reason, is tallied in Health: a bot whose replies never end in `stop` shows there instead of just never
-    alerting."""
+    alerting.
+
+    A reply that couldn't finish alerts too (kind "turnError", failed_replies), by the same rules."""
 
     RECHECK_S = 600.0
     RECHECK_MAX = 256
@@ -1731,11 +1761,13 @@ class ReplyWatcher:
 
     def __init__(self, root: Path, submit: Callable[[Push], None], sender: Callable[[str], str] = profile_sender,
                  health: Health | None = None, clock: Callable[[], float] = time.monotonic,
-                 turn_ended: Callable[[str, str], None] | None = None):
+                 turn_ended: Callable[[str, str], None] | None = None,
+                 turn_failed: Callable[[str, str], None] | None = None):
         self.root, self.submit, self.sender, self.health, self.clock = Path(root), submit, sender, health, clock
         # [live-steps] (profile, session) of each chat whose turn just wrote its finished reply, silent ones too: its
         # Lock Screen card ends (LiveFeed.ended).
         self.turn_ended = turn_ended
+        self.turn_failed = turn_failed  # the same for a reply that couldn't finish
         self.seen: dict[Path, int] = {}
         self.open: dict[Path, dict[int, float]] = {}
         # (profile, the chat's first session) -> (digest of the text its last alert said, when): see REPEAT_S.
@@ -1761,7 +1793,7 @@ class ReplyWatcher:
                         self.seen[path] = newest
                         continue
                     since = self.seen[path]
-                    rows, endings, unended = [], [], []
+                    rows, endings, unended, failures = [], [], [], []
                     rooms: set[str] = set()
                     replay, replay_params = reply_history_filter(db, time.time() - self.RECHECK_S - 60.0)
                     if newest > since:
@@ -1769,6 +1801,7 @@ class ReplyWatcher:
                         rows = db.execute(_REPLIES_SQL.format(replay=replay), params).fetchall()
                         endings = db.execute(_ENDINGS_SQL.format(replay=replay), params).fetchall()
                         unended = [row[0] for row in db.execute(_OPEN_SQL.format(replay=replay), params)]
+                        failures = failed_replies(db, replay, params)
                     if pending:
                         marks = ",".join("?" * len(pending))
                         rows += db.execute(f"SELECT m.id, m.session_id, m.content, s.source FROM messages m"
@@ -1776,6 +1809,8 @@ class ReplyWatcher:
                                            f" AND m.finish_reason = 'stop' {replay} ORDER BY m.id",
                                            (*pending, *replay_params)).fetchall()
                     self.seen[path] = max(since, newest)
+                    failed = {row[0] for row in failures}
+                    rows += failures
                     passes = sorted({session for _, session, content, _ in rows if room_pass(content)})
                     if passes:
                         marks = ",".join("?" * len(passes))
@@ -1788,7 +1823,8 @@ class ReplyWatcher:
                     to_bots = {row_id for row_id, session, content, _ in rows
                                if not silent_reply(content) and written_to_bot(db, session, row_id, content)}
                     cards = {row_id: card for row_id, session, content, _ in rows
-                             if says_nothing(content) and (card := shown_alert(db, session, row_id))}
+                             if row_id not in failed and says_nothing(content)
+                             and (card := shown_alert(db, session, row_id))}
                     roots = {session: chat_root(db, session) for session in {row[1] for row in rows}}
                     stamps = reply_stamps(db, [row_id for row_id, *_ in rows])
             except sqlite3.Error:
@@ -1805,25 +1841,31 @@ class ReplyWatcher:
             if self.health:
                 for ending, count in endings:
                     self.health.record(f"replies:{ending}", count=count)
-            if self.turn_ended:
-                for session in dict.fromkeys(session for _, session, _, _ in sorted(rows)):
-                    try:
-                        self.turn_ended(profile, session)
-                    except Exception:
-                        log.debug(f"{NAME} live end skipped", exc_info=True)
-            last: dict[str, tuple[str, str, int]] = {}
+            # Each chat's last row says how its turn ended.
+            for session, broke in {session: row_id in failed for row_id, session, _, _ in sorted(rows)}.items():
+                tell = self.turn_failed if broke else self.turn_ended
+                if not tell:
+                    continue
+                try:
+                    tell(profile, session)
+                except Exception:
+                    log.debug(f"{NAME} live end skipped", exc_info=True)
+            last: dict[tuple[str, str], tuple[str, str, int]] = {}
             for row_id, session, content, source in sorted(rows):
+                kind = "turnError" if row_id in failed else "turnDone"
                 card = cards.get(row_id, "")
                 if not card and (silent_reply(content) or (session in rooms and room_pass(content))):
                     alert_log(Push("turnDone", session=session, profile=profile), "skipped", "silent")
                     continue
                 if row_id in to_bots:
-                    alert_log(Push("turnDone", session=session, profile=profile, text=str(content)), "skipped", "to-bot")
+                    alert_log(Push(kind, session=session, profile=profile, text=str(content)), "skipped", "to-bot")
                     continue  # for another bot: nothing new for the owner (a reply to them in the same burst alerts)
-                last[session] = (card or without_closing_marker(str(content)), source, row_id)  # a burst: its last reply
+                if kind == "turnDone":
+                    last.pop((session, "turnError"), None)  # the retry worked
+                last[session, kind] = (card or without_closing_marker(str(content)), source, row_id)  # a burst: its last reply
             wall = time.time()
-            for session, (content, source, row_id) in last.items():
-                item = Push("turnDone", session=session, profile=profile, sender=self.sender(profile), message_id=row_id,
+            for (session, kind), (content, source, row_id) in last.items():
+                item = Push(kind, session=session, profile=profile, sender=self.sender(profile), message_id=row_id,
                             text=str(content)[:4000], outside=source if source in OUTSIDE_LABELS else "",
                             written=stamps.get(row_id, 0.0))
                 key, digest = (profile, roots.get(session, session)), text_digest(content)
@@ -1981,7 +2023,8 @@ def start_reply_watcher(root: Path | None = None) -> bool:
     dispatcher = Dispatcher(Store(data_dir() / "devices.db"))
     feed = LiveFeed(lambda: Store(data_dir() / "devices.db"), lineage=Lineage(lambda: root))
     watcher = ReplyWatcher(root, dispatcher.submit, health=dispatcher.health,
-                           turn_ended=lambda profile, session: feed.ended(session, profile))
+                           turn_ended=lambda profile, session: feed.ended(session, profile),
+                           turn_failed=lambda profile, session: feed.ended(session, profile, failed=True))
     thread = threading.Thread(target=watcher.run, name=f"{NAME}-replies", daemon=True)
     thread._push_lock = lock  # held for the process's life
     thread.start()
@@ -2013,7 +2056,7 @@ class Dispatcher:
         self.health = Health(store.path)
         self.queue: queue.PriorityQueue = queue.PriorityQueue(maxsize=256)
         self.retries: list = []  # heap of (due, priority, seq, attempt, device_id, push); the delivery thread's alone
-        self.last_turn: dict[str, float] = {}
+        self.last_turn: dict[str, tuple[str, float]] = {}  # chat -> (kind, when)
         self.lineage = None   # [viewing] made on first use
         self.thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -2024,15 +2067,17 @@ class Dispatcher:
         if push is None or self._stop.is_set():
             return
         now = self.clock()
-        if push.kind == "turnDone":
-            # Goal and auto-continue loops end several turns back to back: one alert per burst.
+        if push.kind in TURN_ENDS:
+            # Goal and auto-continue loops end several turns back to back: one alert per burst. The reply right after
+            # a failure isn't one: it replaces that alert.
             with self._lock:
-                if now - self.last_turn.get(push.session, -1e9) < self.debounce_s:
+                kind, at = self.last_turn.get(push.session, ("", -1e9))
+                if kind == push.kind and now - at < self.debounce_s:
                     alert_log(push, "skipped", "burst")
                     return
-                self.last_turn[push.session] = now
+                self.last_turn[push.session] = (push.kind, now)
                 if len(self.last_turn) > 64:  # only sessions still inside their burst window matter
-                    self.last_turn = {s: at for s, at in self.last_turn.items() if now - at < self.debounce_s}
+                    self.last_turn = {s: turn for s, turn in self.last_turn.items() if now - turn[1] < self.debounce_s}
         push.queued = push.queued or now
         try:
             self.queue.put_nowait((priority(push), next(self._seq), push))
@@ -2072,6 +2117,14 @@ class Dispatcher:
                 self.health.record("dropped:settled", "An approval was answered before its alert could be sent", len(self.retries) - len(kept))
                 self.retries = kept
                 heapq.heapify(self.retries)
+        if push.kind == "turnDone" and not only and self.retries:
+            # The reply after a failure shares its alert: the failure, still to be sent again, mustn't replace it.
+            kept = [item for item in self.retries if item[5].kind != "turnError"
+                    or (item[5].profile, item[5].session) != (push.profile, push.session)]
+            if len(kept) != len(self.retries):
+                self.health.record("dropped:stale", "A failed reply's alert was dropped: its chat has a newer reply", len(self.retries) - len(kept))
+                self.retries = kept
+                heapq.heapify(self.retries)
         question = push.kind == "input" and push.ask == "clarify" and not push.settled
         if question and push.question_closed and push.question_closed.is_set():
             alert_log(push, "skipped", "settled")
@@ -2085,7 +2138,7 @@ class Dispatcher:
                 self.health.record("quiet:viewing", "Question deferred while the chat is on screen")
                 alert_log(push, "deferred", "viewing")
             return 0
-        if push.kind == "turnDone" and not only and not push.to and self.being_read(push):
+        if push.kind in TURN_ENDS and not only and not push.to and self.being_read(push):
             self.health.record("quiet:viewing", "A reply was already on screen on one of your devices, so no alert was sent")
             alert_log(push, "skipped", "viewing")
             return 0
@@ -2102,7 +2155,7 @@ class Dispatcher:
             if question and push.question_closed and push.question_closed.is_set():
                 break
             matched += 1
-            if push.kind == "turnDone" and not push.settled and not push.sent_us:
+            if push.kind in TURN_ENDS and not push.settled and not push.sent_us:
                 push.sent_us = time.time_ns() // 1_000
             reads = None
             if device.account and device.seal and not push.settled:
@@ -2116,7 +2169,7 @@ class Dispatcher:
             alert_log(push, "sent", devices=sent)
         else:
             alert_log(push, "skipped", "failed" if matched else "no-device")
-        if sent and push.kind == "turnDone" and push.session and not push.settled:
+        if sent and push.kind in TURN_ENDS and push.session and not push.settled:
             try:  # [read] so the first device to show the chat can clear this alert from the others
                 self.store.note_alerted(push.session, push.profile, message_id=push.message_id)
             except Exception as error:
@@ -2137,7 +2190,7 @@ class Dispatcher:
             if not all_rows:
                 return False
             # Desktop presence and historical views can quiet a reply, not a pending question.
-            if push.kind == "turnDone" and any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
+            if push.kind in TURN_ENDS and any(row[1] == "*" and row[2] in ("*", push.profile) for row in all_rows):
                 return True
             rows = [row for row in all_rows if row[2] == push.profile and row[1] != "*"]
             if not rows:
@@ -2183,7 +2236,7 @@ class Dispatcher:
         sent, now = 0, self.clock()
         while self.retries and self.retries[0][0] <= now:
             _, _, _, attempt, device_id, push = heapq.heappop(self.retries)
-            if push.kind == "turnDone" and now - push.queued > REPLY_MAX_AGE:
+            if push.kind in TURN_ENDS and now - push.queued > REPLY_MAX_AGE:
                 self.health.record("dropped:stale", "A reply alert was dropped: too late to be useful")
                 continue
             sent += self.deliver(push, attempt, device_id)
@@ -2301,9 +2354,9 @@ class LiveFeed:
     """The steps a bot takes, pushed to the Lock Screen cards the app registered (PUT /live): each new step (from
     ``pre_tool_call``, in the process running the turn) updates its card, at most one push per activity every 3 s with
     the last step always landing (live_steps.Pacer); the turn's end (``on_session_end``, or the server's ReplyWatcher
-    seeing the finished reply) ends the card Done. Hooks only queue (``step``, ``ended``): one daemon thread reads the
-    rows, words the step and sends, so nothing here delays a tool or raises into Hermes. Step words, arguments and
-    tokens are never logged.
+    seeing the finished reply) ends the card Done, or Failed. Hooks only queue (``step``, ``ended``): one daemon thread
+    reads the rows, words the step and sends, so nothing here delays a tool or raises into Hermes. Step words, arguments
+    and tokens are never logged.
 
     A card is matched to a turn by its chat (the row's ``session``, or one it was compressed from: Lineage); a row
     without a chat matches any turn of its bot except a helper's. Updates that fail are dropped (the next step sends the
@@ -2317,7 +2370,7 @@ class LiveFeed:
         self.lineage = lineage or Lineage()
         self.pacer = live_steps.Pacer()
         self.inbox: queue.Queue = queue.Queue(maxsize=256)
-        self.retries: list = []  # heap of (due, seq, row, priority, ended): an end to send (again)
+        self.retries: list = []  # heap of (due, seq, row, priority, ended, failed): an end to send (again)
         self.thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._seq = itertools.count()
@@ -2344,8 +2397,8 @@ class LiveFeed:
         self._put(("step", str(tool_name or ""), dict(args) if isinstance(args, dict) else {}, str(session or ""),
                    str(profile or "default")))
 
-    def ended(self, session, profile) -> None:
-        self._put(("end", str(session or ""), str(profile or "default")))
+    def ended(self, session, profile, failed: bool = False) -> None:
+        self._put(("end", str(session or ""), str(profile or "default"), bool(failed)))
 
     def _put(self, item: tuple) -> None:
         if self._stop.is_set():
@@ -2456,17 +2509,18 @@ class LiveFeed:
                 sent += self._deliver(row, "update", row.trail, self.pacer.sent(row.key, now))
         return sent
 
-    def on_end(self, session: str, profile: str) -> int:
-        """The turn ended: its cards end Done, the step it was on a finished one, and their rows go. Only the process
-        whose delete took a row sends its end (the turn's own process and the server may both hear the end)."""
+    def on_end(self, session: str, profile: str, failed: bool = False) -> int:
+        """The turn ended: its cards end Done (or Failed), the step it was on a finished one, and their rows go. Only
+        the process whose delete took a row sends its end (the turn's own process and the server may both hear the
+        end)."""
         sent = 0
         for row in self.rows(session, profile):
             if not self.store.remove_live(*row.key):
                 continue
             self.pacer.forget(row.key)
             ended = self.clock()
-            heapq.heappush(self.retries, (ended + LIVE_END_AGAIN_S, next(self._seq), row, 5, ended))
-            sent += self._deliver(row, "end", row.trail.settled(), 10, ended=ended)
+            heapq.heappush(self.retries, (ended + LIVE_END_AGAIN_S, next(self._seq), row, 5, ended, failed))
+            sent += self._deliver(row, "end", row.trail.settled(), 10, ended=ended, failed=failed)
         return sent
 
     def flush(self) -> int:
@@ -2477,11 +2531,12 @@ class LiveFeed:
             if row is not None:
                 sent += self._deliver(row, "update", row.trail, self.pacer.sent(key, now))
         while self.retries and self.retries[0][0] <= now:
-            _, _, row, priority, ended = heapq.heappop(self.retries)
-            sent += self._deliver(row, "end", row.trail.settled(), priority, retry=False, ended=ended)
+            _, _, row, priority, ended, failed = heapq.heappop(self.retries)
+            sent += self._deliver(row, "end", row.trail.settled(), priority, retry=False, ended=ended, failed=failed)
         return sent
 
-    def _deliver(self, row: LiveRow, event: str, trail, priority: int, retry: bool = True, ended: float | None = None) -> int:
+    def _deliver(self, row: LiveRow, event: str, trail, priority: int, retry: bool = True, ended: float | None = None,
+                 failed: bool = False) -> int:
         sender = self.sender_factory()
         if sender is None:
             return 0
@@ -2493,8 +2548,8 @@ class LiveFeed:
         ended = now if ended is None else ended
         expires = int(ended) + live_linger(row, ended) if event == "end" else None
         try:
-            sender.send_live(device, row.token, live_payload(row, trail, event, now, device, ended=ended), priority,
-                             expires=expires)
+            sender.send_live(device, row.token, live_payload(row, trail, event, now, device, ended=ended, failed=failed),
+                             priority, expires=expires)
         except LiveGone as gone:
             self._drop(row)
             self.health.record("live:gone", f"A Live Activity's push token was retired ({gone})")
@@ -2504,7 +2559,7 @@ class LiveFeed:
                 wait = RETRY_DELAYS[0]
                 if error.retry_after is not None:
                     wait = min(max(wait, error.retry_after), RETRY_AFTER_MAX)
-                heapq.heappush(self.retries, (now + wait, next(self._seq), row, priority, ended))
+                heapq.heappush(self.retries, (now + wait, next(self._seq), row, priority, ended, failed))
                 self.health.record(f"live:retried:{error.code}", str(error))
             else:
                 self.health.record(f"live:failed:{error.code}", str(error))

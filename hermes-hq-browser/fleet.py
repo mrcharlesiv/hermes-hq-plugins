@@ -65,7 +65,7 @@ IDLE_MINUTES = 15.0     # on-demand mode: a Chrome nobody has used for this long
 # pages back; sign-ins live in the profile).
 # Refreshes are spread out (REFRESH_SPACING apart: a burst of ten Chrome launches inside the gateway's process slowed
 # its chats), a bot must have left its browser alone REFRESH_IDLE first (a bot in a long turn may come back to it), and
-# a Chrome nobody has used since the dashboard started waits REFRESH_UNUSED (restarting it hourly bought nothing).
+# a Chrome nobody has used since it started waits REFRESH_UNUSED (restarting it hourly bought nothing).
 REFRESH_AGE = 3600.0
 REFRESH_IDLE = 1200.0
 REFRESH_UNUSED = 4 * 3600.0
@@ -1191,8 +1191,10 @@ class Supervisor:
         if not outdated and (quiet == 0 or age < refresh_age()):
             return False
         idle = self.idle_seconds(profile)
+        # Nobody has used it since it started. The pages tabs.py brings back in its first seconds are not a use.
+        untouched = idle >= age - START_GRACE
         # Disabling age refresh does not disable installed-Chrome updates or their normal quiet-time guard.
-        if idle < (quiet or REFRESH_IDLE) or (idle == float("inf") and age < REFRESH_UNUSED and not outdated):
+        if idle < (quiet or REFRESH_IDLE) or (untouched and age < REFRESH_UNUSED and not outdated):
             return False
         self.refreshed_at = now
         log.info("hermes-hq-browser: starting %s's Chrome afresh (%s, %s)", profile,

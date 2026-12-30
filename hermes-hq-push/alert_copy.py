@@ -351,6 +351,7 @@ def alert(kind: str, sender: str, text: str = "", previews: bool = True, about: 
     ``ask`` is for, ``text`` naming the site or question. A ``task`` alert (tasks.py: a bot set a shared task `ready`
     or `needs_you`) carries only the task's title in ``text`` and its new status in ``about`` — never its notes,
     steps or made items; ``about`` "checkin" (0.9.66, goals.py) is a goal's weekly check-in, ``text`` its title.
+    A ``turnError`` alert (a reply that couldn't finish) has the app's own words for it and never says why.
     Off, previews name only the sender."""
     who = clip(redact(re.sub(r"\s+", " ", sender or "").strip()), 60)
     if not previews:
@@ -364,7 +365,11 @@ def alert(kind: str, sender: str, text: str = "", previews: bool = True, about: 
             if about == "needs_you":
                 return {"body": f"{who} needs you" if who else "A bot needs you"}
             return {"body": f"{who} has a task ready for you" if who else "A task is ready for you"}
+        if kind == "turnError":
+            return {"body": f"{who} couldn\u2019t finish a reply" if who else "A reply couldn\u2019t finish"}
         return {"body": f"New reply from {who}" if who else "New reply"}
+    if kind == "turnError":
+        return {"title": who or "Reply failed", "body": "Couldn\u2019t finish this reply"}
     if kind == "input":
         return {"title": who or "Question", "body": ask_line(ask, text)}
     if kind == "approval":
