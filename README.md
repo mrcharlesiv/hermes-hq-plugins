@@ -14,6 +14,11 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.115, a question you didn't answer in time stays in your notifications as a silent **Still open: …**,
+because you can still answer it in the chat. It goes when you open the chat, write in it, or the bot asks something new
+there. A monthly task due on the 31st goes back to the 31st after a shorter month instead of staying on the 28th. A task
+that already moved stays where it is until you set its date again. Update and restart Hermes.
+
 With version 0.9.114, a reply that breaks off, for example at a usage limit, ends its Lock Screen card with **Failed**
 instead of **Done**. An app that supports it also alerts you while it's closed, if **Turn Failed** is on in
 Settings › Notifications. The alert never says why; the reason stays in the chat. A reply you stopped stays quiet. A
