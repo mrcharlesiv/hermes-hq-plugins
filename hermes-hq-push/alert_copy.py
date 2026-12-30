@@ -314,6 +314,9 @@ def ask_line(ask: str, detail: str = "") -> str:
     if ask == "clarify":
         question = preview(detail)
         return f"Asks: {question}" if question else "Has a question for you"
+    if ask == "still_open":  # its waiting time ran out; the card in the chat can still be answered
+        question = preview(detail)
+        return f"Still open: {question}" if question else "Has a question that\u2019s still open"
     if ask == "sudo":
         command = command_summary(detail)
         return f"Needs your computer password to run: {command}" if command else "Needs your computer password"
@@ -357,6 +360,8 @@ def alert(kind: str, sender: str, text: str = "", previews: bool = True, about: 
     if not previews:
         if kind == "approval":
             return {"body": f"{who} needs your approval" if who else "A request needs your approval"}
+        if kind == "input" and ask == "still_open":
+            return {"body": f"{who} has a question that\u2019s still open" if who else "A question is still open"}
         if kind == "input":
             return {"body": f"{who} is waiting for your answer" if who else "A question is waiting for your answer"}
         if kind == "task":

@@ -117,7 +117,9 @@ was written in the app. Files in an answer aren't sent. It works after `hermes s
 From version 0.9.5 it also alerts your phone when a bot **waits for you to type something**: a login to save, a
 one-time code, a password manager's master password, a skill's API key, your computer password for `sudo`, or a
 question it asked. The alert names the bot and what it needs ("Wants you to save a login for online.adp.com"), never
-the value, and goes away once the prompt is answered, skipped or times out. Tap it to open the chat and answer. Hermes
+the value, and goes away once the prompt is answered, skipped or times out. Tap it to open the chat and answer. A
+question that times out leaves a quiet "Still open: …" in its place, because its card in the chat still takes an answer
+(Answer Now); it goes when you open the chat or write in it, or the bot asks something new there. Hermes
 announces logins, codes, unlocks and API keys to plugins only from the `feat/prompt-request-hook` change on;
 an older Hermes alerts for `sudo` and questions only. It works after `hermes serve` restarts.
 

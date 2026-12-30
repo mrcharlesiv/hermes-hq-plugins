@@ -73,7 +73,7 @@ def test_non_producer_question_push_and_late_chat_card(early, folder, app, monke
 
 
 @pytest.mark.parametrize("producer", [True, False])
-@pytest.mark.parametrize("outcome", ["answered", "timed_out", "cancelled"])
+@pytest.mark.parametrize("outcome", ["submitted", "timed_out", "cancelled"])
 def test_question_one_request_and_matching_resolve(early, folder, monkeypatch, producer, outcome):
     addon, sent = setup_addon(early, folder, monkeypatch)
     addon._serves_app_sessions = lambda: True  # unified gateway must not take two notification paths
@@ -86,9 +86,12 @@ def test_question_one_request_and_matching_resolve(early, folder, monkeypatch, p
     assert len(sent) == 1
     addon.on_human_input_resolved(kind="clarify", request_id="question-1", outcome=outcome)
     addon.on_human_input_resolved(kind="clarify", request_id="question-1", outcome=outcome)
-    updates = [item for item in sent if item is not None and item.settled]
+    updates = [item for item in sent[1:] if item is not None]
     assert len(updates) == 1
     assert updates[0].collapse_id == sent[0].collapse_id
+    if outcome == "timed_out":  # its card can still be answered: test_unanswered_question.py
+        assert updates[0].ask == push.STILL_OPEN and not updates[0].settled
+        return
     assert updates[0].payload()["dispatch"]["settled"] is True
     assert updates[0].payload()["aps"] == {"content-available": 1}
 
@@ -205,7 +208,7 @@ def test_hook_to_fake_apns_captures_request_and_settle(early, folder, monkeypatc
         submit=lambda item: dispatcher.deliver(item) if item else False))
     with job_turn(monkeypatch), typed_turn(early.live):
         question(addon)
-        addon.on_human_input_resolved(kind="clarify", request_id="question-1", outcome="timed_out")
+        addon.on_human_input_resolved(kind="clarify", request_id="question-1", outcome="submitted")
     assert len(captured) == 2
     request, update = captured
     assert "apns-push-type: alert" in request["headers"]

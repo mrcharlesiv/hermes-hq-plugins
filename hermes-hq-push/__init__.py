@@ -412,15 +412,39 @@ def on_human_input_request(**kwargs):
         item = push.input_push(_in_its_chat(kwargs, profile), profile, _sender(profile))
         if item is not None and push.remember_input(_sent_inputs, item):
             _dispatcher_for().submit(item)
+            if kind == "clarify":  # the chat's earlier question gives way to this one, as its card does
+                _close_questions(item.session, profile)
     except Exception:
         log.debug("hermes-hq-push input hook failed", exc_info=True)
 
 
 def on_human_input_resolved(**kwargs):
     try:
-        _dispatcher_for().submit(push.settled_input(kwargs, _sent_inputs))
+        item = push.settled_input(kwargs, _sent_inputs)
+        if item is not None and item.ask == push.STILL_OPEN:
+            try:
+                _dispatcher_for().store.note_open_question(item)
+            except Exception:  # the Dispatcher then withdraws the alert
+                log.debug("hermes-hq-push: open question not noted", exc_info=True)
+        _dispatcher_for().submit(item)
     except Exception:
         log.debug("hermes-hq-push input settle hook failed", exc_info=True)
+
+
+def _close_questions(session: str, profile: str) -> None:
+    """[still-open] Withdraws the quiet alert of a question this chat has moved past. Never raises."""
+    try:
+        dispatcher = _dispatcher_for()
+        for item in push.closed_questions(dispatcher.store, session, profile):
+            dispatcher.submit(item)
+    except Exception:
+        log.debug("hermes-hq-push: open question not closed", exc_info=True)
+
+
+def _person_wrote(user_message) -> bool:
+    """A message the person typed, or Answer Now's ("[Hermes HQ question q-1a2b3c4d: answer]", then the answers)."""
+    return (isinstance(user_message, str) and bool(user_message.strip())
+            and (not ask_cards.not_typed(user_message) or user_message.lstrip().startswith("[Hermes HQ question ")))
 
 
 def pre_llm_call(platform="", parent_session_id="", user_message=None, conversation_history=None, session_id="",
@@ -442,6 +466,8 @@ def pre_llm_call(platform="", parent_session_id="", user_message=None, conversat
         shopping_note = shopping.note_decision(push.data_dir(), user_message, str(session_id or ""))
     except Exception:
         log.debug("hermes-hq-push: shopping answer not noted")
+    if session_id and _person_wrote(user_message):
+        _close_questions(str(session_id), _profile())
     try:  # [asks] Send on an ask card's ready reply lets that reply out of the drafts guard (asks.py)
         asks.note_answer(user_message)
     except Exception:
