@@ -1,0 +1,9 @@
+name: link-card-fill
+version: "0.2.0"
+manifest_version: 2
+kind: standalone
+provides_tools: [link_stripe_detect, link_pay_token_fill, link_card_stage, link_card_cleanup]
+provides_hooks: []
+description: "Direct Stripe Link Pay Token detection/fill and single-use Link virtual card staging for model-blind browser checkout."
+author: Hermes HQ
+license: MIT
