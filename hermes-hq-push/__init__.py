@@ -113,6 +113,9 @@ bot-list and avatar routes.
 0.9.119: watch sends use only durable queue admission, including legacy steer/auto; only the shielded submit can
 outlive HTTP. Named-profile consent requires discovered metadata; unshown edits/effects are deny-only and malformed
 commands are refused. Empty-id cancellation receipts are not accepted as sent.
+0.9.125: the Apple Watch reads a chat as a light list of visible words and read-only cards, opens a card's content
+on tap, and reads a long question or approval whole before deciding it. Full-request reads and answers pin the
+same request revision; older clients keep their bounded previews and deny-only limits.
 """
 import importlib.util
 import logging

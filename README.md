@@ -14,6 +14,13 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.125, the Apple Watch reads a chat as a light list of visible words and read-only card summaries.
+It opens a card's content only on tap and reads long messages in parts. Long questions and approvals can be fetched
+whole before deciding them; the read and answer must name the same request revision. Older clients keep their
+bounded previews and deny-only limits. History uses the dashboard's existing sign-in, checks ownership and consent
+on every read, and is offered only when this Hermes supports the required transcript APIs. See the
+[Watch API](hermes-hq-push/docs/watch-api.md) for cursors, card fields, redaction and full-request limits.
+
 With version 0.9.119, every watch send uses Hermes's durable queue and retries use its admission identity.
 Legacy `steer` and `auto` requests are accepted but queued; the `steer` capability is false. Only the individual
 shielded submission can finish after a timeout, not a detached dispatch or fallback. Consent uses the named bot,
