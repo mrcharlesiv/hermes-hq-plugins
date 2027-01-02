@@ -196,7 +196,7 @@ def test_capabilities_on_this_hermes(watch, monkeypatch):
     body = client.get(f"{PREFIX}/capabilities?profile=default", headers=ALICE).json()
     assert body["api"] == 1 and body["authority"] is True
     assert body["features"] == {"send": True, "steer": False, "events_poll": True, "events_sse": True,
-                                "approvals": True, "questions": True, "model": False,
+                                "approvals": True, "questions": True, "history": True, "model": False,
                                 "reasoning": False, "favorites": False}
     version = next(line.split(":", 1)[1].strip().strip('"') for line in
                    (HERE / "plugin.yaml").read_text().splitlines() if line.startswith("version:"))
@@ -204,7 +204,34 @@ def test_capabilities_on_this_hermes(watch, monkeypatch):
     assert body["limits"]["text_max"] == watch.TEXT_MAX and body["limits"]["wait_max"] == watch.WAIT_MAX
     assert watch.probe()["checks"] == {name: True for name in
                                        ("context", "consent", "contract", "authority", "submit", "events",
-                                        "prompts")}
+                                        "prompts", "history")}
+
+
+def test_history_is_off_when_the_transcript_api_is_unavailable(watch, monkeypatch):
+    from persistence.conversation.messages import MessageRepository
+    monkeypatch.setattr(MessageRepository, "read_display_message", None)
+    watch.probe(refresh=True)
+    client, _ = _client(watch, monkeypatch, Authority())
+    body = client.get(f"{PREFIX}/capabilities?bot=default", headers=ALICE).json()
+    assert body["authority"] and body["features"]["send"]
+    assert not body["features"]["history"]
+    response = client.get(f"{PREFIX}/sessions/s1/history?bot=default", headers=ALICE)
+    assert (response.status_code, response.json()) == (501, {"ok": False, "error": "feature_unavailable"})
+
+
+def test_advertised_features_have_mounted_routes(watch, monkeypatch):
+    client, _ = _client(watch, monkeypatch, Authority())
+    # Match the dashboard's two router mounts, not the primary-router-only fixture.
+    client.app.include_router(watch.asks_router, prefix="/api/plugins/hermes-hq-push")
+    body = client.get(f"{PREFIX}/capabilities?bot=default", headers=ALICE).json()
+    paths = {route.path for route in client.app.routes}
+    expected = {"send": PREFIX + "/sessions/{sid}/messages", "history": PREFIX + "/sessions/{sid}/history",
+                "events_poll": PREFIX + "/sessions/{sid}/events", "events_sse": PREFIX + "/sessions/{sid}/events",
+                "questions": "/api/plugins/hermes-hq-push/watch/asks",
+                "approvals": "/api/plugins/hermes-hq-push/watch/asks/{ask_id}"}
+    for feature, path in expected.items():
+        assert not body["features"][feature] or path in paths
+    assert not any(body["features"][feature] for feature in ("steer", "model", "reasoning", "favorites"))
 
 
 def test_capabilities_without_an_authority_offers_nothing(watch, monkeypatch):
@@ -213,7 +240,7 @@ def test_capabilities_without_an_authority_offers_nothing(watch, monkeypatch):
     assert body["authority"] is False
     assert {name for name, on in body["features"].items() if on} == set()
     for method, path in (("post", "/sessions/s1/messages"), ("get", "/sessions/s1/state"),
-                         ("get", "/sessions/s1/events?wait=0")):
+                         ("get", "/sessions/s1/events?wait=0"), ("get", "/sessions/s1/history")):
         kwargs = {"json": {"client_id": "watch-msg-0001", "text": "hi"}} if method == "post" else {}
         response = getattr(client, method)(f"{PREFIX}{path}{'&' if '?' in path else '?'}profile=default",
                                            headers=ALICE, **kwargs)
@@ -893,6 +920,10 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
             authority, sid = client.portal.call(build)
             holder["authority"], holder["sid"] = authority, sid
 
+            path = f"{PREFIX}/sessions/{sid}/history?bot=default"
+            assert client.get(path, headers=BOB).status_code == 403
+            history = client.get(path, headers=ALICE)
+            assert history.status_code == 200 and history.json()["session_id"] == sid, history.text
             assert _send(client, sid=sid, headers=BOB).status_code == 403
             sent = _send(client, sid=sid, origin={"kind": "watch", "name": "Wrist"})
             assert sent.status_code == 202, sent.text

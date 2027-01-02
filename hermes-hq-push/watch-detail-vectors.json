@@ -1,0 +1,17 @@
+[
+  ["show_products", {"products":[{"title":"Lamp","store":"Trail","currency":"USD","price":45,"rating":4.7,"image":"https://example.com/lamp.png"},{"title":"Lantern"},{"title":"Reading light"},{"title":"Torch"}]}, {"entries":[{"title":"Lamp","store":"Trail","currency":"USD","price":45,"rating":4.7,"image":"https://example.com/lamp.png"},{"title":"Lantern"},{"title":"Reading light"},{"title":"Torch"}]}],
+  ["show_flights", {"trip":"May 12–16","flights":[{"origin":"WAW","destination":"LHR","depart_time":"10:00","arrive_time":"12:00","airline":"Example Air","flight_number":"EA1","duration":"3h","stops":0,"price":150,"currency":"USD","segments":[{"origin":"WAW","destination":"LHR","depart_time":"10:00","arrive_time":"12:00","flight_number":"EA1"}]}]}, {"trip":"May 12–16","entries":[{"origin":"WAW","destination":"LHR","depart_time":"10:00","arrive_time":"12:00","airline":"Example Air","flight_number":"EA1","duration":"3h","stops":0,"price":150,"currency":"USD","segments":[{"origin":"WAW","destination":"LHR","depart_time":"10:00","arrive_time":"12:00","flight_number":"EA1"}]}]}],
+  ["show_hotels", {"hotels":[{"name":"Park Inn","neighborhood":"Old town","price_per_night":95,"currency":"USD","rating":8.9,"image":"https://example.com/inn.png"}]}, {"entries":[{"name":"Park Inn","neighborhood":"Old town","price_per_night":95,"currency":"USD","rating":8.9,"image":"https://example.com/inn.png"}]}],
+  ["order_card", {"store":"Trail","total":90,"currency":"USD","arrives":"Tuesday","items":[{"title":"Lamp","qty":2,"price":90}],"ship_to":{"address":"PRIVATE"},"pay_with":"PRIVATE","approve_url":"PRIVATE"}, {"state":"review","store":"Trail","total":90,"currency":"USD","delivery":"Tuesday","items":[{"name":"Lamp","quantity":2,"price":90}]}],
+  ["draft_message", {"app":"Mail","to":"Ivy","subject":"Lunch","body":"See you at noon.","bcc":["PRIVATE"]}, {"channel":"Mail","recipient":"Ivy","subject":"Lunch","body":"See you at noon."}],
+  ["slack_notification", {"app":"Slack","from":"Otto","where":"Team","when":"Now","body":"Lunch is ready!","note":"Ten minutes away.","thread":[{"text":"PRIVATE"}]}, {"app":"Slack","from":"Otto","where":"Team","when":"Now","body":"Lunch is ready!","note":"Ten minutes away."}],
+  ["tasks_offer", {"list":"Trip","tasks":[{"title":"Pack","due":"Friday"},{"title":"Water plants"}]}, {"title":"Trip","items":[{"title":"Pack","when":"Friday"},{"title":"Water plants"}]}],
+  ["goals_offer", {"kind":"goal","title":"Hike","milestones":[{"title":"Choose trail","due":"May 1"}],"tasks":[{"title":"Buy boots"}]}, {"title":"Hike","items":[{"title":"Choose trail","when":"May 1"},{"title":"Buy boots"}]}],
+  ["proactive_task_deck", {"intro":"This morning","tasks":[{"title":"Book tickets","action_prompt":"PRIVATE"}]}, {"title":"This morning","items":[{"title":"Book tickets"}]}],
+  ["ask_to_act", {"question":"Prepare a reply?","then":"Nothing will be sent.","choices":["PRIVATE"]}, {"title":"Prepare a reply?","text":"Nothing will be sent."}],
+  ["plugin_card", {"title":"Forecast","text":"Sunny","payload":"PRIVATE"}, {"title":"Forecast","text":"Sunny"}],
+  ["image_generate", {"prompt":"PRIVATE"}, {"name":"Image"}],
+  ["video_generate", {"prompt":"PRIVATE","duration":5}, {"name":"Video","duration":5}],
+  ["text_to_speech", {"text":"PRIVATE"}, {"name":"Audio"}],
+  ["show_map", {"display":{"title":"Route","text":"Walk along the river."},"text":"PRIVATE"}, {"title":"Route","text":"Walk along the river."}]
+]

@@ -1,0 +1,100 @@
+{
+  "format": 1,
+  "producer": "watch_api.py, in-process FastAPI",
+  "source_sha256": "b057a9d610b25e0fdb790b8664352253640f3def37fe2a22e0738791a587ff95",
+  "exchanges": {
+    "list": {
+      "method": "GET",
+      "route": "/api/plugins/hermes-hq-push/watch/asks",
+      "query": "session=s1&bot=default&review=true",
+      "status": 200,
+      "principal": "owner",
+      "request_body": ""
+    },
+    "detail": {
+      "method": "GET",
+      "route": "/api/plugins/hermes-hq-push/watch/asks/long-schedule-fixture",
+      "query": "session=s1&bot=default&revision=deae090b490c3c63a57b93554c83ec4ca3240dba6884cb0dbb9f99b9a268c84b",
+      "status": 200,
+      "principal": "owner",
+      "request_body": ""
+    },
+    "answer": {
+      "method": "POST",
+      "route": "/api/plugins/hermes-hq-push/watch/asks/long-schedule-fixture",
+      "query": "session=s1&bot=default&revision=deae090b490c3c63a57b93554c83ec4ca3240dba6884cb0dbb9f99b9a268c84b",
+      "status": 200,
+      "principal": "owner",
+      "request_body": "{\"choice\":\"once\"}"
+    }
+  },
+  "session": "s1",
+  "list": {
+    "ok": true,
+    "session_id": "s1",
+    "working": true,
+    "asks": [
+      {
+        "id": "long-schedule-fixture",
+        "kind": "approval",
+        "command": "<cronjob_manage> (schedule \"Trail weather\")",
+        "whole_command": false,
+        "description": "Schedule \"Trail weather\" (every day at 07:00): Check the trail weather and bus times, then write a short note.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any ",
+        "summary": "<cronjob_manage> (schedule \"Trail weather\")",
+        "choices": [
+          "deny"
+        ],
+        "edit": false,
+        "approval_kind": "schedule",
+        "lengths": {
+          "command": 43,
+          "description": 1800
+        },
+        "complete": {
+          "command": true,
+          "description": false
+        },
+        "revision": "deae090b490c3c63a57b93554c83ec4ca3240dba6884cb0dbb9f99b9a268c84b",
+        "execution_generation": 3,
+        "reviewable": true
+      }
+    ]
+  },
+  "detail": {
+    "ok": true,
+    "session_id": "s1",
+    "ask": {
+      "id": "long-schedule-fixture",
+      "kind": "approval",
+      "command": "<cronjob_manage> (schedule \"Trail weather\")",
+      "whole_command": true,
+      "description": "Schedule \"Trail weather\" (every day at 07:00): Check the trail weather and bus times, then write a short note.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a simple packing suggestion.\nUse public forecasts. Name any warnings and give a ",
+      "summary": "<cronjob_manage> (schedule \"Trail weather\")",
+      "choices": [
+        "once",
+        "session",
+        "always",
+        "deny"
+      ],
+      "edit": false,
+      "approval_kind": "schedule",
+      "lengths": {
+        "command": 43,
+        "description": 1800
+      },
+      "complete": {
+        "command": true,
+        "description": true
+      },
+      "revision": "deae090b490c3c63a57b93554c83ec4ca3240dba6884cb0dbb9f99b9a268c84b",
+      "execution_generation": 3,
+      "reviewable": true
+    }
+  },
+  "answer": {
+    "ok": true,
+    "status": "resolved",
+    "id": "long-schedule-fixture",
+    "kind": "approval"
+  }
+}

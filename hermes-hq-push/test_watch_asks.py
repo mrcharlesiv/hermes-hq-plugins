@@ -115,15 +115,26 @@ class AskAuthority(Authority):
         raise AssertionError("detach of an unknown subscription")
 
 
+def _approval_entry(data):
+    """The real waiter's defaults track new core fields (e.g. ended), not a partial double.
+
+    This fixture represents a fully rendered, unrestricted card; the real constructor starts
+    Deny-only until the host renderer has shown the whole command.
+    """
+    from approval.gateway_wait import _ApprovalEntry
+    entry = _ApprovalEntry(data)
+    entry.authority = {}
+    entry.card_deny_only = False
+    return entry
+
+
 def ask_approval(authority, sid, command="rm -rf ./build", description="recursive delete", **extra):
     """A command approval waiting as Hermes's gateway wait leaves it: in the approval queue under the chat's route,
     and in the chat's ``PendingControls``."""
     gate = _gate()
     live = authority.sessions[sid]
     data = {"request_id": uuid.uuid4().hex, "command": command, "description": description, **extra}
-    entry = SimpleNamespace(data=dict(data), event=threading.Event(), result=None, reason=None, cancelled=None,
-                            expired=False, observers=[], settle=None, authority={}, card_deny_only=False,
-                            acknowledged=False)
+    entry = _approval_entry(data)
     with gate._lock:
         gate._gateway_queues.setdefault(live.route, []).append(entry)
     live.controls.register(sid, live.route, authority.state[sid][0], data)
@@ -518,9 +529,7 @@ def test_real_session_authority_end_to_end(watch, tmp_path, monkeypatch):
         authority.register_clarify(sid, generation, entry)
         got["answer"] = await asyncio.to_thread(clarify.wait_for_response, "c-e2e-1", 15)
         data = {"request_id": "req-e2e-1", "command": "make build", "description": "runs the build"}
-        approval = SimpleNamespace(data=dict(data), event=threading.Event(), result=None, reason=None,
-                                   cancelled=None, expired=False, observers=[], settle=None, authority={},
-                                   card_deny_only=False, acknowledged=False)
+        approval = _approval_entry(data)
         with gate._lock:
             gate._gateway_queues.setdefault(live.route, []).append(approval)
         authority.register_approval(sid, generation, live.route, data)

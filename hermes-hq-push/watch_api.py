@@ -30,6 +30,7 @@ Never logged: message text, tokens, cookies.
 import asyncio
 import dataclasses
 import hashlib
+import importlib.util
 import inspect
 import json
 import logging
@@ -118,6 +119,18 @@ def _is_store_error(exc):
 
 _probe_lock = threading.Lock()
 _probed = None
+_history = None
+
+
+def _history_supported():
+    global _history
+    spec = importlib.util.spec_from_file_location('hermes_hq_watch_history', Path(__file__).with_name('watch_history.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not module.supported():
+        return False
+    _history = module
+    return True
 
 
 def _params(fn):
@@ -216,7 +229,7 @@ def _checks():
                 and _params(PendingControls.snapshot)[:3] == ["self", "session_id", "generation"])
 
     for name, test in (("context", context), ("consent", consent), ("contract", contract), ("authority", authority),
-                       ("submit", submit), ("events", events), ("prompts", prompts)):
+                       ("submit", submit), ("events", events), ("prompts", prompts), ("history", _history_supported)):
         check(name, test)
     return found
 
@@ -231,6 +244,7 @@ def probe(refresh=False):
             send = chat and c["submit"]
             events = chat and c["events"]
             features = {"send": send, "steer": False, "events_poll": events, "events_sse": events,
+                        "history": chat and c["history"],
                         "approvals": chat and c["prompts"], "questions": chat and c["prompts"]}
             features.update({name: False for name in LATER})
             failed = sorted(name for name, ok in c.items() if not ok)
@@ -395,13 +409,16 @@ def _chat_owner(authority, sid):
     return owner if isinstance(owner, str) and _SESSION_ID.match(owner) else sid
 
 
-async def _authorize(authority, actor, sid, capability):
+async def _authorize(authority, actor, sid, capability, *, live_only=False):
     """Hermes's ``authorize`` (owner, profile, capability; restores a chat that isn't live) on the chat's own id
     (``_chat_owner``): the ref it returns is the one to use from here. The socket first commits a pending compression
     catch-up off the loop for a chat it hasn't restored; so does this."""
     from gateway.session_contract import SessionRef
-    sid = _chat_owner(authority, sid)
+    sid = await asyncio.to_thread(_chat_owner, authority, sid)
     ref = SessionRef(authority.profile_id, sid)
+    # A final history check must not restore a chat evicted during the read.
+    if live_only and sid not in authority.sessions:
+        raise WatchError("authority_unavailable")
     if not getattr(authority, "retiring", False) and sid not in getattr(authority, "sessions", {sid: None}):
         try:
             from gateway.session_local_adoption import adopt_before_restore
@@ -484,7 +501,7 @@ async def capabilities(request: Request, profile: str = "", bot: str = ""):
             raise
         authority, found = None, {}   # this Hermes can't check the caller or the consent: everything is off
     live = authority is not None
-    features = {name: bool(found.get(name)) and live for name in CHAT_FEATURES + ASK_FEATURES}
+    features = {name: bool(found.get(name)) and live for name in CHAT_FEATURES + ASK_FEATURES + ("history",)}
     features.update({name: False for name in LATER})
     return {"ok": True, "api": API_VERSION, "plugin": _plugin_version(),
             "hermes": await asyncio.to_thread(_hermes_version),
@@ -492,6 +509,26 @@ async def capabilities(request: Request, profile: str = "", bot: str = ""):
             "limits": {"text_max": TEXT_MAX, "wait_max": WAIT_MAX, "queue_max": QUEUE_MAX,
                        "streams_per_caller": STREAMS_PER_CALLER, "sse_max_seconds": SSE_MAX_SECONDS,
                        "sse_heartbeat": SSE_HEARTBEAT}}
+
+
+@router.get("/sessions/{sid}/history")
+@_route
+async def history(request: Request, sid: str, profile: str = "", bot: str = ""):
+    """Owner-only transcript. Neither a turn subscription nor a decision channel."""
+    _require("history")
+    from hermes_cli.web_routers.sessions import _on_transcript_pool
+    bot = (bot or profile).strip()
+    authority, principal = await asyncio.to_thread(_caller, request, bot)
+    actor = _actor(authority, principal)
+    options = _history.params(request.query_params, WatchError)
+    async with _owner_scope(authority):
+        ref = await _authorize(authority, actor, _session_id(sid), "session:read")
+        result = await _on_transcript_pool(_history.response, authority, bot, ref.session_id,
+                                           actor.subject, options, WatchError)
+        await asyncio.to_thread(_require_plugin_consent, bot)
+        if await _authorize(authority, actor, ref.session_id, "session:read", live_only=True) != ref:
+            raise WatchError("profile_mismatch")
+        return result
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -547,13 +584,15 @@ def origin_line(origin):
     return f"[Sent from HQ on {kind}" + (f" \u201c{name}\u201d" if name else "") + "]"
 
 
-async def _json_body(request):
+async def _json_body(request, *, max_bytes=BODY_MAX):
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         # Also what keeps a cross-site HTML form from posting here: it cannot send JSON without a CORS preflight.
         raise WatchError("unsupported_media_type")
-    raw = await request.body()
-    if len(raw) > BODY_MAX:
-        raise WatchError("body_too_large")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > max_bytes:
+            raise WatchError("body_too_large")
+        raw.extend(chunk)
     try:
         body = json.loads(raw)
     except ValueError:
@@ -1038,6 +1077,9 @@ ASK_DESCRIPTION_MAX = 1_000   # the same for why an approval is needed
 ASK_QUESTION_MAX = 4_000
 ASK_CHOICE_MAX = 400
 ASK_SUMMARY_MAX = 140
+# Total unicode scalars in the human-readable fields of ONE request, fetched on demand.
+# This is a transport safety ceiling, not a claim about a model's variable context limit.
+ASK_REVIEW_MAX = 1_048_576
 _ASK_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _APPROVAL_CHOICES = ("once", "session", "always", "deny")        # Hermes's own, in the order the watch offers them
 _DECISIONS = {"approve": "once", "deny": "deny"}                   # the short form of ``choice``
@@ -1104,6 +1146,95 @@ def ask_view(prompt):
     if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
         view["timeout_s"] = timeout
     return view
+
+
+
+def _review_revision(prompt):
+    # Timeout is a countdown, not a new request. Everything that can change the decision is pinned.
+    fields = {key: value for key, value in prompt.items()
+              if key not in ("timeout_s", "created_at", "deadline_at", "remaining_s")}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+
+
+def _review_size(prompt):
+    return sum(len(prompt.get(key) or "") for key in ("command", "description", "question")
+               if isinstance(prompt.get(key), str)) + sum(len(choice) for choice in prompt.get("choices") or []
+                                                         if isinstance(choice, str))
+
+
+def _review_view(prompt, *, full=False):
+    view = ask_view(prompt)
+    if view is None:
+        return None
+    eligible = _review_size(prompt) <= ASK_REVIEW_MAX
+    if prompt.get("kind") == "approval" and "file_diff" in prompt:
+        view["edit"] = True
+        view["whole_command"] = False
+        view["choices"] = [c for c in view["choices"] if c == "deny"]
+    if full and eligible:
+        if prompt.get("kind") == "approval":
+            view["command"] = prompt["command"]
+            view["description"] = prompt.get("description") or ""
+            whole = "edit" not in prompt and "file_diff" not in prompt and "effect" not in prompt
+            view["whole_command"] = whole
+            view["choices"] = [c for c in _APPROVAL_CHOICES if c in (prompt.get("choices") or [])
+                               and (whole or c == "deny") and (not _job_names(prompt) or c == "deny")]
+        else:
+            view["question"] = prompt.get("question") or ""
+            view["choices"] = [c for c in prompt.get("choices") or [] if isinstance(c, str) and c.strip()]
+    if not eligible and prompt.get("kind") == "approval":
+        view["whole_command"] = False
+        view["choices"] = [c for c in view["choices"] if c == "deny"]
+    fields = ("command", "description") if prompt.get("kind") == "approval" else ("question",)
+    view["lengths"] = {key: len(prompt.get(key) or "") for key in fields}
+    view["complete"] = {key: view.get(key, "") == (prompt.get(key) or "") for key in fields}
+    if prompt.get("kind") == "clarify":
+        choices = [c for c in prompt.get("choices") or [] if isinstance(c, str) and c.strip()]
+        view["lengths"]["choices"] = list(map(len, choices))
+        view["complete"]["choices"] = [shown == original for shown, original in zip(view["choices"], choices)]
+    view["revision"] = _review_revision(prompt)
+    view["execution_generation"] = prompt.get("execution_generation")
+    view["reviewable"] = eligible
+    return view
+
+
+def _review_batch_prompts(requests, generation):
+    prompts = []
+    for entry in requests:
+        batch = _batch_questions(entry)
+        if batch is None:
+            continue
+        request_id, questions, locked = batch
+        for index, question in enumerate(questions):
+            if question["qid"] in locked:
+                continue
+            prompts.append({**question, "prompt_id": f"{request_id}:{question['qid']}", "kind": "clarify",
+                            "execution_generation": generation, "batch": {"index": index + 1, "of": len(questions)}})
+            break
+    return prompts
+
+
+def _review_answer(prompt, response):
+    answer = response["answer"]
+    if len(answer) <= ASK_TEXT_MAX:
+        return
+    choices = prompt.get("choices") or []
+    if answer in choices:
+        return
+    try:
+        picks = json.loads(answer)
+    except (ValueError, TypeError):
+        picks = None
+    if (prompt.get("multi_select") and isinstance(picks, list) and picks
+            and all(isinstance(pick, str) and pick in choices for pick in picks)
+            and len(set(picks)) == len(picks)):
+        return
+    raise WatchError("text_too_long")
+
+
+def _check_revision(prompt, revision):
+    if revision != _review_revision(prompt):
+        raise WatchError("stale_generation")
 
 
 def _job_names(prompt):
@@ -1195,7 +1326,7 @@ def _answer_batch(authority, actor, live, sid, ask_id, answer):
     return None if remaining is None else True
 
 
-def _ask_answer_in(body):
+def _ask_answer_in(body, *, versioned=False):
     """``("approval", {"choice": ...})`` or ``("clarify", {"answer": ...})`` from the watch's body: exactly one of
     ``choice`` (once, session, always, deny), ``decision`` (approve, deny) or ``answer`` (a choice's words or the
     person's own; ``""`` skips the question)."""
@@ -1205,7 +1336,7 @@ def _ask_answer_in(body):
         answer = body["answer"]
         if not isinstance(answer, str):
             raise WatchError("invalid_params")
-        if len(answer) > ASK_TEXT_MAX:
+        if len(answer) > (ASK_REVIEW_MAX if versioned else ASK_TEXT_MAX):
             raise WatchError("text_too_long")
         return "clarify", {"answer": answer}
     choice = body.get("choice") if "choice" in body else _DECISIONS.get(body.get("decision"))
@@ -1250,7 +1381,7 @@ async def _leave(authority, actor, snapshot):
 
 @asks_router.get("/asks")
 @_route
-async def asks(request: Request, session: str = "", bot: str = "", profile: str = ""):
+async def asks(request: Request, session: str = "", bot: str = "", profile: str = "", review: bool = False):
     """The questions and approvals waiting in one chat: ``{"ok", "session_id", "working", "asks": [...]}``, an empty
     list when nothing waits (or no turn runs). Read-only: Hermes's own ``snapshot`` of the chat's waiting prompts."""
     _require("questions")
@@ -1263,14 +1394,55 @@ async def asks(request: Request, session: str = "", bot: str = "", profile: str 
         handle = await authority.resolve(actor, ref)
         working = handle.execution_state == "running"
         prompts = authority.sessions[sid].controls.snapshot(sid, handle.execution_generation) if working else ()
-        batches = batch_views(_open_requests(authority.sessions[sid], sid)) if working else []
-    return {"ok": True, "session_id": sid, "working": working,
-            "asks": [view for view in map(ask_view, prompts) if view is not None] + batches}
+        requests = _open_requests(authority.sessions[sid], sid) if working else []
+        if review:
+            prompts = list(prompts) + _review_batch_prompts(requests, handle.execution_generation)
+            views = []
+            for prompt in prompts:
+                view = _review_view(prompt)
+                if view is not None:
+                    if "batch" in prompt:
+                        view["batch"] = prompt["batch"]
+                    views.append(view)
+        else:
+            views = [view for view in map(ask_view, prompts) if view is not None] + batch_views(requests)
+    return {"ok": True, "session_id": sid, "working": working, "asks": views}
+
+
+@asks_router.get("/asks/{ask_id}")
+@_route
+async def ask_details(ask_id: str, request: Request, session: str = "", bot: str = "", profile: str = "", revision: str = ""):
+    """One immutable full request, never a look-up of a replacement with the same id."""
+    _require("questions")
+    sid = _session_id(session)
+    if not _ASK_ID.fullmatch(ask_id) or not re.fullmatch(r"[a-f0-9]{64}", revision):
+        raise WatchError("invalid_params")
+    authority, http_actor = _caller(request, bot or profile)
+    actor = _actor(authority, http_actor)
+    async with _owner_scope(authority):
+        ref = await _authorize(authority, actor, sid, "session:read")
+        handle = await authority.resolve(actor, ref)
+        if handle.execution_state != "running":
+            raise WatchError("ask_gone")
+        live = authority.sessions[ref.session_id]
+        prompts = list(live.controls.snapshot(ref.session_id, handle.execution_generation))
+        prompts += _review_batch_prompts(_open_requests(live, ref.session_id), handle.execution_generation)
+        prompt = next((p for p in prompts if p.get("prompt_id") == ask_id), None)
+        if prompt is None:
+            raise WatchError("ask_gone")
+        _check_revision(prompt, revision)
+        _require_plugin_consent(bot or profile)
+        view = _review_view(prompt, full=True)
+        if view is None:
+            raise WatchError("ask_gone")
+        if "batch" in prompt:
+            view["batch"] = prompt["batch"]
+        return {"ok": True, "session_id": ref.session_id, "ask": view}
 
 
 @asks_router.post("/asks/{ask_id}")
 @_route
-async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str = "", profile: str = ""):
+async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str = "", profile: str = "", revision: str = ""):
     """Answer one waiting question or approval, as the iPhone's ``clarify.respond`` / ``approval.respond`` would.
     200 ``{"ok", "status": "resolved", "id", "kind"}``; an exact retry of an answer this watch gave answers the same
     with ``replayed``. 409 ``already_answered`` (answered meanwhile, or this watch answered it otherwise), 410
@@ -1279,13 +1451,16 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
     sid = _session_id(session)
     if not isinstance(ask_id, str) or not _ASK_ID.match(ask_id):
         raise WatchError("invalid_params")
-    kind, response = _ask_answer_in(await _json_body(request))
+    kind, response = _ask_answer_in(await _json_body(request, max_bytes=8 * ASK_REVIEW_MAX if revision else BODY_MAX),
+                                    versioned=bool(revision))
     authority, http_actor = _caller(request, bot or profile)
+    if revision and not re.fullmatch(r"[a-f0-9]{64}", revision):
+        raise WatchError("invalid_params")
     from gateway.session_contract import SessionActor
     actor = SessionActor(http_actor.subject, authority.profile_id, _ASK_CAPABILITIES,
                          "hq-watch-ask:" + uuid.uuid4().hex[:16])
     key = (actor.subject, authority.profile_id, sid, ask_id)
-    digest = hashlib.sha256(json.dumps([kind, response], sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps([kind, response, revision] if revision else [kind, response], sort_keys=True).encode()).hexdigest()
     async with _owner_scope(authority):
         ref = await _authorize(authority, actor, sid, "session:read")
         snapshot = await authority.attach(actor, ref, history=False)   # the prompts only, as /v1/runs does
@@ -1295,6 +1470,17 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
                 if kind != "clarify":
                     raise WatchError("wrong_kind")
                 sid = ref.session_id
+                if revision:
+                    handle = await authority.resolve(actor, ref)
+                    prompt = next((p for p in _review_batch_prompts(_open_requests(authority.sessions.get(sid), sid),
+                                                                    handle.execution_generation)
+                                   if p.get("prompt_id") == ask_id), None)
+                    if prompt is None:
+                        return _settled(key, digest)
+                    _check_revision(prompt, revision)
+                    if _review_size(prompt) > ASK_REVIEW_MAX:
+                        raise WatchError("command_too_long")
+                    _review_answer(prompt, response)
                 if _answer_batch(authority, actor, authority.sessions.get(sid), sid, ask_id, response["answer"]) is None:
                     return _settled(key, digest)
                 answer = {"ok": True, "status": "resolved", "id": ask_id, "kind": "question"}
@@ -1303,20 +1489,26 @@ async def answer_ask(ask_id: str, request: Request, session: str = "", bot: str 
             prompt = next((p for p in snapshot.prompts if isinstance(p, dict) and p.get("prompt_id") == ask_id), None)
             if prompt is None:
                 return _settled(key, digest)
+            if revision:
+                _check_revision(prompt, revision)
+                if _review_size(prompt) > ASK_REVIEW_MAX and (kind != "approval" or response["choice"] != "deny"):
+                    raise WatchError("command_too_long")
             if prompt.get("kind") != kind:
                 raise WatchError("wrong_kind")
+            if revision and kind == "clarify":
+                _review_answer(prompt, response)
             if kind == "approval":
                 command = prompt.get("command")
                 if not isinstance(command, str) or not command.strip():
                     raise WatchError("invalid_command")
-                if response["choice"] != "deny" and "edit" in prompt:
+                if response["choice"] != "deny" and ("edit" in prompt or (revision and "file_diff" in prompt)):
                     raise WatchError("edit_needs_iphone")   # the API never sends the diff
                 if response["choice"] != "deny" and "effect" in prompt:
                     raise WatchError("effect_needs_iphone")   # recipients/account are not sent by this API
                 if response["choice"] not in (prompt.get("choices") or ()):
                     raise WatchError("invalid_choice")
                 description = prompt.get("description") if isinstance(prompt.get("description"), str) else ""
-                if response["choice"] != "deny" and not _shown_whole(command, description):
+                if response["choice"] != "deny" and not revision and not _shown_whole(command, description):
                     raise WatchError("command_too_long")   # the watch never showed all of it
                 if response["choice"] != "deny" and _job_names(prompt):
                     raise WatchError("jobs_need_iphone")   # which jobs to save is chosen on the iPhone

@@ -30,6 +30,18 @@ QUESTIONS = [
 ]
 
 
+def assert_batch_answer(result, answers):
+    """Assert the pinned core's declared API, including both outcomes on the newer core."""
+    from typing import get_origin, get_type_hints
+    from gateway.session_server_requests import ask_viewer_result
+    payload = {"answers": answers, "outcome": "submitted"}
+    # The older dict-returning API has no return annotation.
+    if get_origin(get_type_hints(ask_viewer_result).get("return")) is tuple:
+        assert result == (payload, "answered")
+    else:
+        assert result == payload
+
+
 class Viewer:
     """The iPhone's socket as the chat's stream sees it: it gets the request frame and the cancel that closes the card."""
     closed = False
@@ -110,8 +122,8 @@ def test_the_batch_is_answered_question_by_question_and_the_turn_gets_every_answ
     [third] = _list(client).json()["asks"]
     assert (third["id"], third["choices"], third["batch"]) == (rid + ":q2", [], {"index": 3, "of": 3})
     assert _answer(client, rid + ":q2", {"answer": "Water and a map"}).status_code == 200
-    assert batch.done() == {"answers": {"q0": "The ridge path", "q1": '["Friday","Sunday"]', "q2": "Water and a map"},
-                            "outcome": "submitted"}
+    assert_batch_answer(batch.done(), {"q0": "The ridge path", "q1": '["Friday","Sunday"]',
+                                       "q2": "Water and a map"})
     assert _list(client).json()["asks"] == []
     # every watch answer left the chat again
     assert len(authority.detached) == len(authority.attached) == 3 and live.subscribers == {}
@@ -172,7 +184,7 @@ def test_answered_on_the_iphone_meanwhile(watch, monkeypatch):
     rid = batch.request_id
     from gateway.session_server_requests import resolve
     assert resolve({"id": rid, "result": {"answers": {"q0": "The shorter loop", "q1": '["Saturday"]', "q2": ""}}})
-    assert batch.done()["outcome"] == "submitted"
+    assert_batch_answer(batch.done(), {"q0": "The shorter loop", "q1": '["Saturday"]', "q2": ""})
     late = _answer(client, rid + ":q0", {"answer": "The ridge path"})
     assert (late.status_code, late.json()["error"]) == (410, "ask_gone")
     assert _list(client).json()["asks"] == []
@@ -188,7 +200,7 @@ def test_a_question_and_a_batch_wait_side_by_side(watch, monkeypatch):
     assert [row["id"] for row in rows] == [question.clarify_id, batch.request_id + ":q2"]
     assert "batch" not in rows[0] and rows[1]["batch"] == {"index": 1, "of": 1}
     assert _answer(client, batch.request_id + ":q2", {"answer": "A map"}).status_code == 200
-    assert batch.done() == {"answers": {"q2": "A map"}, "outcome": "submitted"}
+    assert_batch_answer(batch.done(), {"q2": "A map"})
     assert [row["id"] for row in _list(client).json()["asks"]] == [question.clarify_id]
 
 

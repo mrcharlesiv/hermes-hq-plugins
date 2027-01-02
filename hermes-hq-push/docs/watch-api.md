@@ -12,7 +12,7 @@ Cloudflare Access, or the loopback session token in `X-Hermes-Session-Token`).
 ## Basics
 
 - Base path: `/api/plugins/hermes-hq-push/watch/v1`.
-- Authority-dependent routes (`capabilities`, session `messages`, `state`, `events`) take `?bot=<bot>`.
+- Authority-dependent routes (`capabilities`, session `history`, `messages`, `state`, `events`) take `?bot=<bot>`.
   This selects the bot's own authority in the gateway process, exactly as `/watch/asks` does. Do not send `profile=`:
   Hermes forwards secondary-profile plugin requests to an isolated host without session authority.
   Legacy `profile=` remains accepted; when both are supplied, `bot` wins inside the plugin (but core can still forward
@@ -38,8 +38,8 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 `false` flag means: keep relaying through the iPhone.
 
 ```json
-{"ok": true, "api": 1, "plugin": "0.9.119", "hermes": "1.0.6", "authority": true,
- "features": {"send": true, "steer": false, "events_poll": true, "events_sse": true,
+{"ok": true, "api": 1, "plugin": "0.9.125", "hermes": "1.0.6", "authority": true,
+ "features": {"send": true, "steer": false, "events_poll": true, "events_sse": true, "history": true,
               "approvals": false, "questions": false, "model": false, "reasoning": false, "favorites": false},
  "limits": {"text_max": 16000, "wait_max": 25.0, "queue_max": 512, "streams_per_caller": 2,
             "sse_max_seconds": 300.0, "sse_heartbeat": 15.0}}
@@ -58,6 +58,116 @@ Ask at launch and every few hours. Turn a feature on only when its flag is `true
 
 The watch receives its bots and pictures from the iPhone. The unused `/bots` and `/bots/{name}/avatar` routes were
 removed in 0.9.118.
+
+## Reading a chat: `GET /sessions/{sid}/history?bot=default&limit=30`
+
+This uses the dashboard's existing sign-in. Use it only with `features.history: true`.
+Otherwise keep using the existing core messages route. A permission error is not a reason to try another route.
+History checks the selected bot's consent and the signed-in person's ownership of the local chat on every read,
+including refreshes and long messages. This GET cannot submit, answer, approve, or grant access to anything.
+
+Ask once, without a separate last-row probe. `limit` is 1–30 **visible items**, default 30. A reply can be shorter
+when it hits the scan or byte limit. Example:
+
+```json
+{"ok":true,"session_id":"local-demo","revision":"0123456789abcdef01234567","changed":true,
+ "items":[{"row":1,"id":"1","kind":"user","text":"Ready?"},
+          {"row":2,"id":"2","kind":"assistant","text":"Yes."}],"before":null}
+```
+
+Keep the order given (oldest first). Store the revision with the gateway, account, bot and canonical chat.
+Treat every cursor as an opaque string. Use at most one of these parameters, always with the same bot and chat:
+
+* `before` gets the next older page. Prepend it. Follow the returned `before` even on an empty page until you have
+  enough to show or `before` is null. A read scans at most 64 new transcript rows, plus up to 32 newer rows to pair
+  a question with its answer. The item budget is 96,000 uncompressed JSON bytes, excluding the page envelope.
+* `after` takes the last **revision**, not a row ID. An unchanged chat returns just `{"ok":true,"changed":false}`.
+  Otherwise replace the entire cached history with the newest page and get older pages again as needed. This also
+  removes words that were edited, hidden or deleted below the newest page. Hidden writes can invalidate the revision too.
+* `more` reads the next part of one long message. Append `text` in `{"ok":true,"id":"2","text":"last part","more":null}`;
+  repeat with the new `more` until null. The first 1,600 Unicode scalars are in the page; later parts are up to 12,000.
+  New messages do not interrupt this read. A changed or removed message, or an older page from a different snapshot,
+  gives 409 `stale_cursor`. Restart at the latest page. Bad parameters or cursors give 400 `invalid_params` or
+  `invalid_cursor`. Errors use the usual `ok:false,error`.
+* `card` opens one card. Pass its `detail` string, not its ID. See below.
+
+Every item has an integer `row`, a string `id` and `kind`. A row can give both words and several cards. Use the ID,
+not the text, to tell them apart. `user` and `assistant` have `text` and, when cut, `truncated:true` and `more`.
+A user item may include `submission_id` and/or `submission_ids` for exact outbox matches. Never strip final words
+again. If `project:true`, the server lacked proof for a possible wrapper. Keep the literal words unless the watch
+has matching local evidence (such as an exact Auto receipt or the first user row of a known thread). Reassemble
+all parts before checking. The fictional `watch-history-vectors.json` gives input rows and expected words.
+
+All other items have their own `revision`. They are summaries, not live controls. `truncated:true` on a card means
+some display fields or entries were cut; there is no way here to request the underlying call or result.
+
+* `question` has up to eight `questions` with `question` (360 characters) and, when settled, `answer` (500) or
+  `status` (`answered`, `skipped`, `timed_out`, `cancelled`, `unanswered`). For an ordinary question, the watch's
+  `WatchAsked` list checks the whole question, never the answer. A match keeps the question but replaces a supplied
+  answer with `status:answered` (“Answered.”). Other questions in the same card keep their own answers. A typed
+  private request still has no words. `asking:true` means no paired result was found,
+  not that a live prompt exists. Only a matching stored clarify result can supply an answer.
+* `show_products`, `show_flights`, `show_hotels` have `entries` (up to three). Products: `title`, `store`, `rating`,
+  `price`, `currency`. Flights: `origin`, `destination`, `depart_time`, `arrive_time`, `airline`, `duration`,
+  `flight_number`, `stops`, `price`, `currency`. Hotels: `name`, `neighborhood`, `rating`, `price_per_night`,
+  `currency`. Prices, ratings and stops are numbers. No purchase links or images are fetched.
+* `order_card`, `draft_message`, `notify_message` (including alert aliases), `tasks_offer`, `goals_offer`,
+  `proactive_task_deck`, `ask_to_act` and `plugin_card` have a short `title`.
+* `image`, `video` and `audio` have a `ref` to the stored call, not a file, URL or media permission. Unknown cards
+  have `kind:generic` and a readable `name`. `private` has no content: never show credentials, codes or payment data.
+
+Tool output, call arguments, raw metadata, reasoning, system and hidden rows, silent replies, background and
+teammate notices stay out of the reply. A proved human part of a mixed queue still appears. No extra listener,
+subscription, database migration or cache is required.
+Stored failures and stops show a short caption, not the provider error or a list of tools.
+
+### Opening one card
+
+Look for `lead` (one line, at most 80 characters), `count` (total before clipping, when greater than one) and
+`detail` (an opaque string). These are optional. The lead can name the store and total, the app and sender, the
+recipient, or the list or goal. It never includes a message preview. No `detail`? Use just the summary. If present,
+wait until the person taps. Then ask once, for example `GET /sessions/local-demo/history?bot=default&card=…`:
+
+```json
+{"ok":true,"id":"7:example","revision":"example","kind":"draft_message",
+ "card":{"channel":"Mail","recipient":"Ivy","subject":"Lunch","body":"See you at noon."},"truncated":false}
+```
+
+Match `id`, `kind` and the **item's** `revision`, not the page revision. New messages do not invalidate this
+read. The server looks up one active row in the authorized chat, checks the same display rules again and matches
+the call and its display fields. A changed or removed card gives 409 `stale`: refresh the chat. A request without
+a card handle gives 404 `not_found`. A handle grants no permission. Never send, buy, accept or approve from history.
+Reuse a result only for the same gateway, sign-in, bot, chat, ID and revision. Keep drafts and alerts in memory
+only: no logs, snapshots, Handoff or chat-list previews. Responses are `no-store`.
+
+`card` fields are optional. Limits below count Unicode scalars. `truncated` in the reply refers to the detail,
+not the page. The plugin checks each whole display field before clipping it. Recognized values become `•••`;
+other words stay. The page item and the detail reply then carry `redacted:true`. For example, “Your code is
+482913” becomes “Your code is •••”, but “Please review the code” stays as written. The same applies in Polish.
+
+This covers 13–19 digit card numbers that pass Luhn, codes with a digit beside a code label, password and token
+assignments, Bearer values, data URLs and thinking blocks. A postal code, product ID or order number is not a
+credential. The plugin checks image links separately: HTTPS with a host, no user information, up to 1,024 characters.
+Numbers and words in the image path or query are not message text. `watch-redaction-vectors.json` gives the examples
+and the exact question vocabulary. Keep these rules separate from private tool types.
+
+* Products, hotels and flights: `entries` as above, up to 24. Products and hotels can add `image`, an HTTPS URL
+  without user information (up to 1,024). The watch loads it, not the plugin. Flights can add `trip` on the card
+  for dates, and up to eight `segments` per flight with `origin`, `destination`, `depart_time`, `arrive_time`
+  and `flight_number`. The page still shows three entries at most.
+* Orders: `state:review` means a proposal, not proof of purchase. `store`, `total`, `currency`, `delivery`,
+  up to 24 `items` with `name`, `quantity`, `price`. No address, payment method, approval link or checkout URL.
+* Alerts: `app`, `from`, `where`, `when`, `body` (4,000) and `note` (1,000). Drafts: `channel`, `recipient`,
+  `subject` and `body` (8,000). No thread, copies or reply actions.
+* Task, goal and deck offers: `title`, up to 50 `items` with `title`, `when` and Boolean `done` when known.
+  Milestones come before tasks. These describe the offer, not the board today. A reference alone cannot authorize
+  a lookup in a shared task list. Moves supplied only as IDs count toward the total but have no words and set
+  `truncated`. Decks carry the titles directly. IDs and automation instructions are never shown.
+* Generated media: `name` and optional numeric `duration` in seconds from the call. No prompts, paths or previews.
+* Decisions: question as `title` and what happens next as `text`, never choices or grants. Plugin and unknown
+  cards: `title` and `text` only when declared for display. Otherwise keep the name. Private items never open.
+
+`watch-detail-vectors.json` gives fictional tool names, stored arguments and expected `card` objects, in that order.
 
 ## Sending: `POST /sessions/{sid}/messages`
 
@@ -255,6 +365,26 @@ waiting turn and publishes `approval.settled` / `clarify.settled`, so the card g
 - 400 `wrong_kind` (an `answer` for an approval or a `choice` for a question), `invalid_choice` (not one Hermes
   offers), `invalid_params`; 413 `text_too_long`; 422 `command_too_long` (approving a cut command).
 - A plugin older than 0.9.105 answers 404 (no such route): show no cards, as before.
+
+## Full request review (additive, unreleased)
+
+The legacy listing and unversioned POST above are unchanged. Today's watch therefore remains conservative with this plugin; the new watch also retains those conservative rules against plugin 0.9.124.
+
+`GET /watch/asks?session=<sid>&bot=<profile>&review=true` adds, per request:
+
+- `revision`: an opaque 64-character revision binding the prompt id, execution generation, all decision-bearing text, choices, kind, jobs, edit and effect. A timeout countdown does not change it.
+- `execution_generation`: the owning turn generation.
+- `lengths`: full Unicode-scalar counts for `command` and `description`, or `question` and each entry in `choices`.
+- `complete`: corresponding booleans (an array for `choices`), including at exact legacy boundaries. A client must use these flags, not guess from lengths.
+- `reviewable`: whether all readable text of this one request fits the review ceiling.
+
+The list keeps its original previews and deny-only decisions. To read the rest, use `GET /watch/asks/{id}?session=<sid>&bot=<profile>&revision=<revision>`. It returns `{ok, session_id, ask}`; `ask` has the same metadata and full literal text and offered decisions. It reads no other request and does not subscribe. The same sign-in, plugin-consent and LOCAL owner checks apply. A replacement, changed content or generation is 409 `stale_generation`, and a settled request is 410 `ask_gone`. The client must discard a late result after its local owner, request incarnation, foreground state or selection changed.
+
+A decision on this wire is the original one-field JSON body with `&revision=<revision>` on POST. The server rechecks the revision against the pending prompt, never guesses a generation, and accepts allows only if this API can show the entire request. Repeated exact answers replay only the receipt, never the action. The client must not automatically repeat a decision whose answer was lost.
+
+The ceiling is **1,048,576 Unicode scalars total per request**, counting the command, description, question and choices. It is intentionally much higher than an ordinary scheduling prompt; Hermes has no single model-independent maximum prompt size, so this is not advertised as exceeding every possible model context. Only one selected request's full text travels over LTE, not every request on each list poll. Above the ceiling the endpoint retains bounded previews, explicit incomplete flags and deny-only approvals; answering a question or allowing an approval is 422 `command_too_long`. File edits and connector effects remain deny-only, and cards listing jobs still require the existing unsupported selection contract. A single `schedule` request without a jobs array is allowed normally.
+
+Own words keep their 16,000-scalar limit. A revision-bound exact offered choice or JSON array of offered multi-select choices can exceed that limit up to the review ceiling; this POST alone accepts an 8 MiB JSON body so escaped Unicode choices fit. It does not widen ordinary messages or legacy answers. Hermes may still impose its own refusal, which is returned, never translated into success.
 
 ## Errors
 

@@ -150,6 +150,40 @@ def test_registry_miss_uses_real_persistence_shape_without_default_fallback(rig)
     assert rig.default.submits == []
 
 
+def test_history_uses_the_selected_bot_store_and_its_consent(rig, monkeypatch):
+    from hermes_cli import web_server_sessions
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    monkeypatch.setattr(web_server_sessions, '_session_db_path_for_profile', lambda p: rig.homes[p] / 'state.db')
+    path = '/watch/v1/sessions/s1/history?bot=secondary&profile=default'
+    stores = []
+    try:
+        for profile in ('default', 'secondary'):
+            store = open_persistence(profile_scope(home=rig.homes[profile]), eager=True)
+            stores.append(store)
+            getattr(rig, profile).persistence = store
+            store.sessions.create(NewSession('s1', 'local', user_id=rig.subject, profile_name=profile))
+            store.messages.append('s1', NewMessage('user', profile + '-only'))
+            # Even identical rows, IDs, actors and calls cannot share a detail handle across bots.
+            card = dict(id='same', function=dict(name='draft_message', arguments={'body': 'Same words'}))
+            store.messages.append('s1', NewMessage('assistant', '', tool_calls=(card,)))
+        response = rig.client.get(path, headers=rig.headers)
+        detail = response.json()['items'][-1]['detail']
+        assert rig.client.get(path + '&card=' + detail, headers=rig.headers).json()['card']['body'] == 'Same words'
+        foreign = rig.client.get(path.replace('secondary', 'default') + '&card=' + detail, headers=rig.headers)
+        assert foreign.status_code == 409 and 'Same words' not in foreign.text
+        assert response.status_code == 200 and 'secondary-only' in response.text and 'default-only' not in response.text, response.text
+        rig.native.value = {'subject': rig.subject, 'profile_id': rig.default.profile_id, 'instance_id': 'native'}
+        assert rig.client.get(path, headers=rig.headers).status_code == 403
+        rig.native.value = None
+        (rig.homes['secondary'] / 'config.yaml').write_text('plugins:\n  disabled: [hermes-hq-push]\n')
+        assert rig.client.get(path, headers=rig.headers).json()['error'] == 'plugin_consent_withheld'
+    finally:
+        for store in stores:
+            store.close()
+
+
 def test_sign_in_precedes_consent(rig):
     rig.headers = {}
     (rig.homes["secondary"] / "config.yaml").write_text("plugins:\n  disabled: [hermes-hq-push]\n")
